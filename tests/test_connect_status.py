@@ -9,7 +9,7 @@ from eirene.commands.connect import _pick, run
 from eirene.core.config import Config
 
 
-KEYLESS = ["ollama-local", "claude-code", "chatgpt-subscription", "chatgpt-plan"]
+KEYLESS = ["ollama-local", "chatgpt-plan"]
 
 
 async def test_fresh_connect_has_no_configured_providers(config):

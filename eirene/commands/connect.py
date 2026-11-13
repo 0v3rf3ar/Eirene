@@ -24,12 +24,6 @@ async def run(app, args: str) -> None:
     if key == "chatgpt-plan":
         await _connect_chatgpt_plan(app, key, spec)
         return
-    if key == "chatgpt-subscription":
-        await _connect_subscription(app, key, spec)
-        return
-    if key == "claude-code":
-        await _connect_claude_code(app, key, spec)
-        return
     stored = app.config.api_key(key)
 
     if stored and not args.endswith("!"):
@@ -369,83 +363,3 @@ async def _wait_for_chatgpt_plan(app, auth) -> None:
             return
         app.say("that is not this sign-in's address - copy the whole http://127.0.0.1:"
                 f"{port}/auth/callback?… address shown after signing in", "warn")
-
-
-async def _connect_subscription(app, key: str, spec) -> None:
-    """Authenticate through Codex without handling ChatGPT credentials."""
-    provider = providers.build(key, app.config)
-    try:
-        account = await provider.account(refresh=True)
-        if not account or account.get("type") != "chatgpt":
-            from ..ui.terminal import remote_session
-            remote = remote_session()
-            method = await app.ask_choice("sign in to ChatGPT", [
-                ("chatgpt", "browser sign-in", "needs a browser on this machine" if remote
-                 else "shows a localhost callback URL"),
-                ("chatgptDeviceCode", "device-code sign-in",
-                 "works over SSH: open a URL anywhere and enter a short code" if remote
-                 else "open a URL and enter a short code"),
-            ], selected="chatgptDeviceCode" if remote else "")
-            if not method:
-                app.say("cancelled")
-                await provider.close()
-                return
-            login = await provider.login(method)
-            login_id = str(login.get("loginId") or "")
-            if method == "chatgptDeviceCode":
-                url = str(login.get("verificationUrl") or "")
-                code = str(login.get("userCode") or "")
-            else:
-                url = str(login.get("authUrl") or "")
-            if not login_id or not url:
-                raise ProviderError("Codex did not return a sign-in URL")
-            await _open_sign_in(app, url)
-            if method == "chatgptDeviceCode":
-                app.say(f"enter code {code} in your browser")
-            app.say("waiting for ChatGPT sign-in…")
-            account = await provider.wait_for_login(login_id)
-
-        note = await provider.validate()
-        model = await _choose_model(app, provider, key)
-        if not model:
-            app.say("cancelled - no model chosen")
-            await provider.close()
-            return
-    except EireneError as exc:
-        app.say(f"{spec.label} connection failed: {exc.user_message()}", "fail")
-        await provider.close()
-        return
-
-    app.config.set_provider(key, model=model)
-    app.config.provider = key
-    app.config.model = model
-    app._save_config()
-    app.agent.use(provider, key, model)
-    app.refresh_mode_line()
-    email = str(account.get("email") or "").strip()
-    identity = f" as {email}" if email else ""
-    app.say(f"{art.icon('ok')} connected to {spec.label}{identity} ({note}) using {model}")
-
-
-async def _connect_claude_code(app, key: str, spec) -> None:
-    """Connect to the login securely managed by the Claude Code CLI."""
-    provider = providers.build(key, app.config)
-    try:
-        note = await provider.validate()
-        model = await _choose_model(app, provider, key)
-        if not model:
-            app.say("cancelled - no model chosen")
-            await provider.close()
-            return
-    except EireneError as exc:
-        app.say(f"{spec.label} connection failed: {exc.user_message()}", "fail")
-        await provider.close()
-        return
-
-    app.config.set_provider(key, model=model)
-    app.config.provider = key
-    app.config.model = model
-    app._save_config()
-    app.agent.use(provider, key, model)
-    app.refresh_mode_line()
-    app.say(f"{art.icon('ok')} connected to {spec.label} ({note}) using {model}")

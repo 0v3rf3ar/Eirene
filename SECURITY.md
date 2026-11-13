@@ -44,8 +44,6 @@ Configured hooks and Eirene-managed MCP subprocesses use the command runtime.
 Manually enabled MCP declarations can grant that server network access with `network: true`.
 The optional OmniRoute management adapter uses this grant and, once enabled through `/mcp`,
 uses the saved OmniRoute URL/key and its declared gateway data directory.
-Codex and Claude Code subscription providers own their execution environments;
-Eirene forwards approvals and requests their native sandbox controls.
 
 `/permissions full-access` explicitly disables command isolation, path containment,
 and network restrictions for the current process. Manual approvals remain active;
