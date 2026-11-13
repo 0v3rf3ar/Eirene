@@ -178,7 +178,7 @@ async def test_sandbox_command_is_status_only(workdir):
     from eirene.commands.sandbox import run
     from eirene.core.errors import CommandError
     messages = []
-    app = SimpleNamespace(agent=SimpleNamespace(provider=SimpleNamespace(owns_context=False), mode=Mode.MANUAL, always=set()),
+    app = SimpleNamespace(agent=SimpleNamespace(provider=SimpleNamespace(), mode=Mode.MANUAL, always=set()),
                           sandbox=SimpleNamespace(root=workdir), theme="textual-dark", config={},
                           aside=SimpleNamespace(show_content=lambda body: messages.append(body.plain)))
     await run(app, "")
@@ -188,9 +188,6 @@ async def test_sandbox_command_is_status_only(workdir):
     for option in ("docker", "podman", "image alpine", "none", "auto"):
         with pytest.raises(CommandError, match="shows status"):
             await run(app, option)
-    app.agent.provider.owns_context = True
-    await run(app, "")
-    assert "External CLI owns its sandbox" in messages[-1]
 
 
 def test_old_configs_migrate_to_isolation():
@@ -310,23 +307,6 @@ async def test_click_command_toggles_inline_saved_output(workdir):
         await pilot.click(card, offset=(1, 0))
         await pilot.pause()
         assert not card.expanded and "second line" not in content(card)
-    finally:
-        await context.__aexit__(None, None, None)
-
-
-async def test_native_approval_does_not_duplicate_highlighted_diff(workdir, monkeypatch):
-    from test_tui import start
-    from eirene.ui.chat import ChangeBlock, DiffBlock
-    app, pilot, context = await start(workdir)
-    async def approve(*args, **kwargs):
-        return "yes"
-    monkeypatch.setattr(app.permission, "ask", approve)
-    patch = "--- a/demo.py\n+++ b/demo.py\n@@ -1 +1 @@\n-old\n+new\n"
-    try:
-        await app.push(ChangeBlock("demo.py", patch))
-        assert await app._approve("native_edit_file", "demo.py", patch, "edit") == "yes"
-        assert len(app.transcript.query(ChangeBlock)) == 1
-        assert not list(app.transcript.query(DiffBlock))
     finally:
         await context.__aexit__(None, None, None)
 

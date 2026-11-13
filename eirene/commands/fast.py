@@ -11,10 +11,8 @@ from .switch import OFF, ask_on_off
 # Where each backend offers a fast tier, for the hint when this model has none.
 WHERE = {
     "anthropic": "Claude Opus 5.5, Opus 5 or Opus 4.8 on api.anthropic.com",
-    "claude-code": "the opus model",
     "chatgpt": "GPT-5 and GPT-6 models, GPT-4.1, GPT-4o, o3 or o4-mini",
     "chatgpt-plan": "models your ChatGPT plan lists with a Fast tier",
-    "chatgpt-subscription": "models Codex lists with a Fast tier",
 }
 
 

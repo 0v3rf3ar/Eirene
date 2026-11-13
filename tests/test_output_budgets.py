@@ -255,17 +255,6 @@ def test_clipped_search_does_not_claim_complete_absence(box, workdir, monkeypatc
     assert "no matches" not in result or "no matches in returned preview" in result
 
 
-async def test_cli_owner_is_never_offered_native_tools(workdir):
-    provider = Script([TextDelta("done"), Done("stop")])
-    provider.owns_context = True
-    # Even an adapter advertising tool support must not get Eirene's schemas.
-    provider.supports_tools = True
-    runner = build(workdir, provider)
-    await drive(runner)
-    assert provider.tools_seen == [None]
-    assert "Set timeout=30" not in provider.systems[0]
-
-
 def test_compact_model_retains_host_shell_and_output_instructions():
     profile = LocalProfile("compact", 3, 16, 8, 0)
     prompt = profile.system("Sandbox: /workspace\nOS: Windows | Shell: cmd\nMode is auto.")

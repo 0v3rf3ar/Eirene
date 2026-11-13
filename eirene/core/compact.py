@@ -15,6 +15,45 @@ from .tool_memory import execution_memory, shorten
 from . import artifacts
 
 KEEP_TAIL = 4
+# Old tool results are cleared before anything is summarised: cheap, and it loses nothing
+# that cannot be read back, because the full output stays in its saved artifact.
+KEEP_RECENT_RESULTS = 6
+MICRO_MIN_CHARS = 600
+
+
+def microcompact(messages: list[dict], *, keep: int = KEEP_RECENT_RESULTS) -> tuple[list[Message], int, int]:
+    """Clear old, large tool results. Returns the new history, how many were cleared and the tokens saved.
+
+    The newest results stay whole. A cleared result keeps a short preview and, when its
+    output was saved, the artifact to read the rest from. Nothing is summarised and no
+    model is called.
+    """
+    indexes = [i for i, message in enumerate(messages) if message.get("role") == "tool"]
+    protected = set(indexes[-keep:]) if keep > 0 else set()
+    before = estimate_messages(messages)
+    rebuilt: list[Message] = []
+    cleared = 0
+    for index, message in enumerate(messages):
+        content = str(message.get("content") or "")
+        if (message.get("role") != "tool" or index in protected or message.get("microcompacted")
+                or len(content) <= MICRO_MIN_CHARS):
+            rebuilt.append(Message(message))
+            continue
+        artifact = str(message.get("artifact_id") or "")
+        if artifact:
+            stub = (shorten(content, 160) + f"\n[older output cleared to save context; the full output is "
+                    f"artifact {artifact}: read_output with offset and limit]")
+        elif len(content) > 2000:
+            stub = shorten(content, 600) + "\n[older output shortened to save context]"
+        else:
+            rebuilt.append(Message(message))
+            continue
+        changed = Message(message)
+        changed["content"] = stub
+        changed["microcompacted"] = True
+        rebuilt.append(changed)
+        cleared += 1
+    return rebuilt, cleared, max(0, before - estimate_messages(rebuilt))
 
 
 async def compact(session: Session, provider, model: str, *,

@@ -394,8 +394,7 @@ def test_images_developer_messages_and_registry(config):
     assert inputs[0]["role"] == "developer"
     assert inputs[1]["content"][1] == {"type": "input_image", "image_url": "data:image/png;base64,abc"}
     provider = registry.build("chatgpt-plan", config)
-    assert provider.supports_tools and not provider.owns_context
-    assert registry.resolve_alias("codex") == "chatgpt-subscription"
+    assert provider.supports_tools
 
 
 async def test_agent_executes_own_tools_and_sends_results(workdir, config, box):
@@ -466,7 +465,6 @@ async def test_connect_saved_account_and_logout(config):
     await run(app, "chatgpt-plan")
     assert config.provider == "chatgpt-plan" and config.model == "test-model"
     assert isinstance(selected[-1][0], ChatGPTPlan)
-    assert not selected[-1][0].owns_context
     async def logout_choice(*args, **kwargs):
         return "logout"
     app.ask_choice = logout_choice

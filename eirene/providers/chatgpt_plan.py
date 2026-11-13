@@ -18,7 +18,7 @@ from .history import provider_history
 from ..core.errors import AuthError, ProviderError
 from .base import (Done, Provider, TextDelta, ThinkingDelta, ToolCall, Usage,
                    parse_json, raise_for_status, sse_lines, transient_tls_error,
-                   wrap_transport_error)
+                   wrap_transport_error, response_json)
 from .chatgpt_auth import ChatGPTAuth, RESOURCE
 
 # Shared operational default for every plan model. Live metadata wins.
@@ -50,7 +50,7 @@ class ChatGPTPlan(Provider):
             async with self._client() as client:
                 response = await client.get(self.base_url + "/models", headers=await self._headers())
                 self._status(response)
-                body = response.json()
+                body = response_json(response)
                 self._catalog = {item["slug"]: item for item in body.get("models", [])
                                  if isinstance(item, dict) and item.get("slug")}
                 names = [str(item["slug"]) for item in body.get("models", [])
@@ -258,7 +258,7 @@ class ChatGPTPlan(Provider):
                 arguments = json.loads(item.get("arguments", ""))
                 if not isinstance(arguments, dict) or not item.get("call_id"):
                     raise ValueError()
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, RecursionError) as exc:
                 raise ProviderError("ChatGPT returned invalid tool arguments") from exc
             calls.append(ToolCall(item["call_id"], name, arguments))
         if not calls and not any(text_parts.values()):

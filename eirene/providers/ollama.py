@@ -12,35 +12,44 @@ from .history import provider_history
 
 from ..core.errors import ProviderError
 from .base import (Done, Provider, TextDelta, ThinkingDelta, ToolCall, Usage,
-                   parse_json, raise_for_status, wrap_transport_error)
-from .local_profile import LocalProfile
+                   parse_json, raise_for_status, wrap_transport_error, response_json, as_dict, as_list, to_int)
+from . import local_speed
+from .local_profile import LocalProfile, Measured
 
 DEFAULT_BASE = "https://ollama.com"
 
 
-class Ollama(Provider):
+class Ollama(Measured, Provider):
     """Ollama's native protocol over HTTP."""
 
     name = "ollama"
     protocol = "ollama"
 
     def __init__(self, api_key=None, base_url=DEFAULT_BASE, *, name="ollama",
-                 static_models=None, timeout=600.0, think: bool | None = None):
+                 static_models=None, timeout=600.0, think: bool | None = None,
+                 local_tier: str = ""):
         super().__init__(api_key, base_url or DEFAULT_BASE, timeout=timeout)
         self.name = name
         self.static_models = list(static_models or [])
         self.think = think
-        self.profile = LocalProfile.detect() if name == "ollama-local" else None
+        self.profile = LocalProfile.detect().tuned(forced=local_tier) if name == "ollama-local" else None
         self._model_details: dict[str, dict] = {}
+        self._limit = 0
 
     async def prepare_context(self, model: str) -> int:
         """Resolve the local budget before the agent builds a request."""
         if self.profile is None:
             return 0
         details = await self._details(model)
-        self.profile = self.profile.with_model(model, details)
+        self.profile = self.profile.with_model(model, details, local_speed.load(self.name, model))
         advertised = details.get("context_length", 0)
-        return min(self.profile.context_tokens, advertised) if advertised else self.profile.context_tokens
+        # A limit the user set for this model is the window to ask for, up to what the model has.
+        wanted = self._limit or self.profile.context_tokens
+        return min(wanted, advertised) if advertised else wanted
+
+    def set_context_limits(self, limit: int, warning: int = 0) -> None:
+        """The agent passes the user's configured limit for the active model."""
+        self._limit = max(0, int(limit or 0))
 
     @property
     def host(self) -> str:
@@ -95,15 +104,23 @@ class Ollama(Provider):
                             continue
                         if chunk.get("error"):
                             raise ProviderError(str(chunk["error"])[:200])
-                        thinking = (chunk.get("message") or {}).get("thinking")
+                        thinking = as_dict(chunk.get("message")).get("thinking")
                         if isinstance(thinking, str):
                             saw_reasoning = True
                             reasoning += thinking
                         for event in _consume(chunk, calls):
                             yield event
                         if chunk.get("done"):
+                            if self.profile is not None:
+                                self.observe_speed(
+                                    model,
+                                    prefill_tokens=_evaluated_tokens(chunk),
+                                    prefill_seconds=_seconds(chunk.get("prompt_eval_duration")),
+                                    decode_tokens=to_int(chunk.get("eval_count")),
+                                    decode_seconds=_seconds(chunk.get("eval_duration")))
                             completed = True
-                            finish = str(chunk.get("done_reason") or "stop")
+                            reason = chunk.get("done_reason")
+                            finish = reason if isinstance(reason, str) and reason else "stop"
                             break
         except httpx.HTTPError as exc:
             raise wrap_transport_error(exc, self.host) from exc
@@ -126,7 +143,7 @@ class Ollama(Provider):
                                              json={"model": model},
                                              headers=self.headers(), timeout=10)
                 if response.status_code < 400:
-                    body = response.json()
+                    body = response_json(response)
                     if isinstance(body, dict) and isinstance(body.get("details"), dict):
                         details = dict(body["details"])
                         lengths = [value for key, value in (body.get("model_info") or {}).items()
@@ -144,12 +161,12 @@ class Ollama(Provider):
                 response = await client.get(f"{self.base_url}/api/tags",
                                             headers=self.headers())
                 raise_for_status(response, self.host)
-                body = response.json()
+                body = response_json(response)
         except httpx.HTTPError as exc:
             raise wrap_transport_error(exc, self.host) from exc
         except (json.JSONDecodeError, ValueError) as exc:
             raise ProviderError(f"{self.host} returned invalid JSON") from exc
-        names = [str(item.get("name")) for item in body.get("models", [])
+        names = [str(item.get("name")) for item in as_list(as_dict(body).get("models"))
                  if isinstance(item, dict) and item.get("name")]
         if not names:
             if self.static_models:
@@ -169,18 +186,18 @@ class Ollama(Provider):
 
 def _consume(chunk: dict, calls: list[ToolCall]) -> list:
     events = []
-    message = chunk.get("message") or {}
-    if isinstance(message, dict):
+    message = as_dict(chunk.get("message"))
+    if message:
         thinking = message.get("thinking")
         if isinstance(thinking, str) and thinking:
             events.append(ThinkingDelta(thinking))
         content = message.get("content")
         if isinstance(content, str) and content:
             events.append(TextDelta(content))
-        for call in message.get("tool_calls") or []:
-            function = (call or {}).get("function") or {}
+        for call in as_list(message.get("tool_calls")):
+            function = as_dict(as_dict(call).get("function"))
             name = function.get("name")
-            if not name:
+            if not name or not isinstance(name, str):
                 continue
             args = function.get("arguments")
             if isinstance(args, str):
@@ -188,9 +205,22 @@ def _consume(chunk: dict, calls: list[ToolCall]) -> list:
             calls.append(ToolCall(f"call_{len(calls)}", str(name),
                                   args if isinstance(args, dict) else {}))
     if chunk.get("done"):
-        events.append(Usage(int(chunk.get("prompt_eval_count") or 0),
-                            int(chunk.get("eval_count") or 0)))
+        events.append(Usage(to_int(chunk.get("prompt_eval_count")), to_int(chunk.get("eval_count"))))
     return events
+
+
+def _evaluated_tokens(chunk: dict) -> int:
+    """Prompt tokens the server actually read. Its count includes tokens served from the
+    cache, which take no time, so only the rest say how fast the machine is."""
+    return max(0, to_int(chunk.get("prompt_eval_count")) - to_int(chunk.get("prompt_eval_cached_count")))
+
+
+def _seconds(nanoseconds) -> float:
+    """Nanoseconds as seconds; anything that is not a sane number counts as no measurement."""
+    try:
+        return max(0.0, float(nanoseconds or 0) / 1e9)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
 
 
 def to_ollama_messages(messages: list[dict], system: str) -> list[dict]:

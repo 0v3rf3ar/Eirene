@@ -870,112 +870,6 @@ async def test_a_stream_that_already_spoke_is_never_restarted(workdir, instant_r
     assert any(isinstance(e, Failed) for e in events)
 
 
-class NativeToolProvider:
-    """A provider that runs its own tools, like the headless CLIs."""
-
-    supports_tools = False
-    protocol = "test"
-
-    async def stream(self, messages, model, *, system="", tools=None, max_tokens=8192):
-        from eirene.providers.base import ProviderTool
-        yield ProviderTool("t1", "Read", "calc.py", "read")
-        yield ProviderTool("t1", "Read", "calc.py", "read", "def add", True, False)
-        yield ProviderTool("t2", "Bash", "pytest -q", "exec")
-        yield ProviderTool("t2", "Bash", "pytest -q", "exec", "boom", True, True)
-        yield TextDelta("all done")
-        yield Done("stop")
-
-    async def models(self):
-        return ["test-model"]
-
-
-async def test_provider_run_tools_are_shown_but_never_executed(workdir):
-    from eirene.core.agent import ToolStarted
-
-    runner = build(workdir, NativeToolProvider())
-    events = await drive(runner)
-    started = [e for e in events if isinstance(e, ToolStarted)]
-    finished = [e for e in events if isinstance(e, ToolFinished)]
-    assert [(e.name, e.label, e.kind) for e in started] == [
-        ("Read", "calc.py", "read"), ("Bash", "pytest -q", "exec")]
-    assert [(e.name, e.result, e.is_error) for e in finished] == [
-        ("Read", "def add", False), ("Bash", "boom", True)]
-    assert text(events) == "all done"
-    assert not any(message.get("role") == "tool" for message in runner.session.messages), \
-        "Eirene must not re-run or record tools the provider already ran"
-
-
-async def test_a_provider_tool_moves_the_status_line(workdir):
-    from eirene.core.agent import Phase
-
-    runner = build(workdir, NativeToolProvider())
-    events = await drive(runner)
-    phases = [e.name for e in events if isinstance(e, Phase)]
-    assert agent_mod.RUNNING in phases, "a running command must show as running"
-
-
-class OwnAgentProvider:
-    """A CLI that brings its own prompt, tools and sandbox."""
-
-    supports_tools = False
-    owns_context = True
-    protocol = "test"
-
-    def __init__(self):
-        self.systems = []
-
-    async def stream(self, messages, model, *, system="", tools=None, max_tokens=8192):
-        self.systems.append(system)
-        yield TextDelta("done")
-        yield Done("stop")
-
-    async def models(self):
-        return ["test-model"]
-
-
-async def test_a_cli_provider_gets_no_eirene_prompt(workdir):
-    provider = OwnAgentProvider()
-    runner = build(workdir, provider)
-    await drive(runner)
-    sent = provider.systems[0]
-    for leaked in ("Sandbox:", "run_command", "ask_user", "start_process",
-                   "browser_inspect", "plan_update", "load_skill"):
-        assert leaked not in sent, f"{leaked} does not exist for this provider"
-    assert runner.tool_specs() is None, "Eirene must not offer it tools either"
-
-
-async def test_skills_are_the_one_thing_a_cli_provider_still_gets(workdir, monkeypatch):
-    from eirene.core import skills as skills_mod
-
-    body = workdir / "demo.md"
-    body.write_text("# Demo\n\nAlways rename the file to demo.txt first.\n",
-                    encoding="utf-8")
-    skill = skills_mod.Skill(name="demo", path=body, title="Demo",
-                             summary="a demo", size=body.stat().st_size)
-    provider = OwnAgentProvider()
-    runner = build(workdir, provider)
-    runner.skills = [skill]
-    await drive(runner)
-    sent = provider.systems[0]
-    assert "Skill: demo" in sent
-    assert "rename the file to demo.txt" in sent, "the body travels, not a pointer"
-    assert "load_skill" not in sent, "it has no tool to load one with"
-
-
-async def test_a_disabled_skill_is_not_sent(workdir):
-    from eirene.core import skills as skills_mod
-
-    body = workdir / "off.md"
-    body.write_text("# Off\n\nsecret guidance\n", encoding="utf-8")
-    skill = skills_mod.Skill(name="off", path=body, title="Off", summary="",
-                             size=body.stat().st_size, enabled=False)
-    provider = OwnAgentProvider()
-    runner = build(workdir, provider)
-    runner.skills = [skill]
-    await drive(runner)
-    assert "secret guidance" not in provider.systems[0]
-
-
 async def test_a_normal_provider_still_gets_the_whole_prompt(workdir):
     provider = Script([TextDelta("ok"), Done("stop")])
     runner = build(workdir, provider)
@@ -983,40 +877,6 @@ async def test_a_normal_provider_still_gets_the_whole_prompt(workdir):
     sent = provider.systems[0]
     assert "Sandbox:" in sent and "ask_user" in sent
     assert runner.tool_specs(), "and its tools"
-
-
-class WritingProvider:
-    """A CLI that reports a file change with its diff."""
-
-    supports_tools = False
-    owns_context = True
-    protocol = "test"
-
-    async def stream(self, messages, model, *, system="", tools=None, max_tokens=8192):
-        from eirene.providers.base import ProviderTool
-        yield ProviderTool("w1", "Write", "donut.c", "write",
-                           preview="--- donut.c\n+++ donut.c\n@@ -0,0 +1 @@\n+int main;")
-        yield ProviderTool("w1", "Write", "donut.c", "write", "created", True, False)
-        yield ProviderTool("b1", "Bash", "gcc donut.c", "exec")
-        yield ProviderTool("b1", "Bash", "gcc donut.c", "exec", "ok", True, False)
-        yield TextDelta("built")
-        yield Done("stop")
-
-    async def models(self):
-        return ["test-model"]
-
-
-async def test_a_cli_file_change_shows_the_diff_card(workdir):
-    from eirene.core.agent import ToolPreview, ToolStarted
-
-    runner = build(workdir, WritingProvider())
-    events = await drive(runner)
-    previews = [e for e in events if isinstance(e, ToolPreview)]
-    started = [e for e in events if isinstance(e, ToolStarted)]
-    assert [(e.name, e.label) for e in previews] == [("Write", "donut.c")], \
-        "the write gets a diff card"
-    assert "+int main;" in previews[0].diff
-    assert [e.name for e in started] == ["Bash"], "a command still gets a plain card"
 
 
 async def test_local_work_batches_continue_when_results_change(workdir):
@@ -1369,3 +1229,81 @@ async def test_background_timeout_wakes_model_with_process_result(workdir, pytho
         assert any(isinstance(e, agent_mod.Phase) and e.name == "idle" for e in events)
     finally:
         await processes.stop(result.process_id)
+
+
+async def test_an_isolated_command_with_expansion_runs_sandboxed_after_one_ordinary_yes(workdir, monkeypatch):
+    """PowerShell's "$($x.Count)" once offered full host access; the sandbox contains it."""
+    from eirene.tools import shell
+    ran = []
+    async def run(command, cwd, **kwargs):
+        ran.append(kwargs.get("isolation"))
+        return shell.ShellResult(command, 0, "2", 0.1)
+    monkeypatch.setattr(shell, "run", run)
+    asked = []
+    agent = build(workdir, Script(
+        [ToolCall("c1", "run_command", {"command": 'Write-Output "$($files.Count)"'}), Done("tool_use")],
+        [TextDelta("done"), Done("stop")]), mode=Mode.MANUAL, execution_isolation="auto")
+
+    async def approve(name, label, preview, reason):
+        asked.append(reason)
+        return "yes"
+
+    agent.approve = approve
+    await drive(agent)
+    assert len(asked) == 1 and "host access" not in asked[0]
+    assert ran == ["auto"], "the command still runs isolated"
+    assert agent.config.get("permissions") == "sandboxed"
+    agent.session.close()
+
+
+async def test_edit_files_runs_through_the_agent_as_one_change(workdir):
+    (workdir / "a.py").write_text("alpha\n", encoding="utf-8")
+    (workdir / "b.py").write_text("beta\n", encoding="utf-8")
+    edits = [{"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+             {"path": "b.py", "old_string": "beta", "new_string": "BETA"}]
+    provider = Script([ToolCall("m1", "edit_files", {"edits": edits}), Done("tool_use")],
+                      [TextDelta("done"), Done("stop")])
+    runner = build(workdir, provider)
+    events = await drive(runner)
+    assert (workdir / "a.py").read_text() == "ALPHA\n"
+    assert (workdir / "b.py").read_text() == "BETA\n"
+    call = runner.session.messages[1]["tool_calls"][0]
+    assert call["label"] == "a.py, b.py"
+    assert "+ALPHA" in call["preview"] and "+BETA" in call["preview"]
+    finished = [e for e in events if isinstance(e, ToolFinished)]
+    assert finished and not finished[0].is_error
+
+
+async def test_edit_files_asks_once_in_manual_mode_and_writes_nothing_when_denied(workdir):
+    (workdir / "a.py").write_text("alpha\n", encoding="utf-8")
+    (workdir / "b.py").write_text("beta\n", encoding="utf-8")
+    edits = [{"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+             {"path": "b.py", "old_string": "beta", "new_string": "BETA"}]
+    provider = Script([ToolCall("m1", "edit_files", {"edits": edits}), Done("tool_use")],
+                      [TextDelta("done"), Done("stop")])
+    runner = build(workdir, provider, mode=Mode.MANUAL)
+    asked = []
+
+    async def approve(name, label, preview, reason):
+        asked.append((name, label, preview))
+        return "no"
+
+    runner.approve = approve
+    await drive(runner)
+    assert len(asked) == 1 and asked[0][0] == "edit_files"
+    assert "+ALPHA" in asked[0][2] and "+BETA" in asked[0][2]
+    assert (workdir / "a.py").read_text() == "alpha\n"
+    assert (workdir / "b.py").read_text() == "beta\n"
+
+
+async def test_edit_files_failure_leaves_every_file_untouched(workdir):
+    (workdir / "a.py").write_text("alpha\n", encoding="utf-8")
+    (workdir / "b.py").write_text("beta\n", encoding="utf-8")
+    edits = [{"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+             {"path": "b.py", "old_string": "nope", "new_string": "BETA"}]
+    provider = Script([ToolCall("m1", "edit_files", {"edits": edits}), Done("tool_use")],
+                      [TextDelta("done"), Done("stop")])
+    runner = build(workdir, provider)
+    events = await drive(runner)
+    assert (workdir / "a.py").read_text() == "alpha\n"
+    assert any(isinstance(e, ToolFinished) and e.is_error for e in events)

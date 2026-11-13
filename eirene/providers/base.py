@@ -33,11 +33,6 @@ def transient_tls_error(detail: str) -> bool:
 
 
 @dataclass
-class ConnectionStatus:
-    text: str
-
-
-@dataclass
 class TextDelta:
     text: str
 
@@ -69,27 +64,6 @@ class Usage:
 
 
 @dataclass
-class PlanUpdate:
-    steps: list[dict[str, str]] = field(default_factory=list)
-    explanation: str = ""
-
-
-@dataclass
-class ProviderTool:
-    """A tool the provider ran itself. Eirene shows it and never runs it."""
-
-    id: str
-    name: str
-    label: str = ""
-    kind: str = "exec"
-    result: str = ""
-    finished: bool = False
-    is_error: bool = False
-    preview: str = ""
-    attachment_id: str = ""
-
-
-@dataclass
 class Done:
     reason: str = "stop"
     response_items: list[dict] | None = None
@@ -98,8 +72,7 @@ class Done:
     anthropic_blocks: list[dict] | None = None
 
 
-Event = (TextDelta | ThinkingDelta | ToolCall | Usage | PlanUpdate
-         | ProviderTool | ConnectionStatus | Done)
+Event = TextDelta | ThinkingDelta | ToolCall | Usage | Done
 
 
 class Provider:
@@ -108,9 +81,6 @@ class Provider:
     name = ""
     protocol = ""
     supports_tools = True
-    # True for CLIs that run their own agent loop, prompt and sandbox. Eirene
-    # is their front end: it sends no instructions of its own beyond skills.
-    owns_context = False
     # Fast mode: the same model on a faster, pricier serving tier. The agent
     # sets the wish from config; each provider sends it only where supported.
     fast = False
@@ -120,6 +90,27 @@ class Provider:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._catalog: dict[str, dict] = {}
+        self._window_checked: set[str] = set()
+
+    def context_window(self, model: str) -> int:
+        """The window this provider advertises for the model, or 0 when it does not say."""
+        from ..core.context_window import advertised
+        return advertised((self._catalog or {}).get(model))
+
+    async def resolve_context_window(self, model: str) -> int:
+        """Like context_window, reading the provider's model list once if that is needed."""
+        if not self.context_window(model) and model not in self._window_checked:
+            self._window_checked.add(model)
+            try:
+                await self.models()
+            except AuthError:
+                raise
+            except ProviderError:
+                pass  # a provider that cannot list its models still answers requests
+            except NotImplementedError:
+                pass
+        return self.context_window(model)
 
     def fast_supported(self, model: str) -> bool:
         """Whether this backend offers a fast tier for the model."""
@@ -231,7 +222,7 @@ def raise_for_status(response: httpx.Response, host: str, model: str = "") -> No
         if quota:
             raise ProviderError(f"{host}: {quota} Check your quota and billing in Google AI Studio, or switch provider with /connect.", status=429)
         try:
-            error = response.json().get("error", {})
+            error = response_json(response).get("error", {})
             error_code = error.get("code", "") if isinstance(error, dict) else ""
         except (ValueError, AttributeError):
             error_code = ""
@@ -306,7 +297,7 @@ def _salvage(text: str) -> str:
 
 def _error_detail(response: httpx.Response) -> str:
     try:
-        body = response.json()
+        body = response_json(response)
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         return tidy_detail(_salvage(response.text or ""))
     if isinstance(body, dict):
@@ -346,7 +337,7 @@ def _retry_after(response: httpx.Response) -> float | None:
 
 def _rpc_details(response):
     try:
-        body = response.json()
+        body = response_json(response)
     except (ValueError, UnicodeDecodeError, httpx.ResponseNotRead):
         return []
     error = body.get("error") if isinstance(body, dict) else None
@@ -404,8 +395,40 @@ async def sse_lines(response: httpx.Response) -> AsyncIterator[tuple[str, str]]:
 def parse_json(text: str) -> Any:
     try:
         return json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         return None
+
+
+def as_dict(value: Any) -> dict:
+    """A JSON object, or an empty one: a server may put any type anywhere."""
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list:
+    return value if isinstance(value, list) else []
+
+
+def to_int(value: Any, default: int = 0) -> int:
+    """A sane non-negative count from whatever the server sent (text, floats, infinity, huge)."""
+    if isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    return number if 0 <= number <= 2 ** 53 else default
+
+
+def response_json(response) -> Any:
+    """response.json() that reports an unreadable body as a ValueError, as every caller expects.
+
+    A server can nest arrays deeper than the parser can follow; that raises RecursionError,
+    which nothing downstream would think to catch.
+    """
+    try:
+        return response.json()
+    except RecursionError as exc:
+        raise ValueError("the response is nested too deeply to read") from exc
 
 
 def loads_arguments(raw: str) -> dict[str, Any]:
@@ -414,13 +437,13 @@ def loads_arguments(raw: str) -> dict[str, Any]:
         return {}
     try:
         value = json.loads(raw)
-    except (json.JSONDecodeError, ValueError):
+    except (json.JSONDecodeError, ValueError, RecursionError):
         repaired = raw.strip()
         for suffix in ("}", '"}', '"}]'):
             try:
                 value = json.loads(repaired + suffix)
                 break
-            except (json.JSONDecodeError, ValueError):
+            except (json.JSONDecodeError, ValueError, RecursionError):
                 continue
         else:
             raise ProviderError("model returned malformed tool arguments")

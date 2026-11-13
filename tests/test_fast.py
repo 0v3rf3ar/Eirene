@@ -13,8 +13,6 @@ from eirene.providers import base
 from eirene.providers.anthropic_compat import AnthropicCompatible
 from eirene.providers.base import Done, TextDelta
 from eirene.providers.chatgpt_plan import ChatGPTPlan
-from eirene.providers.claude_code import ClaudeCode
-from eirene.providers.codex_subscription import CodexSubscription
 from eirene.providers.openai_compat import OpenAICompatible
 from eirene.providers.request_gate import gate_for
 
@@ -145,76 +143,6 @@ async def test_chatgpt_plan_uses_the_catalogs_fast_tier():
     assert [body.get("service_tier") for body in bodies] == ["priority", None, None]
 
 
-class FakeCodexServer:
-    """Answers just enough of the app-server protocol for one turn."""
-
-    def __init__(self, tiers):
-        self.tiers = tiers
-        self.turns: list[dict] = []
-        self.pending: asyncio.Queue = asyncio.Queue()
-
-    async def request(self, method, params):
-        if method == "model/list":
-            return {"data": [{"model": name, "serviceTiers": tiers}
-                             for name, tiers in self.tiers.items()]}
-        if method == "thread/start":
-            return {"thread": {"id": "thread-1"}}
-        if method == "turn/start":
-            self.turns.append(params)
-            await self.pending.put({"method": "turn/completed", "params": {
-                "threadId": "thread-1", "turn": {"id": "turn-1", "status": "completed"}}})
-            return {"turn": {"id": "turn-1"}}
-        return {}
-
-    async def notification(self, timeout):
-        return await self.pending.get()
-
-
-async def test_codex_sends_the_listed_fast_tier_per_turn(workdir):
-    server = FakeCodexServer({"gpt-fast": [{"id": "priority", "name": "Fast",
-                                            "description": "2x speed"}],
-                              "gpt-plain": []})
-    provider = CodexSubscription()
-    provider.set_context(workdir, "auto")
-
-    async def connect():
-        return server
-    provider._server = connect
-    provider.fast = True
-    await drain(provider, "gpt-fast")
-    await drain(provider, "gpt-plain")
-    provider.fast = False
-    await drain(provider, "gpt-fast")
-    assert [turn.get("serviceTierForTurn") for turn in server.turns] == ["priority", None, None]
-    assert await provider.check_fast("gpt-fast")
-    assert not await provider.check_fast("gpt-plain")
-
-
-async def test_claude_code_passes_its_own_fast_mode_setting(workdir, monkeypatch):
-    from eirene.providers import claude_code
-    launched = []
-
-    async def refuse(*argv, **kwargs):
-        launched.append(argv)
-        raise OSError("not started in tests")
-    monkeypatch.setattr(claude_code.asyncio, "create_subprocess_exec", refuse)
-    # CI has no `claude` on PATH; the test is about the arguments, not the lookup.
-    monkeypatch.setattr(ClaudeCode, "_executable", lambda self: "claude")
-    provider = ClaudeCode()
-    provider.set_context(workdir, "auto")
-    provider.fast = True
-    for model in ("opus", "sonnet"):
-        with pytest.raises(Exception):
-            await drain(provider, model)
-    provider.fast = False
-    with pytest.raises(Exception):
-        await drain(provider, "opus")
-
-    def setting(argv):
-        return json.loads(argv[list(argv).index("--settings") + 1])["fastMode"]
-    assert [setting(argv) for argv in launched] == [True, False, False]
-
-
 class FastScript(Script):
     """A stub provider that offers fast mode on one model."""
 
@@ -306,7 +234,7 @@ async def test_typed_fast_on_explains_where_it_works_but_off_always_works(workdi
         await context.__aexit__(None, None, None)
 
 
-async def test_a_catalog_check_lists_fast_once_codex_reports_a_tier(workdir):
+async def test_a_catalog_check_lists_fast_once_the_catalog_reports_a_tier(workdir):
     from eirene.commands import commands
 
     class CatalogScript(FastScript):
@@ -322,7 +250,7 @@ async def test_a_catalog_check_lists_fast_once_codex_reports_a_tier(workdir):
     provider = CatalogScript([Done("stop")])
     app, pilot, context = await start(workdir)
     try:
-        app.agent.use(provider, "chatgpt-subscription", "gpt-fast")
+        app.agent.use(provider, "chatgpt-plan", "gpt-fast")
         assert "fast" not in {command.name for command in commands(app)}
         app.refresh_mode_line()
         await pilot.pause()

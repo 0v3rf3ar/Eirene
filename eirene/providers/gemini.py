@@ -13,7 +13,7 @@ from .history import provider_history
 
 from ..core.errors import ProviderError
 from .base import (Done, Provider, TextDelta, ThinkingDelta, ToolCall, Usage,
-                   parse_json, raise_for_status, sse_lines, wrap_transport_error)
+                   parse_json, raise_for_status, sse_lines, wrap_transport_error, response_json, as_dict, as_list, to_int)
 
 DEFAULT_BASE = "https://generativelanguage.googleapis.com/v1beta"
 # Google's documented sentinel for client-generated calls or imported history.
@@ -104,11 +104,11 @@ class Gemini(Provider):
                         raise_for_status(response, self.host)
                     if response.status_code >= 400:
                         break
-                    body = response.json()
-                    for item in body.get("models", []):
+                    body = as_dict(response_json(response))
+                    for item in as_list(body.get("models")):
                         if not isinstance(item, dict):
                             continue
-                        methods = item.get("supportedGenerationMethods") or []
+                        methods = as_list(item.get("supportedGenerationMethods"))
                         if methods and "generateContent" not in methods:
                             continue
                         name = str(item.get("name", ""))
@@ -116,7 +116,10 @@ class Gemini(Provider):
                             name = name[7:]
                         if name:
                             names.append(name)
+                            # inputTokenLimit is the model's real context window.
+                            self._catalog[name] = item
                     token = body.get("nextPageToken")
+                    token = token if isinstance(token, str) else None
                     if not token or token in seen:
                         break
                     seen.add(token)
@@ -158,9 +161,9 @@ def _clean_schema(schema: Any) -> Any:
 
 
 def _finish(chunk: dict) -> str:
-    for candidate in chunk.get("candidates") or []:
-        if isinstance(candidate, dict) and candidate.get("finishReason"):
-            return str(candidate["finishReason"])
+    for candidate in as_list(chunk.get("candidates")):
+        if isinstance(candidate, dict) and isinstance(candidate.get("finishReason"), str) and candidate["finishReason"]:
+            return candidate["finishReason"]
     return ""
 
 
@@ -168,20 +171,19 @@ def _consume(chunk: dict, calls: list[ToolCall], parts: list[dict] | None = None
     events = []
     usage = chunk.get("usageMetadata")
     if isinstance(usage, dict):
-        events.append(Usage(int(usage.get("promptTokenCount") or 0),
-                            int(usage.get("candidatesTokenCount") or 0)))
-    for candidate in chunk.get("candidates") or []:
+        events.append(Usage(to_int(usage.get("promptTokenCount")), to_int(usage.get("candidatesTokenCount"))))
+    for candidate in as_list(chunk.get("candidates")):
         if not isinstance(candidate, dict):
             continue
-        for part in (candidate.get("content") or {}).get("parts") or []:
+        for part in as_list(as_dict(candidate.get("content")).get("parts")):
             if not isinstance(part, dict):
                 continue
             if parts is not None:
                 # Preserve boundaries and opaque signatures, including empty text
                 # parts sent at the end of a stream. Never merge signed parts.
                 parts.append(copy.deepcopy(part))
-            if "text" in part and part["text"]:
-                text = str(part["text"])
+            if isinstance(part.get("text"), str) and part["text"]:
+                text = part["text"]
                 if part.get("thought"):
                     events.append(ThinkingDelta(text))
                 else:

@@ -15,7 +15,7 @@ from ..core.errors import ProviderError
 from .base import (ANTHROPIC_FAST_BETA, Done, Provider, TextDelta, ThinkingDelta,
                    ToolCall, Usage, _retry_after, anthropic_fast_model,
                    loads_arguments, parse_json, raise_for_status, sse_lines,
-                   wrap_transport_error)
+                   wrap_transport_error, response_json, as_dict, as_list, to_int)
 
 API_VERSION = "2023-06-01"
 
@@ -111,14 +111,15 @@ class AnthropicCompatible(Provider):
                             chunk = parse_json(data)
                             if not isinstance(chunk, dict):
                                 continue
-                            kind = chunk.get("type") or name
+                            kind = chunk.get("type") if isinstance(chunk.get("type"), str) else name
                             if kind == "error":
-                                detail = chunk.get("error") or {}
-                                raise ProviderError(str(detail.get("message") or detail)[:200])
+                                detail = chunk.get("error")
+                                raise ProviderError(str(as_dict(detail).get("message") or detail)[:200])
                             for event in _consume(kind, chunk, blocks):
                                 yield event
                             if kind == "message_delta":
-                                stop = (chunk.get("delta") or {}).get("stop_reason") or stop
+                                reason = as_dict(chunk.get("delta")).get("stop_reason")
+                                stop = reason if isinstance(reason, str) and reason else stop
                             elif kind == "message_stop":
                                 completed = True
                                 break
@@ -153,10 +154,13 @@ class AnthropicCompatible(Provider):
                         raise_for_status(response, self.host)
                     if response.status_code >= 400:
                         break
-                    body = response.json()
-                    names.extend(str(item["id"]) for item in body.get("data", [])
-                                 if isinstance(item, dict) and item.get("id"))
+                    body = as_dict(response_json(response))
+                    listed = [item for item in as_list(body.get("data")) if isinstance(item, dict) and item.get("id")]
+                    names.extend(str(item["id"]) for item in listed)
+                    # Each entry states max_input_tokens, the model's real context window.
+                    self._catalog.update({str(item["id"]): item for item in listed})
                     token = body.get("last_id") if body.get("has_more") else None
+                    token = token if isinstance(token, str) else None
                     if not token or token in seen:
                         break
                     seen.add(token)
@@ -175,31 +179,33 @@ class AnthropicCompatible(Provider):
 
 def _usage(usage: dict) -> Usage:
     # input_tokens excludes cached input, but Eirene's totals and limits count all of it.
-    total = sum(int(usage.get(field) or 0) for field in
+    usage = as_dict(usage)
+    total = sum(to_int(usage.get(field)) for field in
                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    return Usage(total, int(usage.get("output_tokens") or 0))
+    return Usage(total, to_int(usage.get("output_tokens")))
 
 
 def _consume(kind: str, chunk: dict, blocks: dict[int, dict]) -> list:
     events = []
     if kind == "message_start":
-        events.append(_usage(((chunk.get("message") or {}).get("usage")) or {}))
+        events.append(_usage(as_dict(as_dict(chunk.get("message")).get("usage"))))
     elif kind == "content_block_start":
-        index = int(chunk.get("index") or 0)
-        block = chunk.get("content_block") or {}
+        index = to_int(chunk.get("index"))
+        block = as_dict(chunk.get("content_block"))
         blocks[index] = {"type": block.get("type", "text"), "id": block.get("id", ""),
                          "name": block.get("name", ""), "json": "", "block": copy.deepcopy(block)}
-        if block.get("type") == "text" and block.get("text"):
+        if block.get("type") == "text" and isinstance(block.get("text"), str) and block["text"]:
             events.append(TextDelta(block["text"]))
     elif kind == "content_block_delta":
-        index = int(chunk.get("index") or 0)
-        delta = chunk.get("delta") or {}
-        dtype = delta.get("type")
+        index = to_int(chunk.get("index"))
+        delta = as_dict(chunk.get("delta"))
+        dtype = delta.get("type") if isinstance(delta.get("type"), str) else ""
         slot = blocks.get(index)
         field = {"text_delta": "text", "thinking_delta": "thinking", "signature_delta": "signature"}.get(dtype)
         if slot and field:
             block = slot["block"]
-            block[field] = block.get(field, "") + str(delta.get(field, ""))
+            earlier = block.get(field)
+            block[field] = (earlier if isinstance(earlier, str) else "") + str(delta.get(field, ""))
         if dtype == "text_delta":
             events.append(TextDelta(str(delta.get("text", ""))))
         elif dtype == "thinking_delta":
@@ -209,7 +215,7 @@ def _consume(kind: str, chunk: dict, blocks: dict[int, dict]) -> list:
                                              "name": "", "json": "", "block": {"type": "tool_use"}})
             slot["json"] += str(delta.get("partial_json", ""))
     elif kind == "message_delta":
-        usage = chunk.get("usage") or {}
+        usage = as_dict(chunk.get("usage"))
         if usage:
             events.append(_usage(usage))
     return events
@@ -221,9 +227,9 @@ def _flush(blocks: dict[int, dict]) -> list[ToolCall]:
         slot = blocks[index]
         if slot.get("type") != "tool_use" or not slot.get("name"):
             continue
-        calls.append(ToolCall(slot.get("id") or f"call_{index}", slot["name"],
+        calls.append(ToolCall(str(slot.get("id") or f"call_{index}"), str(slot["name"]),
                               loads_arguments(slot["json"]) if slot.get("json") else
-                              slot.get("block", {}).get("input", {})))
+                              as_dict(as_dict(slot.get("block")).get("input"))))
     return calls
 
 

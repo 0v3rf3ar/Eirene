@@ -17,7 +17,9 @@ from ..tools.sandbox import Sandbox
 from . import prompt as prompts
 from . import questions
 from . import skills as skills_mod
-from .errors import Cancelled, EireneError, ProviderError, SandboxError, ToolError, error_kind
+from .text import scrub, scrub_deep
+from .errors import (AuthError, Cancelled, EireneError, ProviderError, RateLimitError, SandboxError,
+                     ToolError, error_kind)
 from .modes import ALLOW, ASK, BLOCK, Mode, decide
 from .session import Message, Session
 from .usage import Usage, estimate_messages, estimate_tokens
@@ -27,11 +29,16 @@ from .mcp import MCPManager
 from .plugins import merged_hooks, merged_mcp_servers
 from . import plans as plan_mod
 from . import artifacts
+from . import context_window as context_window_mod
 from .tool_memory import compact_output, fingerprint
 from .logging import get as get_logger
 
-CHANGE_TOOLS = ("write_file", "edit_file")
-CONTEXT_WARNING = 60_000
+CHANGE_TOOLS = ("write_file", "edit_file", "edit_files")
+# Input budget when no window can be resolved at all (no provider); a model always has one.
+DEFAULT_INPUT_BUDGET = 60_000
+# A provider may refuse a request as too large twice in one call (estimate wrong, then shrunk)
+# before the error is passed on.
+MAX_OVERFLOW_RECOVERIES = 2
 ASIDE_HISTORY = 40
 # Reasoning models spend tokens thinking before they answer.
 TITLE_TOKENS = 1024
@@ -53,19 +60,20 @@ WAITING = "waiting for confirmation"
 
 YES, NO, ALWAYS = "yes", "no", "always"
 
-# Reasons a native provider gives when a command wants to leave its sandbox.
-NATIVE_ESCAPE = "outside its sandbox"
-
-
-def _native_tool_runs_freely(name: str, label: str, reason: str) -> bool:
-    """Whether accept mode lets a native provider's tool run unasked."""
-    if NATIVE_ESCAPE in (reason or "") or name in {"native_execution", "request_full_access"}:
-        return False
-    if name == "run_command":
-        from ..tools.file_changes import changes_files
-        return not changes_files(label)
-    return False
-
+# What reads system facts inside the Windows AppContainer, measured on Windows 11.
+WINDOWS_SANDBOX_GUIDANCE = (
+    " Windows sandbox: WMI/CIM, the service manager and event logs refuse sandboxed callers, so "
+    "systeminfo, tasklist, Get-ComputerInfo, Get-CimInstance, Get-WmiObject, Get-Service, sc query, "
+    "Get-NetIPAddress, Get-NetTCPConnection, Get-Volume, Get-Disk, Get-HotFix and Get-WinEvent fail there. "
+    "Use these instead, which work in the sandbox: OS: Get-ItemProperty "
+    "'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion' (its ProductName says Windows 10 even on Windows 11; CurrentBuild 22000 or later is Windows 11), "
+    "[Environment]::OSVersion, $PSVersionTable; CPU: [Environment]::ProcessorCount and Get-ItemProperty "
+    "'HKLM:\\HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0'; memory: Add-Type -AssemblyName "
+    "Microsoft.VisualBasic; New-Object Microsoft.VisualBasic.Devices.ComputerInfo; disks: "
+    "[System.IO.DriveInfo]::GetDrives(), Get-PSDrive; network: ipconfig /all, netstat -an, "
+    "[System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces(); processes: Get-Process; "
+    "installed services and programs: their HKLM registry keys. Request host access only for what these "
+    "cannot answer, such as service state or event logs.")
 
 @dataclass
 class Phase:
@@ -180,6 +188,7 @@ class Agent:
         self.mode = Mode(config.mode) if config.mode in Mode._value2member_map_ else Mode.MANUAL
         self.provider = None
         self.provider_key = ""
+        self._announced_windows: set[tuple[str, str]] = set()
         self.model = ""
         self.usage = Usage()
         self.skills: list[skills_mod.Skill] = []
@@ -294,16 +303,18 @@ class Agent:
         """Rough token count of the history."""
         return estimate_messages(self.session.messages)
 
+    def context_window(self) -> context_window_mod.Window:
+        """The model's window and where that number came from."""
+        return context_window_mod.resolve(
+            self.provider, self.provider_key, self.model,
+            self.config.model_context_limit(self.provider_key, self.model))
+
     def context_limit(self) -> int:
-        configured = self.config.model_context_limit(self.provider_key, self.model)
-        if configured:
-            return int(configured)
-        window = getattr(self.provider, "context_window", None)
-        return window(self.model) if window else 0
+        return self.context_window().tokens
 
     def _context_input_budget(self, hard: int, reserve: int) -> int:
         ratio = getattr(self.provider, "context_input_ratio", lambda model: 0.8)(self.model)
-        budget = min(int(hard * ratio), hard - reserve) if hard else CONTEXT_WARNING
+        budget = min(int(hard * ratio), hard - reserve) if hard else DEFAULT_INPUT_BUDGET
         threshold = int(self.config.get("context_warning", 0) or 0)
         return min(budget, threshold) if threshold > 0 else budget
 
@@ -315,10 +326,13 @@ class Agent:
 
     async def compaction_budget(self) -> tuple[int, int]:
         """Resolve capacity and reserve instructions, tools and reply space."""
-        hard = self.context_limit()
+        self._configure_provider_context()
         resolve = getattr(self.provider, "resolve_context_window", None)
-        if resolve and not self.config.model_context_limit(self.provider_key, self.model):
-            hard = await resolve(self.model)
+        # A local server states its own window in prepare_context; no model list is needed.
+        if (resolve and getattr(self.provider, "profile", None) is None
+                and not self.config.model_context_limit(self.provider_key, self.model)):
+            await resolve(self.model)
+        hard = self.context_limit()
         prepare = getattr(self.provider, "prepare_context", None)
         local = await prepare(self.model) if prepare else 0
         profile = getattr(self.provider, "profile", None)
@@ -337,7 +351,7 @@ class Agent:
         else:
             # Disabling proactive compaction still recycles history before an
             # over-capacity request. A growing conversation is not a stop cap.
-            budget = hard - reserve if hard else CONTEXT_WARNING
+            budget = hard - reserve if hard else DEFAULT_INPUT_BUDGET
         return hard, budget - overhead
 
     def compaction_target(self, budget: int) -> int:
@@ -407,28 +421,26 @@ class Agent:
             extra += "\n\nCurrent command instructions:\n" + self._turn_instructions
         extra += "\n\n" + self.plugin_runtime.block(self.config)
         from .plugin_resources import guidance
-        extra += "\n\n" + guidance(self.config, native=getattr(self.provider, "owns_context", False),
-                                   delegation=not self._delegation_depth)
-        if not getattr(self.provider, "owns_context", False):
-            instructions = getattr(self.mcp, "instruction_block", None)
-            if instructions:
-                extra += "\n\n" + instructions()
-        return self._base_system_prompt() + extra
+        extra += "\n\n" + guidance(self.config, delegation=not self._delegation_depth)
+        instructions = getattr(self.mcp, "instruction_block", None)
+        if instructions:
+            extra += "\n\n" + instructions()
+        return self._base_system_prompt() + self._model_notes() + extra
+
+    def _model_notes(self) -> str:
+        """Operating notes for the active model; small local profiles keep their own short prompt."""
+        profile = getattr(self.provider, "profile", None)
+        if profile is not None and getattr(profile, "tier", "full") != "full":
+            return ""
+        from .model_profile import notes
+        text = notes(self.provider_key or "", self.model or "")
+        return "\n\n" + text if text else ""
 
     def _base_system_prompt(self) -> str:
         active_skills = self.skills
         if self.plugin_runtime.ponytail_mode == "off":
             active_skills = [s for s in self.skills if s.name != "ponytail:ponytail"]
         self.project = project_mod.discover(self.sandbox.root)
-        if getattr(self.provider, "owns_context", False):
-            # The CLI owns its tools and sandbox; contribute only host guidance,
-            # enabled skills and project instructions, without Eirene tool instructions.
-            from .platforms import guidance
-            return (self.host.prompt_block() + "\n" + guidance(native=True, host=self.host)
-                    + "\n" + self._permission_guidance(native=True)
-                    + "\n" + prompts.TOOL_APPROVAL_GUIDANCE + "\n\n"
-                    + skills_mod.inline_block(active_skills)
-                    + "\n\n" + self.project.instruction_block())
         text = prompts.build(sandbox=str(self.sandbox.root), mode=self.mode.value,
                              os_name={"Darwin": "macOS"}.get(self.host.system, self.host.system),
                              shell=self.host.shell, date=date.today().isoformat(), host=self.host)
@@ -443,7 +455,7 @@ class Agent:
             text = f"{text}\n\nDurable session plan:\n{plan.render()}"
         return text + "\n\n" + self._permission_guidance()
 
-    def _permission_guidance(self, *, native: bool = False) -> str:
+    def _permission_guidance(self) -> str:
         from .permissions import full_access
         if self.mode is Mode.PLAN:
             return "Permissions: plan mode is read-only, regardless of access level."
@@ -453,17 +465,16 @@ class Agent:
                     "Perform authorized work; OS privileges still apply. Use sudo -n when needed. "
                     + ("This approval lasts only until the current response finishes."
                        if self._temporary_permissions is not None else ""))
-        request = ("Use the CLI's native command escalation/approval mechanism. " if native else
-                   "Request execution approval for host actions, or use request_full_access with a concrete reason. ")
+        request = "Request execution approval for host actions, or use request_full_access with a concrete reason. "
         return ("Permissions: sandboxed. " + request + "A yes grants temporary "
                 "full access for host actions until this response finishes, then sandboxing returns automatically. Manual approvals still apply; workspace edit approval never grants host access. "
                 "System installation needs host access; approval must precede execution. "
                 "Do not substitute project dependencies for a requested system installation. "
-                "Do not ask for approval and then claim the tool was executed.")
+                "Do not ask for approval and then claim the tool was executed."
+                + (WINDOWS_SANDBOX_GUIDANCE if platform.system() == "Windows" and self._isolated() else ""))
 
     def tool_specs(self) -> list[dict[str, Any]] | None:
-        if (not self.provider or getattr(self.provider, "owns_context", False)
-                or not self.provider.supports_tools):
+        if not self.provider or not self.provider.supports_tools:
             return None
         specs = tools.specs(include_exec=self.mode is not Mode.PLAN)
         from .plugins import discover
@@ -517,6 +528,11 @@ class Agent:
                 self._aside_reply = ""
                 await self._revoke_turn_access()
 
+    def _isolated(self) -> bool:
+        """Whether this turn's commands run under kernel isolation."""
+        from .permissions import isolation
+        return isolation(self.config) != "none"
+
     def _grant_turn_access(self) -> None:
         from .permissions import full_access
         if self.mode is Mode.PLAN or full_access(self.config):
@@ -539,9 +555,6 @@ class Agent:
         await processes.stop_owned(self.session.id, since=self._temporary_access_started)
         if self._mcp_permissions == "full-access":
             await self.mcp.close()
-        setter = getattr(self.provider, "set_permissions", None)
-        if setter:
-            setter(previous)
         self.session.add_note("permissions", level=previous, scope="turn-ended")
 
     async def _sync_mcp_permissions(self) -> None:
@@ -556,46 +569,11 @@ class Agent:
                 for name, definition in self._mcp_definitions.items()}, self.sandbox.root)
             await self.mcp.ensure()
 
-    async def _approve_native(self, name, label, preview, reason):
-        from .permissions import full_access
-        if self.mode is Mode.PLAN:
-            return NO
-        edit = name in {"native_write_file", "native_edit_file"}
-        approval_key = "session_edits" if edit else name
-        if self.mode is Mode.AUTO and full_access(self.config):
-            return YES
-        if self.mode is Mode.ACCEPT and not edit and _native_tool_runs_freely(name, label, reason):
-            return YES
-        host_approval = not edit and not full_access(self.config)
-        if approval_key in self.always:
-            if host_approval:
-                self._grant_turn_access()
-            return YES
-        if self.approve is None:
-            return NO
-        if host_approval:
-            reason = (reason + "; " if reason else "") + "Yes allows full host access until this response finishes; sandboxing then returns. Manual approvals still apply."
-        answer = await self.approve(name, label, preview, reason)
-        if answer == ALWAYS:
-            self.always.add(approval_key)
-        if host_approval and answer in (YES, ALWAYS):
-            self._grant_turn_access()
-        # Native adapters must not translate this into a standing session grant.
-        return YES if answer == ALWAYS else answer
-
     async def _run(self, text: str, *, record_text: str | None = None,
                    attachments: list[dict] | None = None, files: list[dict] | None = None
                    ) -> AsyncIterator[AgentEvent]:
         if not self.ready:
             yield Failed("no provider selected; run /connect", "config")
-            yield TurnDone(0.0, 0.0, Usage())
-            return
-        if self.tool_groups is not None and getattr(self.provider, "owns_context", False) \
-                and not {"edit", "commands", "web", "mcp", "agents"} <= self.tool_groups:
-            # A provider that runs its own tools cannot honour a narrower grant; fail closed.
-            yield Failed(f"{self.provider_key} runs its own tools, so a restricted tool list "
-                         "cannot be enforced; choose a provider Eirene runs tools for, or allow all tools",
-                         "config")
             yield TurnDone(0.0, 0.0, Usage())
             return
         definitions = merged_mcp_servers(self.config)
@@ -614,14 +592,7 @@ class Agent:
                 "_isolation": isolation(self.config),
                 "_isolate_network": isolate_network(self.config) and definition.get("network") is not True}
                 for name, definition in definitions.items()}, self.sandbox.root)
-        native_plugins = getattr(self.provider, "set_plugins", None)
-        if native_plugins:
-            native_definitions = {} if self.mode is Mode.PLAN else dict(definitions)
-            if getattr(self.provider, "owns_context", False):
-                from ..providers.attachment_reader import definition
-                native_definitions["eirene_attachments"] = definition(self.session.id)
-            native_plugins(native_definitions)
-        if (self.mode is Mode.PLAN or getattr(self.provider, "owns_context", False)
+        if (self.mode is Mode.PLAN
                 or self.tool_groups is not None and "mcp" not in self.tool_groups
                 or self.mcp_servers is not None and not definitions):
             await self.mcp.close()
@@ -726,32 +697,6 @@ class Agent:
                         usage_in = max(usage_in, event.input_tokens)
                         usage_out = max(usage_out, event.output_tokens)
                         yield Tokens(usage_in, usage_out)
-                    elif isinstance(event, pbase.PlanUpdate):
-                        yield PlanChanged(event.steps, event.explanation)
-                    elif isinstance(event, pbase.ProviderTool):
-                        # The provider already ran it; only show the work.
-                        if event.finished:
-                            output = artifacts.Writer()
-                            output.feed(event.result)
-                            output.close()
-                            self.session.add_note("provider_tool", id=event.id, name=event.name,
-                                label=event.label, finished=True, result=event.result[:24000],
-                                is_error=event.is_error, artifact_id=output.id)
-                            yield ToolFinished(event.id, event.name, event.label,
-                                               event.result[:24000], event.is_error, 0.0, output.id)
-                            continue
-                        self.session.add_note("provider_tool", id=event.id, name=event.name,
-                                              label=event.label, finished=False,
-                                              attachment_id=event.attachment_id)
-                        yield Phase(RUNNING if event.kind == tools.EXEC else
-                                    (WRITING if event.kind == tools.WRITE
-                                     else THINKING))
-                        if event.preview:
-                            yield ToolPreview(event.id, event.name, event.label,
-                                              event.preview)
-                        else:
-                            yield ToolStarted(event.id, event.name, event.label,
-                                              event.kind, event.attachment_id)
                     elif isinstance(event, Done):
                         finish = event.reason
                         response_items = event.response_items
@@ -901,15 +846,36 @@ class Agent:
                               output_tokens=turn_usage.output_tokens, ts=finished)
         yield TurnDone(seconds, first_token, turn_usage, status, finished)
 
-    async def _budget_context(self):
-        if getattr(self.provider, "owns_context", False):
-            return
-        from .compact import compact
+    async def _budget_context(self, force: bool = False):
+        """Make the history fit: clear old tool outputs first, summarise only if that is not enough.
+
+        force is for a request the provider has just refused as too large: our estimate was
+        too low, so aim well below it instead of trusting it.
+        """
+        from .compact import compact, microcompact
         hard, budget = await self.compaction_budget()
         if budget <= 0:
             raise ProviderError("instructions, tools and response allowance exceed the model context budget")
-        if self.context_size() <= budget:
+        if force:
+            budget = max(1, min(budget, int(self.context_size() * 0.6)))
+        elif self.context_size() <= budget:
             return
+        window = self.context_window()
+        announced = (self.provider_key, self.model)
+        if window.source == "assumed" and announced not in self._announced_windows:
+            self._announced_windows.add(announced)
+            yield Notice(f"the context window of {self.model} is unknown, so Eirene assumes "
+                         f"{window.tokens:,} tokens. If the real one is smaller it is learned from the "
+                         "first error; to set it, add the model to window_limits in your config.")
+        cleared_history, cleared, saved = microcompact(self.session.messages)
+        if cleared:
+            self.session.replace_history(cleared_history, "")
+            self.session.add_note("context_microcompacted", cleared=cleared, saved=saved)
+            yield Notice(f"cleared {cleared} old tool output{'s' if cleared != 1 else ''} "
+                         f"(about {saved:,} tokens); the full text stays readable with read_output",
+                         transient=True)
+            if self.context_size() <= int(budget * 0.8):
+                return
         yield Notice("preparing conversation memory", transient=True, phase="working")
         stages = asyncio.Queue()
         task = asyncio.create_task(compact(self.session, self.provider, self.model,
@@ -936,7 +902,8 @@ class Agent:
         parallel_names = {"read_file", "list_dir", "glob", "search_text", "find_symbol", "find_references", "read_output"}
         unique = len({fingerprint(c.name, c.arguments) for c in calls}) == len(calls)
         parallel = len(calls) > 1 and unique and not any(merged_hooks(self.config).values()) and all(
-            c.name in parallel_names and not tools.sandbox_escape(c.name, c.arguments, self.sandbox)
+            c.name in parallel_names and not tools.sandbox_escape(c.name, c.arguments, self.sandbox,
+                                                                  isolated=self._isolated())
             for c in calls)
         if parallel and not self.pending_input:
             queue = asyncio.Queue(maxsize=64)
@@ -970,6 +937,29 @@ class Agent:
                     stopped = True
                 yield event
 
+    @staticmethod
+    def _scrubbed(event):
+        """Whatever a provider sends, lone surrogates never get past this point: they break
+        the session log, the next request and the screen."""
+        if isinstance(event, (TextDelta, ThinkingDelta)):
+            event.text = scrub(event.text)
+        elif isinstance(event, ToolCall):
+            event.id, event.name = scrub(event.id), scrub(event.name)
+            event.arguments = scrub_deep(event.arguments)
+        elif isinstance(event, Done):
+            event.response_items = scrub_deep(event.response_items)
+            event.gemini_parts = scrub_deep(event.gemini_parts)
+            event.anthropic_blocks = scrub_deep(event.anthropic_blocks)
+            event.reasoning_content = scrub(event.reasoning_content)
+        return event
+
+    @staticmethod
+    def _is_overflow(exc: ProviderError) -> bool:
+        """A request refused for its size, not for a rate limit or a bad key."""
+        if isinstance(exc, (RateLimitError, AuthError)) or getattr(exc, "status", None) not in (None, 400, 413, 422):
+            return False
+        return context_window_mod.is_overflow(exc.user_message())
+
     async def _recover_local(self, reason: str) -> bool:
         """Keep recovery explicit when a local model cannot make progress."""
         options = ["Try a different approach", "Continue", "Pause and switch models"]
@@ -987,25 +977,36 @@ class Agent:
         attempts = self.retry_attempts
         delay = RETRY_DELAY
         attempt = 0
+        overflows = 0
         while True:
             attempt += 1
             produced = False
             waiting = attempt > 1
             try:
                 async for event in self._stream_once():
-                    if isinstance(event, (Notice, pbase.ConnectionStatus)):
+                    if isinstance(event, Notice):
                         waiting = True
                     elif waiting and not isinstance(event, pbase.Usage):
                         yield Phase(ANSWERING if isinstance(event, TextDelta) else THINKING)
                         waiting = False
-                    if not isinstance(event, (Notice, pbase.ConnectionStatus, pbase.Usage)):
+                    if not isinstance(event, (Notice, pbase.Usage)):
                         produced = True
-                    if isinstance(event, pbase.ConnectionStatus):
-                        yield Notice(event.text, transient=True, phase="reconnecting")
-                    else:
-                        yield event
+                    yield event
                 return
             except ProviderError as exc:
+                if (not produced and overflows < MAX_OVERFLOW_RECOVERIES and self._is_overflow(exc)):
+                    overflows += 1
+                    limit = context_window_mod.parse_limit(exc.user_message())
+                    if limit and limit < self.context_limit():
+                        context_window_mod.learn(self.provider_key, self.model, limit)
+                    self.session.add_note("context_overflow", limit=limit, attempt=overflows)
+                    named = f" (its limit is {limit:,} tokens)" if limit else ""
+                    yield Notice(f"the model refused the request as too large{named}; "
+                                 "compacting and trying again", transient=True, phase="working")
+                    async for event in self._budget_context(force=True):
+                        yield event
+                    attempt -= 1  # making room is not a retry of a failing connection
+                    continue
                 if produced or not exc.retryable:
                     raise
                 if attempt == attempts:
@@ -1037,13 +1038,6 @@ class Agent:
         """One provider call."""
         assert self.provider is not None
         self._configure_provider_context()
-        configure = getattr(self.provider, "set_context", None)
-        setter = getattr(self.provider, "set_permissions", None)
-        if setter:
-            setter(self.config.get("permissions", "sandboxed"))
-        if configure:
-            configure(self.sandbox.root, self.mode.value,
-                      self._approve_native if self.approve is not None else None, self.choose)
         queue: asyncio.Queue = asyncio.Queue(maxsize=256)
         sentinel = object()
 
@@ -1051,13 +1045,24 @@ class Agent:
             try:
                 async for event in self.provider.stream(
                         list(self.session.messages), self.model,
-                        system=self.system_prompt(), tools=self.tool_specs(),
+                        system=scrub(self.system_prompt()), tools=scrub_deep(self.tool_specs()),
                         max_tokens=self.max_tokens):
                     await queue.put(event)
             except asyncio.CancelledError:
                 raise
-            except BaseException as exc:  # noqa: BLE001
+            except EireneError as exc:
                 await queue.put(exc)
+            except BaseException as exc:  # noqa: BLE001
+                # Whatever a server or a buggy adapter makes the parser raise (a wrongly typed
+                # field, nesting too deep to read) is a failed request, not a crashed program.
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+                    await queue.put(exc)
+                else:
+                    self.logger.warning("provider.unreadable_response", extra={
+                        "session_id": self.session.id, "error_type": type(exc).__name__,
+                        "error": str(exc)[:300]})
+                    await queue.put(ProviderError(
+                        f"the provider sent a response Eirene could not read ({type(exc).__name__})"))
             else:
                 await queue.put(sentinel)
 
@@ -1074,7 +1079,11 @@ class Agent:
                     break
                 if isinstance(item, BaseException):
                     raise item
-                yield item
+                yield self._scrubbed(item)
+            take = getattr(self.provider, "take_profile_note", None)
+            note = take() if take else ""
+            if note:
+                yield Notice(note)
         finally:
             if not task.done():
                 task.cancel()
@@ -1091,6 +1100,17 @@ class Agent:
             result = f"Call not executed: {exc.user_message()}. Correct the request before continuing."
             self.session.add_tool_result(call.id, call.name, result, True)
             yield Notice(result, transient=True, phase="adjusting approach")
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError, RuntimeError,
+                UnicodeError, OverflowError) as exc:
+            # A malformed request (wrong types, odd bytes in a path) is the model's mistake to
+            # correct, not a reason to end the whole turn.
+            self.logger.warning("tool.malformed_call", extra={
+                "session_id": self.session.id, "tool": call.name[:80],
+                "error_type": type(exc).__name__, "error": str(exc)[:300]})
+            result = (f"Call not executed: the request for {call.name[:80]} was malformed "
+                      f"({type(exc).__name__}: {str(exc)[:200]}). Correct the request before continuing.")
+            self.session.add_tool_result(call.id, call.name, result, True)
+            yield ToolFinished(call.id, call.name, "", result, True, 0.0)
 
     async def _handle_checked(self, call: ToolCall, *, output_share: int = 1) -> AsyncIterator[AgentEvent]:
         """Approve and execute one tool call."""
@@ -1133,7 +1153,7 @@ class Agent:
         # invalidate local observations; a new user turn starts a fresh ledger.
         cacheable = call.name in {
             "read_file", "list_dir", "glob", "search_text", "read_output",
-            "write_file", "edit_file", "run_command", "start_process",
+            "write_file", "edit_file", "edit_files", "run_command", "start_process",
         }
         from ..tools import processes
         if (cacheable and cached and cached[3] == self._work_revision
@@ -1152,7 +1172,10 @@ class Agent:
         paths = tools.escape_paths(call.name, call.arguments) if call.name in CHANGE_TOOLS else []
         instruction_parts = []
         for path in paths:
-            target = (self.sandbox.root / path).expanduser().resolve()
+            try:
+                target = (self.sandbox.root / path).expanduser().resolve()
+            except (OSError, RuntimeError, ValueError):
+                continue                    # the tool reports an unusable path itself
             block = project_mod.scoped_instructions(self.sandbox.root, target)
             if block and block not in self._scoped_seen:
                 self._scoped_seen.add(block)
@@ -1165,7 +1188,8 @@ class Agent:
         # Only granted servers are started for an unattended run, so their calls
         # were approved when the run was set up.
         escape = (("" if self.mcp_servers is not None else "external MCP tool requires explicit approval")
-                  if is_mcp else tools.sandbox_escape(call.name, call.arguments, self.sandbox))
+                  if is_mcp else tools.sandbox_escape(call.name, call.arguments, self.sandbox,
+                                                      isolated=self._isolated()))
         if call.name == "request_full_access":
             if not str(call.arguments.get("reason", "")).strip():
                 raise ToolError("reason is required for temporary full access")
@@ -1492,7 +1516,10 @@ class Agent:
                 tools.validate_arguments(call.name, call.arguments)
         except ToolError:
             return record
-        label = tools.describe(call.name, call.arguments, self.sandbox)
+        try:
+            label = tools.describe(call.name, call.arguments, self.sandbox)
+        except (EireneError, ValueError, TypeError, KeyError, AttributeError, OSError, RuntimeError):
+            label = ""
         if label:
             record["label"] = label
         if call.name in CHANGE_TOOLS:

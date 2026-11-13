@@ -19,12 +19,14 @@ from urllib.parse import urlparse
 import httpx
 
 from ..core.errors import AuthError, ConnectionFailed, ProviderError
-from .local_profile import LocalProfile
+from . import local_speed
+from .local_profile import TIERS as _TIERS, LocalProfile, Measured
+from .base import response_json, to_int
 from .openai_compat import OpenAICompatible
 
 # How long a reading of the server is reused: it can restart with other settings.
 INFO_TTL = 30.0
-TIERS = ("compact", "balanced", "full")
+TIERS = _TIERS
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 START_ADVICE = ("start it with: llama-server -m /path/to/model.gguf, then use the address it "
                 "prints; the default port differs between llama.cpp versions")
@@ -46,10 +48,10 @@ def context_tier(context: int) -> str:
     return "balanced" if context < 32768 else "full"
 
 
-class LlamaCpp(OpenAICompatible):
+class LlamaCpp(Measured, OpenAICompatible):
     """A running llama-server, local or on another machine."""
 
-    def __init__(self, api_key, base_url, *, timeout=600.0, think: bool = True):
+    def __init__(self, api_key, base_url, *, timeout=600.0, think: bool = True, local_tier: str = ""):
         url = base_url.rstrip("/")
         parsed = urlparse(url)
         # The server prints its root address; accept that as well as the API root.
@@ -60,7 +62,7 @@ class LlamaCpp(OpenAICompatible):
         # A proxy in the environment cannot reach this machine's own server.
         self.trust_env = not self.is_local
         self.think = think
-        self.profile = LocalProfile.detect()
+        self.profile = LocalProfile.detect().tuned(forced=local_tier)
         self._info: dict[str, tuple[float, ServerInfo]] = {}
         self._wire_names: dict[str, str] = {}
 
@@ -101,9 +103,10 @@ class LlamaCpp(OpenAICompatible):
         """Choose the profile from what the running server really has."""
         info = await self._read_info(model)
         details = {"parameter_size": f"{info.parameters / 1e9:.2f}B"} if info.parameters else None
-        profile = self.profile.with_model(model, details)
-        # Another machine's hardware says nothing about this one's.
-        ceiling = profile.tier if self.is_local else "full"
+        profile = self.profile.with_model(model, details, local_speed.load(self.name, model))
+        # Another machine's hardware says nothing about this one's; its measured speed does.
+        measured = bool(profile.prefill_tps or profile.decode_tps or profile.forced)
+        ceiling = profile.tier if self.is_local or measured else "full"
         if info.context:
             ceiling = min(ceiling, context_tier(info.context), key=TIERS.index)
         self.profile = dataclasses.replace(profile, tier=ceiling)
@@ -111,6 +114,21 @@ class LlamaCpp(OpenAICompatible):
             return info.context
         fallback = self.profile.context_tokens
         return min(fallback, info.trained_context) if info.trained_context else fallback
+
+    def observe_chunk(self, model: str, chunk: dict) -> None:
+        """llama-server ends a reply with its own timings: milliseconds spent on prompt and reply."""
+        timings = chunk.get("timings")
+        if not isinstance(timings, dict):
+            return
+        try:
+            self.observe_speed(
+                model,
+                prefill_tokens=to_int(timings.get("prompt_n")),
+                prefill_seconds=float(timings.get("prompt_ms") or 0) / 1000,
+                decode_tokens=to_int(timings.get("predicted_n")),
+                decode_seconds=float(timings.get("predicted_ms") or 0) / 1000)
+        except (TypeError, ValueError, OverflowError):
+            return
 
     def supports_images(self, model: str) -> bool | None:
         cached = self._info.get(model)
@@ -191,7 +209,7 @@ class LlamaCpp(OpenAICompatible):
                 response = await client.get(f"{self.base_url}/models", headers=self.headers(), timeout=10)
                 if response.status_code >= 400:
                     return None
-                listed = _model_entry(response.json(), wire)
+                listed = _model_entry(response_json(response), wire)
                 info = _info_from_model(listed)
                 if info.context and info.vision is not None:
                     return info
@@ -200,7 +218,7 @@ class LlamaCpp(OpenAICompatible):
                 response = await client.get(f"{self.server_root}/props", headers=self.headers(), timeout=10,
                                             params={"model": wire, "autoload": "false"})
                 if response.status_code < 400:
-                    _add_props(info, response.json())
+                    _add_props(info, response_json(response))
                 return info
         except (httpx.HTTPError, json.JSONDecodeError, ValueError):
             return None

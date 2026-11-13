@@ -14,7 +14,7 @@ from .history import provider_history
 from ..core.errors import ProviderError
 from .base import (Done, Provider, TextDelta, ThinkingDelta, ToolCall, Usage,
                    loads_arguments, parse_json, raise_for_status, sse_lines,
-                   wrap_transport_error)
+                   wrap_transport_error, response_json, as_dict, as_list, to_int)
 
 
 # OpenAI models with Priority processing, which OpenAI now calls Fast mode.
@@ -107,11 +107,14 @@ class OpenAICompatible(Provider):
                             continue
                         if chunk.get("error"):
                             raise ProviderError(str(chunk["error"])[:200])
-                        choices = chunk.get("choices") or []
-                        delta = (choices[0].get("delta") or {}) if choices else {}
+                        choices = as_list(chunk.get("choices"))
+                        delta = as_dict(as_dict(choices[0]).get("delta")) if choices else {}
                         if isinstance(delta.get("reasoning_content"), str):
                             saw_reasoning = True
                             reasoning += delta["reasoning_content"]
+                        observe = getattr(self, "observe_chunk", None)
+                        if observe is not None:
+                            observe(model, chunk)
                         for event in _consume(chunk, pending):
                             yield event
                         reason = _finish_reason(chunk)
@@ -145,7 +148,7 @@ class OpenAICompatible(Provider):
                     response = await client.get(f"{self.base_url}/models",
                                                 headers=self.headers())
                     if response.status_code < 400:
-                        body = response.json()
+                        body = response_json(response)
                         names = _model_names(body)
                         if names:
                             self._catalog = {item["id"]: item for item in body.get("data") or []
@@ -179,9 +182,10 @@ def _model_names(body: Any) -> list[str]:
 
 
 def _finish_reason(chunk: dict) -> str:
-    choices = chunk.get("choices") or []
+    choices = as_list(chunk.get("choices"))
     if choices and isinstance(choices[0], dict):
-        return choices[0].get("finish_reason") or ""
+        reason = choices[0].get("finish_reason")
+        return reason if isinstance(reason, str) else ""
     return ""
 
 
@@ -189,9 +193,8 @@ def _consume(chunk: dict, pending: dict[int, dict]) -> list:
     events = []
     usage = chunk.get("usage")
     if isinstance(usage, dict):
-        events.append(Usage(int(usage.get("prompt_tokens") or 0),
-                            int(usage.get("completion_tokens") or 0)))
-    choices = chunk.get("choices") or []
+        events.append(Usage(to_int(usage.get("prompt_tokens")), to_int(usage.get("completion_tokens"))))
+    choices = as_list(chunk.get("choices"))
     if not choices or not isinstance(choices[0], dict):
         return events
     delta = choices[0].get("delta") or {}
@@ -207,14 +210,14 @@ def _consume(chunk: dict, pending: dict[int, dict]) -> list:
         for part in content:
             if isinstance(part, dict) and part.get("type") == "text":
                 events.append(TextDelta(str(part.get("text", ""))))
-    for call in delta.get("tool_calls") or []:
+    for call in as_list(delta.get("tool_calls")):
         if not isinstance(call, dict):
             continue
-        index = int(call.get("index") or 0)
+        index = to_int(call.get("index"))
         slot = pending.setdefault(index, {"id": "", "name": "", "args": ""})
         if call.get("id"):
             slot["id"] = str(call["id"])
-        function = call.get("function") or {}
+        function = as_dict(call.get("function"))
         if function.get("name"):
             slot["name"] = str(function["name"])
         if function.get("arguments"):
@@ -235,7 +238,7 @@ def _flush(pending: dict[int, dict], *, strict=False) -> list[ToolCall]:
             seen.add(slot["id"])
             try:
                 arguments = json.loads(slot["args"])
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, RecursionError) as exc:
                 raise ProviderError("model returned invalid tool arguments; no tools were executed") from exc
             if not isinstance(arguments, dict):
                 raise ProviderError("model returned non-object tool arguments; no tools were executed")
