@@ -4,7 +4,7 @@
 
 On Windows, Eirene runs commands, managed processes, diagnostics, hooks and MCP stdio servers inside an AppContainer, a kernel-enforced Windows security boundary. This page explains what that means in practice. For an overview of all systems, see [Platform support](platform-support.md).
 
-With [full access](../guides/modes-and-permissions.md#full-access), commands run normally instead. External providers such as Claude Code manage their own boundaries.
+With [full access](../guides/modes-and-permissions.md#full-access), commands run normally instead.
 
 ## How a command is started
 
@@ -35,18 +35,22 @@ Plan mode blocks arbitrary commands and uses Eirene's own validated file and sea
 
 ## Compatibility adjustments
 
-Two Windows behaviors would break common developer tools, so Eirene handles them:
+Several Windows behaviors would break common developer tools, so Eirene handles them:
 
 **Python's private folders.** Since CPython 3.12.4, `os.mkdir(path, 0o700)` creates a folder that no AppContainer can open, which breaks `tempfile.mkdtemp`, `venv`, pip and pytest. Sandboxed commands get a small `sitecustomize`, through `PYTHONPATH`, that adds only the command's own profile to these folders. It then runs any `sitecustomize` your project has, and does nothing outside the sandbox.
 
 **Low-integrity files.** Windows labels everything an AppContainer creates as Low integrity, and runs a program with that label at Low integrity even when you start it yourself. A virtual environment built in the sandbox could then not read its own `pyvenv.cfg`. So while a command runs, Eirene watches for new `.exe` and `.com` files and restores the normal Medium label on them when it ends. Data files keep the Low label, which only limits
 writes by lower-integrity processes.
 
+**PowerShell scripts.** An AppContainer cannot read the execution policy from the registry, so PowerShell would refuse every script, including `npm.ps1` and `npx.ps1`, with "AuthorizationManager check failed". Sandboxed commands get the policy you set for Windows PowerShell through `PSExecutionPolicyPreference`, and group policy still applies on top.
+
+**Linked `PATH` folders.** An AppContainer cannot pass through a junction or symlink whose own ACL does not admit it, even when the target is granted, which made `node` "not recognized" with nvm-windows (`C:\nvm4w\nodejs`) or fnm. Sandboxed commands see such `PATH` entries at their targets.
+
 ## MCP servers and hooks
 
 MCP stdio servers run in the workspace's profile, with their configured read and write paths granted for the server's lifetime, and network only if their definition allows it.
 
-Trusted plugin hooks run through `cmd`, which expands `%PLUGIN_ROOT%`-style variables and runs `.cmd` wrappers.
+Trusted plugin hooks run through `cmd`, which expands `%PLUGIN_ROOT%`-style variables and runs `.cmd` wrappers. A hook's interpreter, such as `node`, is granted before the hook's first run, so a Node.js installed during a session works without restarting Eirene.
 
 Whether a program works depends on whether its executable, DLLs and configuration are reachable through these grants.
 

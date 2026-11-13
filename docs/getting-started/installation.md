@@ -10,7 +10,7 @@ it for your user account. You do not need Python or administrator rights.
 
 | System | Processor | Installed to |
 | --- | --- | --- |
-| Linux | AMD64 or ARM64 | `~/.local/bin` |
+| Linux (glibc or musl, such as Alpine) | AMD64 or ARM64 | `~/.local/bin` |
 | macOS | Apple Silicon | `~/.local/bin` |
 | Windows | AMD64 | `%LOCALAPPDATA%\Programs\eirene` |
 
@@ -29,6 +29,10 @@ The installer adds `~/.local/bin` to `PATH` in each shell profile it finds, afte
 backing up the profile. A running shell cannot pick that change up by itself, so the
 installer finishes by printing the command that refreshes yours, such as
 `source ~/.bashrc`. Opening a new terminal works too.
+
+On Alpine and other musl distributions, install the prerequisites first, because
+Alpine has neither Bash nor curl (the installer picks the musl build by itself):
+`apk add bash curl libgcc libstdc++ bubblewrap`.
 
 On Linux, the installer also starts an empty Bubblewrap sandbox, the same kind Eirene
 uses to run commands. If that fails, it tells you why and how to fix it: usually a

@@ -34,7 +34,9 @@ Type `/` to browse commands, or run `/help`. Commands that open a menu expect yo
 | `/subagents [parent\|root\|SESSION_ID]` | [Browse](../guides/subagents.md#browse-subagent-sessions) subagent sessions. |
 | `/compact` | [Summarize](../guides/context-and-usage.md#compaction) the conversation to reduce context. |
 | `/clear` | [Delete](../guides/sessions.md#clear-a-conversation) the current conversation, plan and usage counters. |
+| `/bg` | [Close the window and keep running](../guides/background-sessions.md) in the background, with nothing stopped. |
 | `/btw QUESTION` | [Ask a side question](../guides/side-questions.md) that is not saved. |
+| `/webui [port\|stop\|status]` | [Open Eirene in your browser](../guides/web-ui.md), on a free port or the one you give. |
 | `/usage` | [Show](../guides/context-and-usage.md#see-your-usage) tokens, context estimate, model breakdown and cost estimate. |
 
 ## Skills, plugins and external tools
@@ -98,7 +100,8 @@ eirene [options]
 | `-h`, `--help` | Show help. |
 | `-v`, `--version` | Print the version. |
 | `-C DIR`, `--directory DIR` | Set the workspace, which must exist. Defaults to the current directory. |
-| `--resume [UUID]` | [Open a saved session](../guides/sessions.md#resume-from-your-shell), or choose from a list. |
+| `--resume [UUID]` | [Open a saved session](../guides/sessions.md#resume-from-your-shell), or choose from a list. With the id of a [background session](../guides/background-sessions.md#bring-it-back), attach this terminal to it. |
+| `ls` | [List](../guides/background-sessions.md#list-them) the sessions that are running, in a terminal or in the background, and what each is doing. With `--background`, only those without a terminal; with `--json`, machine-readable. |
 | `--continue` | Open the most recent session in this workspace. |
 | `--doctor` | Print [read-only diagnostics](../help/troubleshooting.md#run-the-diagnostics). |
 | `--no-color` | Disable color. |

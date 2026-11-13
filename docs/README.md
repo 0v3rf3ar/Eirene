@@ -22,6 +22,7 @@ New to Eirene? Follow [Installation](getting-started/installation.md), then [You
 **Using the interface**
 
 - [Terminal interface](guides/terminal-interface.md): compose messages, keyboard shortcuts, attachments, copying and SSH.
+- [Web interface](guides/web-ui.md): the same agent in your browser, with all your sessions in a list.
 - [Modes and permissions](guides/modes-and-permissions.md): what Eirene may do without asking, and the sandbox.
 - [Appearance and accessibility](guides/appearance.md): themes, reduced motion, colors and the companion.
 - [Notifications](guides/notifications.md): desktop alerts when work finishes.
@@ -39,6 +40,7 @@ New to Eirene? Follow [Installation](getting-started/installation.md), then [You
 **Managing conversations**
 
 - [Sessions](guides/sessions.md): resume, search, export, import and clear.
+- [Background sessions](guides/background-sessions.md): close the window with `/bg`, keep the session running, list it with `eirene ls`, attach again.
 - [Context and usage](guides/context-and-usage.md): compaction, context limits, recaps, tokens and costs.
 - [Context shifting](guides/context-shifting.md): how Eirene adapts to local models.
 - [Side questions](guides/side-questions.md): ask something without adding it to the conversation.
