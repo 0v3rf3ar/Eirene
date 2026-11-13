@@ -48,6 +48,7 @@ def test_release_archives_preserve_binary_and_license(target, tmp_path):
     binary.write_bytes(b'release binary\x00\xff')
     archive = packager.package(target, binary, tmp_path / 'release', '0.1.7b1')
     label = {'linux-amd64': 'Linux-amd64', 'linux-arm64': 'Linux-arm64',
+             'linux-musl-amd64': 'Linux-musl-amd64', 'linux-musl-arm64': 'Linux-musl-arm64',
              'macos-silicon': 'MacOS-silicon', 'windows-amd64': 'Windows-amd64'}[target]
     extension = 'zip' if target == 'windows-amd64' else 'tar.gz'
     assert archive.name == f'eirene-{label}-0.1.7b1.{extension}'
@@ -62,6 +63,20 @@ def test_release_archives_preserve_binary_and_license(target, tmp_path):
             assert bundle.getmember('eirene').mode == 0o755
             assert bundle.extractfile('eirene').read() == binary.read_bytes()
     assert list(archive.parent.iterdir()) == [archive]
+
+
+def test_musl_and_glibc_builds_need_their_own_libc(monkeypatch):
+    monkeypatch.setattr(packager.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(packager.platform, 'machine', lambda: 'x86_64')
+    for musl, target, ok in ((True, 'linux-musl-amd64', True), (False, 'linux-musl-amd64', False),
+                             (True, 'linux-amd64', False), (False, 'linux-amd64', True)):
+        monkeypatch.setattr(packager.Path, 'glob',
+                            lambda self, pattern, musl=musl: iter([self] if musl else []))
+        if ok:
+            packager.check_host(target)
+        else:
+            with pytest.raises(SystemExit):
+                packager.check_host(target)
 
 
 @pytest.fixture

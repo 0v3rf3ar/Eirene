@@ -21,6 +21,7 @@ datas += [(str(ROOT / "pyproject.toml"), ".")]
 datas += [(str(ROOT / "img" / "Eirene.png"), "img")]
 datas += [(str(ROOT / "eirene" / "ui" / "logo.gray.zlib"), "eirene/ui")]
 datas += [(str(ROOT / "eirene" / "ui" / "companion_assets"), "eirene/ui/companion_assets")]
+datas += [(str(ROOT / "eirene" / "webui" / "static"), "eirene/webui/static")]
 _bundle = ROOT / "eirene" / "plugins"
 datas += [(str(path), str(path.parent.relative_to(ROOT)).replace("\\", "/"))
           for path in sorted(_bundle.rglob("*"))
@@ -28,6 +29,9 @@ datas += [(str(path), str(path.parent.relative_to(ROOT)).replace("\\", "/"))
 
 hiddenimports += [
     "eirene.commands.agents",
+    "eirene.commands.bg",
+    "eirene.detach",
+    "eirene.background_cli",
     "eirene.commands.btw",
     "eirene.commands.clear",
     "eirene.commands.compact",
@@ -44,8 +48,11 @@ hiddenimports += [
     "eirene.commands.routines",
     "eirene.commands.routine_options",
     "eirene.commands.usage",
+    "eirene.commands.webui",
     "eirene.commands.theme",
     "eirene.scheduling.linux_systemd",
+    "eirene.scheduling.linux_cron",
+    "eirene.scheduling.linux_init",
     "eirene.scheduling.macos_launchd",
     "eirene.scheduling.windows_schtasks",
     "eirene.scheduling.worktree",
@@ -54,8 +61,6 @@ hiddenimports += [
     "eirene.providers.gemini",
     "eirene.providers.ollama",
     "eirene.providers.openai_compat",
-    "eirene.providers.claude_code",
-    "eirene.providers.codex_subscription",
 ]
 
 hiddenimports += collect_submodules("eirene.commands")

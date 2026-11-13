@@ -15,6 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 TARGETS = {
     "linux-amd64": ("Linux", {"x86_64", "amd64"}),
     "linux-arm64": ("Linux", {"aarch64", "arm64"}),
+    # Alpine and other musl systems cannot run the glibc builds.
+    "linux-musl-amd64": ("Linux", {"x86_64", "amd64"}),
+    "linux-musl-arm64": ("Linux", {"aarch64", "arm64"}),
     "macos-silicon": ("Darwin", {"arm64", "aarch64"}),
     "windows-amd64": ("Windows", {"amd64", "x86_64"}),
 }
@@ -25,6 +28,11 @@ def check_host(target: str) -> None:
     if platform.system() != system or platform.machine().lower() not in machines:
         raise SystemExit(f"{target} needs a native {system} runner ({sorted(machines)}); "
                          f"got {platform.system()} {platform.machine()}")
+    musl = any(next(Path(root).glob("ld-musl-*.so.1"), None) for root in ("/lib", "/usr/lib"))
+    if "musl" in target and not musl:
+        raise SystemExit(f"{target} must be built on a musl system such as Alpine")
+    if system == "Linux" and "musl" not in target and musl:
+        raise SystemExit(f"{target} is the glibc build; this is a musl system")
 
 
 def package(target: str, binary: Path, output: Path, version: str) -> Path:

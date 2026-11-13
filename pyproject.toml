@@ -58,6 +58,7 @@ filterwarnings = ["ignore::DeprecationWarning"]
 
 [tool.setuptools.package-data]
 "eirene.ui" = ["logo.gray.zlib", "companion_assets/*.png"]
+"eirene.webui" = ["static/*"]
 "eirene" = ["plugins/**/*"]
 
 [tool.setuptools.exclude-package-data]
