@@ -280,32 +280,6 @@ def catalog_block(skills: list[Skill]) -> str:
             "\n".join(rows))
 
 
-SKILL_BUDGET = 24_000
-
-
-def inline_block(skills: list[Skill], budget: int = SKILL_BUDGET) -> str:
-    """Whole skills for an agent that cannot call load_skill itself."""
-    parts, spent, deferred = [], 0, []
-    for skill in skills:
-        if not skill.enabled:
-            continue
-        body = load(skill).strip()
-        if not body:
-            continue
-        if spent + len(body) > budget:
-            deferred.append(f"- {skill.name}: {skill.summary} — read {skill.path}")
-            continue
-        spent += len(body)
-        parts.append(f"## Skill: {skill.name} ({skill.title})\n"
-                     f"Skill directory: {skill.path.parent}\n{body}")
-    if deferred:
-        parts.append("Additional enabled skills: read the SKILL.md at the given path before using one.\n" + "\n".join(deferred))
-    if not parts:
-        return ""
-    return ("The user has enabled these Eirene skills. Follow one when the work "
-            "matches it.\n\n" + "\n\n".join(parts))
-
-
 _LEGACY_EXAMPLES = {
     "python-project.md": "636d81ec966512172a1968150b6311ac85f4728eebc0ae6c81c0105d527d6088",
     "systemd-service.md": "926136e946b8b221bed386e27683a224b2d6b2281c6fcb73f5828c77b3a5af46",

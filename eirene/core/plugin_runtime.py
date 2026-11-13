@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 
 from . import paths, plugins
+from .subprocesses import external_environment, which
 from .errors import ToolError
 from .logging import get as get_logger
 from ..tools import shell
+from . import safe_json
 
 
 class PluginRuntime:
@@ -77,6 +78,9 @@ class PluginRuntime:
                     if plugin.name == "ponytail" and "PONYTAIL_DEFAULT_MODE" in os.environ:
                         env["PONYTAIL_DEFAULT_MODE"] = os.environ["PONYTAIL_DEFAULT_MODE"]
                     command = hook["command"]
+                    program = interpreter(command)
+                    if program:
+                        env["PATH"] = os.pathsep.join([str(program.parent), os.environ.get("PATH", "")])
                     if shell.IS_WINDOWS:
                         for key in env:
                             command = command.replace("${" + key + "}", "%" + key + "%")
@@ -85,6 +89,7 @@ class PluginRuntime:
                     try:
                         data.mkdir(parents=True, exist_ok=True)
                         settings.mkdir(parents=True, exist_ok=True)
+                        prepare(program, config)
                         result = await shell.run(
                             command, sandbox.root,
                             shell_name="cmd" if shell.IS_WINDOWS else "auto",
@@ -94,7 +99,7 @@ class PluginRuntime:
                                 "source": "startup", "prompt": prompt}),
                             isolation=isolation(config),
                             isolate_network=isolate_network(config),
-                            read_paths=[str(plugin.path), *tool_dirs(command)],
+                            read_paths=[str(plugin.path), *tool_dirs(program)],
                             write_paths=[str(data), str(settings)])
                     except (ToolError, OSError) as exc:
                         notices.append(self._skip(plugin.name, event, str(exc)))
@@ -122,7 +127,7 @@ class PluginRuntime:
             if plugin.name == "ponytail" and (plugin.path / "hooks/ponytail-instructions.js").is_file():
                 state = paths.home() / "plugin-data" / plugin.name / self.session_id
                 try:
-                    mode = (state / ".ponytail-active").read_text().strip()
+                    mode = (state / ".ponytail-active").read_text(encoding="utf-8", errors="replace").strip()
                 except OSError:
                     mode = "off"
                 if mode not in {"lite", "full", "ultra", "review", "off"}:
@@ -135,16 +140,18 @@ class PluginRuntime:
                         script = ("process.stdout.write(require(process.env.PLUGIN_ROOT + "
                                   "'/hooks/ponytail-instructions.js').getPonytailInstructions("
                                   "process.env.EIRENE_PONYTAIL_MODE))")
-                        argv = [shutil.which("node") or "node", "-e", script]
+                        node = interpreter("node")
+                        argv = [str(node) if node else "node", "-e", script]
                         # Launch node directly so no shell's quoting rules apply.
                         try:
+                            prepare(node, config)
                             result = await shell.run(
                                 subprocess.list2cmdline(argv) if shell.IS_WINDOWS else shlex.join(argv),
                                 sandbox.root, argv=argv, timeout=10, max_bytes=60_000,
                                 env={"PLUGIN_ROOT": str(plugin.path), "EIRENE_PONYTAIL_MODE": mode},
                                 isolation=isolation(config),
                                 isolate_network=isolate_network(config),
-                                read_paths=[str(plugin.path), *tool_dirs(argv[0])])
+                                read_paths=[str(plugin.path), *tool_dirs(node)])
                             failure = "" if result.ok else result.summary()
                         except (ToolError, OSError) as exc:
                             failure = str(exc)
@@ -158,20 +165,81 @@ class PluginRuntime:
         return notices
 
 
-def tool_dirs(command: str) -> list[str]:
-    """Let a sandboxed hook reach its interpreter when it lives outside system folders.
+# How to ask an interpreter where its real binary is, past version-manager shims.
+_EXECUTABLE_QUERIES = {
+    "node": ["-e", "process.stdout.write(process.execPath)"],
+    "python": ["-c", "import sys; sys.stdout.write(sys.executable)"],
+    "python3": ["-c", "import sys; sys.stdout.write(sys.executable)"],
+}
+_interpreters: dict[str, Path] = {}
 
-    nvm, asdf and per-user installs keep node in the home directory, which the
-    Linux and macOS sandboxes do not expose; Windows grants it automatically.
+
+def interpreter(command: str) -> Path | None:
+    """The real executable behind a hook's leading program, or None.
+
+    Sandboxes cannot follow what the host shell does to find node: fnm and nvm put
+    symlinked folders on PATH, and asdf, pyenv, mise and volta put shims there that
+    run the real binary from elsewhere. Hooks then said node was missing although
+    it was installed. A plugin's own scripts are not interpreters and give None.
     """
     try:
-        program = shlex.split(command)[0] if command.strip() else ""
+        words = shlex.split(command, posix=not shell.IS_WINDOWS) if command.strip() else []
     except ValueError:
+        return None
+    name = words[0].strip('"') if words else ""
+    if not name or "${" in name or "%" in name or os.sep in name or "/" in name:
+        return None
+    executable = which(name)
+    if not executable:
+        return None
+    real = Path(executable).resolve()
+    stem = Path(name).stem.lower()
+    query = _EXECUTABLE_QUERIES.get(stem)
+    if query and _shim(real, stem):
+        if executable in _interpreters:
+            return _interpreters[executable]
+        # A shim is the user's own launcher for the interpreter the trusted hook asks for;
+        # it runs only to report the path of the binary it would start.
+        try:
+            answer = subprocess.run([executable, *query], stdin=subprocess.DEVNULL, capture_output=True,
+                                    text=True, timeout=15, env=external_environment()).stdout.strip()
+            if answer and Path(answer).is_file():
+                real = Path(answer).resolve()
+        except (OSError, subprocess.SubprocessError):
+            pass
+        _interpreters[executable] = real
+    return real
+
+
+def _shim(real: Path, stem: str) -> bool:
+    if not real.stem.lower().startswith(stem):
+        return True  # volta-shim, mise and similar launchers.
+    try:
+        with real.open("rb") as file:
+            return file.read(2) == b"#!"
+    except OSError:
+        return False
+
+
+def prepare(program: Path | None, config) -> None:
+    """Windows grants per-user runtimes in the background; a hook cannot wait for that."""
+    if program and shell.IS_WINDOWS and isolation(config) != "none":
+        from ..tools import windows_runtime
+        try:
+            windows_runtime.prepare(program)
+        except (OSError, ToolError) as exc:
+            get_logger().warning("plugin.interpreter_grant_failed", extra={"error": str(exc)})
+
+
+def tool_dirs(program: Path | None) -> list[str]:
+    """Let a sandboxed hook reach its interpreter when it lives outside system folders.
+
+    nvm, fnm, asdf and per-user installs keep node in the home directory, which the
+    Linux and macOS sandboxes do not expose; Windows grants toolchains itself.
+    """
+    if shell.IS_WINDOWS or not program:
         return []
-    executable = shutil.which(program) if program else None
-    if shell.IS_WINDOWS or not executable:
-        return []
-    folder = Path(executable).resolve().parent
+    folder = program.parent
     system = (Path("/usr"), Path("/bin"), Path("/sbin"), Path("/opt/homebrew"))
     return [] if any(folder == root or root in folder.parents for root in system) else [str(folder)]
 
@@ -181,7 +249,7 @@ def parse_output(output: str) -> tuple[str, str]:
     if not output:
         return "", ""
     try:
-        value = json.loads(output)
+        value = safe_json.loads(output)
     except ValueError:
         return output, ""
     if not isinstance(value, dict):

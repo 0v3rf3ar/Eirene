@@ -10,16 +10,13 @@ from ..core.errors import CommandError, ToolError
 from ..core.mcp_auth import MCPSecrets
 from ..core.mcp_config import import_json, prepare_local, transport, validate_url
 from ..core.mcp_import import ImportCancelled, resolve_definition
+from ..core import safe_json
 
 
 async def stop_connections(app):
     manager = getattr(getattr(app, 'agent', None), 'mcp', None)
     if manager is not None:
         await manager.close()
-    provider = getattr(getattr(app, 'agent', None), 'provider', None)
-    reset = getattr(provider, 'reset_thread', None)
-    if reset:
-        reset()
 
 
 async def check_connection(app, name: str, definition: dict, *, interactive=True) -> bool:
@@ -86,7 +83,7 @@ async def _authentication(app, name, definition):
             if value is None:
                 return None
             try:
-                headers = json.loads(value)
+                headers = safe_json.loads(value)
                 if not isinstance(headers, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in headers.items()):
                     raise ValueError()
                 break
@@ -178,7 +175,7 @@ async def import_servers(app, path='', *, name=''):
                 candidate = (app.sandbox.root / candidate).resolve()
                 if candidate.stat().st_size > 2 * 1024 * 1024:
                     raise ValueError('MCP JSON file is too large')
-                value = candidate.read_text(encoding='utf-8-sig')
+                value = candidate.read_text(encoding='utf-8-sig', errors="replace")
             try:
                 servers = import_json(value, name=name)
             except ValueError as exc:

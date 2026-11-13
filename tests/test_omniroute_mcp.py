@@ -11,7 +11,6 @@ from eirene.core import paths, plugins
 from eirene.core.config import Config
 from eirene.core.omniroute_mcp import data_directory
 from eirene.core.plugin_install import install
-from eirene.providers.plugin_config import native_servers
 
 
 @pytest.mark.parametrize('source',['omniroute','Omniroute','OmniRoute','OMNIROUTE'])
@@ -38,7 +37,6 @@ def test_optional_install_runs_no_external_installer_or_gateway(source,monkeypat
     definition=plugins.merged_mcp_servers(config)['omniroute__gateway']
     assert definition['network'] is True
     assert definition['env']['OMNIROUTE_BASE_URL']=='http://localhost:20128'
-    assert native_servers({'gateway':definition})['gateway']['args']==['--mcp']
     config.set_plugin('omniroute',False)
     assert plugins.merged_mcp_servers(config)=={}
     with pytest.raises(ValueError,match='already installed'):

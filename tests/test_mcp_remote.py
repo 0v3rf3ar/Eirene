@@ -256,25 +256,3 @@ async def test_static_oauth_client_and_custom_authorization_parameters(remote_se
         await client.close()
     assert 'registration' not in calls
     assert calls.count('authorization_code') == 1
-
-
-async def test_native_provider_proxy_uses_saved_login(remote_server, workdir, config):
-    from eirene.core.mcp_proxy import proxy_definition
-    from eirene.core.mcp import MCPClient
-    definition, _ = remote_server
-    config.set('mcp_servers', {'remote': {**definition, 'network': True}})
-    config.set('mcp_enabled', {'remote': True})
-    config.save()
-    MCPSecrets('remote', definition['url']).update(headers={'Authorization': 'Bearer test-secret'})
-    proxy = proxy_definition('remote')
-    if binary := os.environ.get('EIRENE_TEST_MCP_BINARY'):
-        proxy['command'] = binary
-        proxy['args'] = ['--mcp-proxy', 'remote']
-    client = MCPClient('bridge', {**proxy, 'command': [proxy['command'], *proxy['args']]}, workdir)
-    try:
-        tools = await client.connect()
-        assert {tool.remote_name for tool in tools} == {'echo', 'fail'}
-        assert await client.call('echo', {'value': 'native'}) == 'remote:native'
-        assert 'test-secret' not in json.dumps(proxy)
-    finally:
-        await client.close()

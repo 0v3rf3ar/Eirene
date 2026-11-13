@@ -26,7 +26,7 @@ def collect(config: Config | None = None) -> dict:
                            "has_url": bool(entry.get("base_url")),
                            "model": str(entry.get("model") or "")})
     scheduler_tools = {name: bool(shutil.which(name)) for name in
-                       ("systemctl", "launchctl", "schtasks")}
+                       ("systemctl", "crontab", "launchctl", "schtasks")}
     writable = _writable(home)
     known = not provider or provider in providers.SPECS
     return {

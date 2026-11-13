@@ -10,8 +10,6 @@ import pytest
 from eirene.core.mcp_config import import_json, prepare_local
 from eirene.core.mcp_import import resolve_definition
 from eirene.core.mcp_remote import make_client
-from eirene.core.mcp import MCPClient
-from eirene.core.mcp_proxy import proxy_definition
 
 pytestmark = pytest.mark.skipif(os.environ.get('EIRENE_LIVE_MCP') != '1', reason='opt-in npm/browser integration')
 
@@ -30,16 +28,7 @@ async def test_published_browser_json_runs_real_tool(name, tool, args, workdir, 
     definition = prepare_local(name, definition)
     definition['startup_timeout'] = 180
     definition['request_timeout'] = 60
-    if binary := os.environ.get('EIRENE_TEST_MCP_BINARY'):
-        definition['auto_setup'] = True
-        config.set('mcp_servers', {name: definition})
-        config.set('mcp_enabled', {name: True})
-        config.save()
-        proxy = proxy_definition(name)
-        client = MCPClient('frozen', {'command': [binary, '--mcp-proxy', name], 'env': proxy['env'],
-                                     'startup_timeout': 180, 'request_timeout': 60}, workdir)
-    else:
-        client = make_client(name, definition, workdir)
+    client = make_client(name, definition, workdir)
     try:
         tools = await client.connect()
         assert any(item.remote_name == tool for item in tools)

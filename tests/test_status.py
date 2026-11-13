@@ -90,7 +90,8 @@ def test_new_turn_and_stop_clear_connection_state(clocked_status):
 
 async def test_retry_messages_stay_hidden_until_real_response_resumes(workdir):
     import asyncio
-    from eirene.providers.base import ConnectionStatus, Done, TextDelta, Usage
+    from eirene.core.agent import Notice
+    from eirene.providers.base import Done, TextDelta, Usage
     from test_tui import Script, start, type_line, content, blocks
     from eirene.ui.chat import NoticeBlock
 
@@ -99,7 +100,7 @@ async def test_retry_messages_stay_hidden_until_real_response_resumes(workdir):
 
     class Reconnecting(Script):
         async def stream(self, *args, **kwargs):
-            yield ConnectionStatus("rate limited; retrying in 10s")
+            yield Notice("rate limited; retrying in 10s", transient=True, phase="reconnecting")
             yield Usage(10, 0)
             await resume.wait()
             yield TextDelta("Back online")

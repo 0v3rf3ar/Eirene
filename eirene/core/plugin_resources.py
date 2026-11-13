@@ -29,22 +29,16 @@ def agent_definitions(config):
         if not config.plugin_active(plugin.name):
             continue
         for path in plugin.agents:
-            fields, body = split_front_matter(path.read_text(encoding="utf-8"))
+            fields, body = split_front_matter(path.read_text(encoding="utf-8", errors="replace"))
             name = f"{plugin.name}:{path.stem}"
             result[name] = (plugin, path, fields, body)
     return result
 
 
-def guidance(config, *, native=False, delegation=True):
+def guidance(config, *, delegation=True):
     if not any(config.plugin_active(p.name) for p in plugins.discover()):
         return ""
     mapping = (
-        "Use this CLI's own tools for reads, edits, shell commands, web fetches, plans, "
-        "and agent dispatch. To dispatch an imported specialist, read its profile at the "
-        "path below and pass its instructions to the CLI's native subagent tool. "
-        "If native delegation is unavailable, perform the specialist passes sequentially "
-        "and say that they were performed in the main agent."
-        if native else
         "Skill -> load_skill(name); Read/Glob/Grep -> read_file/glob/search_text; "
         "Bash -> run_command; WebFetch/WebSearch -> web_fetch/web_search; "
         "AskUserQuestion -> ask_user; TodoWrite -> plan_update/plan_set_status; Task/Agent -> delegate_tasks. "
@@ -56,7 +50,7 @@ def guidance(config, *, native=False, delegation=True):
         "where path is relative to the plugin directory. To run bundled scripts, request the "
         "normal shell approval and any required read mounts; reading a resource never executes it."
     )
-    if not native and not delegation:
+    if not delegation:
         mapping = mapping.replace("Task/Agent -> delegate_tasks.",
             "Task/Agent -> perform the specialist pass yourself; nested delegation is unavailable.")
         mapping += " This is a delegated task: complete its scope yourself without launching further agents."

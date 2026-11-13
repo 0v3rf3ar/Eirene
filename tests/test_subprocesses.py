@@ -89,3 +89,15 @@ def test_desktop_and_maintenance_children_use_host_libraries(workdir, monkeypatc
         updates._smoke_test(executable, "1.2.3")
     assert evidence.read_text() == "unset"
     assert os.environ["LD_LIBRARY_PATH"] == "/tmp/_MEI123"
+
+
+def test_which_sees_programs_installed_after_eirene_started(tmp_path, monkeypatch):
+    from eirene.core import subprocesses
+    new = tmp_path / "nodejs"
+    new.mkdir()
+    monkeypatch.setattr(subprocesses, "IS_WINDOWS", True)
+    monkeypatch.setenv("PATH", str(tmp_path / "old"))
+    monkeypatch.setattr(subprocesses, "_saved_path", lambda: [str(tmp_path / "old"), str(new)])
+    monkeypatch.setattr("shutil.which", lambda name: str(new / name) if str(new) in os.environ["PATH"] else None)
+    assert subprocesses.which("node") == str(new / "node")
+    assert os.environ["PATH"].split(os.pathsep) == [str(tmp_path / "old"), str(new)]

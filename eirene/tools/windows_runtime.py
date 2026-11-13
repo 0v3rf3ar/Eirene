@@ -23,7 +23,9 @@ from pathlib import Path
 
 from ..core import paths
 from ..core.errors import ToolError
+from .isolation import git_identity
 from .windows_appcontainer import AppContainer, BOOL, DWORD, PTR, WSTR, _Win32
+from ..core import safe_json
 
 
 def _bind(dll, name, result, *args):
@@ -353,7 +355,7 @@ _NODE_SHIM = r'''"use strict";
 
 
 def _write_shim(path, text):
-    if not path.is_file() or path.read_text(encoding="utf-8") != text:
+    if not path.is_file() or path.read_text(encoding="utf-8", errors="replace") != text:
         path.parent.mkdir(exist_ok=True)
         path.write_text(text, encoding="utf-8")
 
@@ -445,6 +447,50 @@ def _toolchains(executable):
     return list(dict.fromkeys(found))
 
 
+def _is_link(path):
+    return path.is_symlink() or (hasattr(os.path, "isjunction") and os.path.isjunction(path))
+
+
+def _sandbox_path(value):
+    """PATH with links replaced by their targets.
+
+    An AppContainer cannot pass through a junction or symlink whose own ACL does not
+    admit it, even when the target is granted: nvm-windows' C:\\nvm4w\\nodejs and fnm's
+    per-shell links made node "not recognized". Re-ACLing the link needs the owner,
+    often Administrators, so the sandbox looks the program up at its target instead.
+    """
+    entries = []
+    for entry in value.split(os.pathsep):
+        path = Path(entry.strip('"')) if entry else None
+        try:
+            if path and path.is_absolute() and any(_is_link(part) for part in [path, *path.parents]):
+                entry = str(path.resolve(strict=True))
+        except (OSError, RuntimeError, ValueError):
+            pass
+        entries.append(entry)
+    return os.pathsep.join(entries)
+
+
+def _execution_policy():
+    """The PowerShell execution policy the user set, for sandboxed PowerShell to follow.
+
+    An AppContainer cannot read it from the registry, so PowerShell refused every
+    script, npm.ps1 and npx.ps1 included, with "AuthorizationManager check failed".
+    Group policy still applies on top, as PowerShell reads it itself.
+    """
+    import winreg
+    key = r"SOFTWARE\Microsoft\PowerShell\1\ShellIds\Microsoft.PowerShell"
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, key) as handle:
+                value, _ = winreg.QueryValueEx(handle, "ExecutionPolicy")
+        except OSError:
+            continue
+        if str(value).casefold() in {"restricted", "allsigned", "remotesigned", "unrestricted", "bypass"}:
+            return str(value)
+    return ""
+
+
 def _narrow(folder):
     """Never the profile, a folder above it, or anything holding Eirene's own data."""
     home, private = Path.home().resolve(), paths.home().resolve()
@@ -462,7 +508,7 @@ def _toolchain_record():
 
 def _granted_toolchains():
     try:
-        data = json.loads(_toolchain_record().read_text(encoding="utf-8"))
+        data = safe_json.loads(_toolchain_record().read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -479,6 +525,25 @@ def _grant_toolchains(sid, folders):
         _toolchain_busy.update(str(folder).casefold() for folder in pending)
     if pending:
         threading.Thread(target=_grant_toolchains_now, args=(sid, pending), daemon=True).start()
+
+
+def prepare(executable):
+    """Grant the toolchain holding a hook's interpreter now rather than in the background.
+
+    A plugin hook that starts before its interpreter's folder is granted fails and stays
+    off for the session; a freshly installed Node.js would look missing.
+    """
+    real = Path(executable).resolve()
+    folders = [folder for folder in _toolchains(str(real))
+               if folder == real.parent or folder in real.parents]
+    if not folders:
+        return
+    sid = _Win32().capability(TOOLCHAINS)
+    with _toolchain_lock:
+        done = set(_granted_toolchains().get(sid, []))
+    pending = [folder for folder in folders if str(folder).casefold() not in done]
+    if pending:
+        _grant_toolchains_now(sid, pending)
 
 
 def _grant_toolchains_now(sid, folders):
@@ -905,7 +970,12 @@ async def start(argv, root, cwd, *, network=False, read_paths=(), write_paths=()
                "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": root.as_posix(),
                "GIT_CONFIG_KEY_1": "safe.directory", "GIT_CONFIG_VALUE_1": root.as_posix() + "/*",
                "PYTHONPATH": str(shim.parent), "EIRENE_SANDBOX_SID": sid,
+               **(git_identity() if temp else {}),
                **(env or {})}
+        env["PATH"] = _sandbox_path(env["PATH"])
+        policy = _execution_policy()
+        if policy:
+            env.setdefault("PSExecutionPolicyPreference", policy)
         if _reachable(owner, node_shim, sid):
             env["NODE_OPTIONS"] = _node_options(node_shim, env.get("NODE_OPTIONS", ""))
         if streams:

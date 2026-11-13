@@ -96,7 +96,7 @@ async def test_mcp_entry_command_checks_enablement_and_provider_locally(tmp_path
     assert "/mcp" in messages[-1][0]
     assert not requests
     config.set("mcp_enabled", {})
-    app.agent.provider = SimpleNamespace(supports_tools=False, owns_context=False)
+    app.agent.provider = SimpleNamespace(supports_tools=False)
     await dispatch(app, "/playwright https://example.com")
     assert "tool-capable" in messages[-1][0]
     app.agent.provider.supports_tools = True

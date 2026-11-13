@@ -75,7 +75,7 @@ async def run(app, args: str) -> None:
         chosen = await tree_popup(rows, allow_switch=not (turn and not turn.done()))
     else:
         if len(rows) == 1:
-            app.say("no saved subagents for this session; native CLI subagents may not expose separate Eirene sessions")
+            app.say("no saved subagents for this session")
             return
         turn = getattr(app, "turn", None)
         if turn and not turn.done():

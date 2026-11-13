@@ -37,8 +37,7 @@ or a folder with a `SKILL.md`, and appears in `/skills`.
 - Read-only tasks run up to 4 at a time. **Tasks that can write run one at a time**, whatever you send.
 - Every agent starts fresh and sees only its prompt. You cannot send a finished agent another message.
 - Delegated agents cannot start more agents, and each has a 600 second limit.
-- Delegation is unavailable in plan mode and on providers without tools. On a native CLI connection,
-  use that CLI's own subagent tool. Never fabricate a dispatch: if none is available, do the work here
+- Delegation is unavailable in plan mode and on providers without tools. Never fabricate a dispatch: if none is available, do the work here
   and say so.
 
 ## Models

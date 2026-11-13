@@ -8,6 +8,7 @@ from functools import partial
 from ..core import plugins, skills
 from ..core.config import Config
 from . import Command, REGISTRY
+from ..core import safe_json
 
 
 def commands(config=None) -> list[Command]:
@@ -30,13 +31,13 @@ def commands(config=None) -> list[Command]:
                 slug = plugin.name
                 default = next((p for p in plugin.commands if p.stem == "review-pr"), None)
                 if default:
-                    _, body = skills.split_front_matter(default.read_text(encoding="utf-8"))
+                    _, body = skills.split_front_matter(default.read_text(encoding="utf-8", errors="replace"))
                 else:
                     body = entry_instructions(plugin, config)
             else:
                 if is_skill:
                     path = skills.group_copy(plugin.name, path)
-                fields, body = skills.split_front_matter(path.read_text(encoding="utf-8"))
+                fields, body = skills.split_front_matter(path.read_text(encoding="utf-8", errors="replace"))
                 slug = path.parent.name if path.name == "SKILL.md" else path.stem
             if agent:
                 slug = "agent-" + slug
@@ -71,7 +72,7 @@ def commands(config=None) -> list[Command]:
                     if app.agent.mode is Mode.PLAN:
                         raise CommandError("MCP plugin commands require a normal turn; plan mode does not launch servers")
                     provider = getattr(app.agent, "provider", None)
-                    if provider and not (provider.supports_tools or getattr(provider, "owns_context", False)):
+                    if provider and not provider.supports_tools:
                         raise CommandError("this provider cannot call MCP tools; select a tool-capable provider with /connect")
                 from ..ui.chat import UserBlock
                 request = f"/{shown or name}" + (f" {args}" if args else "")
@@ -144,8 +145,8 @@ def entry_instructions(plugin, config):
         choices.append(f"/{plugin.name}:{slug} — {path.relative_to(plugin.path)}")
     return (f"Use the enabled {plugin.name} bundle for the user's task. "
             "Select the relevant skill or command below and load its full instructions before acting. "
-            "Use load_skill for skills and load_plugin_resource for other files on API providers; "
-            "on native CLIs read the indicated file. Do not run every workflow. "
+            "Use load_skill for skills and load_plugin_resource for other files. "
+            "Do not run every workflow. "
             "If no task was supplied, explain the available workflows and ask which the user needs.\n"
             + "\n".join(choices))
 
@@ -189,7 +190,7 @@ async def ponytail_control(app, plugin, slug: str, args: str) -> None:
         import json
         from ..core import paths
         settings = paths.home() / "plugin-data/ponytail/config/ponytail/config.json"
-        if not settings.is_file() or json.loads(settings.read_text()).get("defaultMode") != parts[1]:
+        if not settings.is_file() or safe_json.loads(settings.read_text(encoding="utf-8", errors="replace")).get("defaultMode") != parts[1]:
             raise CommandError("Ponytail hook did not save the requested default")
         app.say(f"Ponytail default set to {parts[1]} for new sessions.")
     else:

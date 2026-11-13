@@ -56,8 +56,7 @@ Run `ARENA plan --agents N` (or `--quick`). It prints the rounds, the sub-agent 
 
 The arena needs `delegate_tasks`, so check first. In plan mode, stop and ask the user to leave it,
 because delegated agents are disabled there. On a provider without tools, say the arena cannot run
-and offer an ordinary retry. On a native CLI connection, use that CLI's own sub-agent tool wherever
-these steps say `delegate_tasks`.
+and offer an ordinary retry.
 
 Each sub-agent writes a file, and Eirene runs agents that can write one at a time. So a run takes
 about as long as all its sub-agents added together, on the model and provider now selected, and uses

@@ -6,6 +6,7 @@ import re
 import shutil
 
 from . import plugins
+from .subprocesses import which
 
 PREREQUISITES = {
     "ponytail": ("node",), "superpowers": ("bash", "git"),
@@ -30,14 +31,14 @@ def report(plugin, config, *, provider=None):
             match = re.match(r"\s*(node|python3?|bash|sh|npx|uvx)\b", command)
             if match:
                 requirements.add(match.group(1))
-    rows += [f"  {name}: {'found' if shutil.which(name) else 'missing on PATH'}" for name in sorted(requirements)]
+    rows += [f"  {name}: {'found' if which(name) else 'missing on PATH'}" for name in sorted(requirements)]
     for name, definition in plugins.available_mcp_servers(config).items():
         if definition["_plugin"] == plugin.name:
             rows.append(f"  MCP {name}: " + ("on" if plugins.mcp_on(name, definition, config.get("mcp_enabled", {}))
                         else "off"))
             if definition.get("eirene_adapter"):
                 rows.append(f"  MCP packages and caches: {plugins.paths.home() / 'plugin-data' / plugin.name / 'mcp'}")
-    if provider is not None and not (provider.supports_tools or getattr(provider, "owns_context", False)):
+    if provider is not None and not provider.supports_tools:
         rows.append("  Provider supports text only: executable workflows and MCP need a tool-capable provider")
     if plugin.name in {"eirene-skills", "skills"}:
         rows.append("  Skills have their own Python, Node.js, LibreOffice and Poppler prerequisites; each SKILL.md lists them")

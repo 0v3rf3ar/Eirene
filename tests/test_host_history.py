@@ -156,19 +156,6 @@ def test_normalization_is_idempotent_and_preserves_real_background_named_calls(w
     session.close()
 
 
-@pytest.mark.parametrize('native', ['claude_code', 'codex_subscription'])
-def test_native_handoff_contains_background_and_tool_evidence(native, workdir):
-    import importlib
-    provider = importlib.import_module('eirene.providers.' + native)
-    session = Session.create(workdir)
-    recorded(session, legacy=True, failed=True)
-    session.add_user('Continue after switching provider')
-    text = provider._prior_history(session.messages)
-    assert 'BACKGROUND_EVIDENCE' in text and 'a.txt contents' in text
-    assert 'Continue after switching provider' not in text
-    session.close()
-
-
 def test_aside_tail_keeps_completed_parallel_group_and_omits_pending_group():
     calls = [{'id': c, 'name': 'read_file', 'arguments': {'path': c}} for c in ['a', 'b', 'c']]
     prefix = [Message.user('Inspect'), Message.assistant('', calls)]

@@ -1,5 +1,6 @@
 """Portable command and lifecycle behavior, independent of the selected model."""
 import json
+import subprocess
 import asyncio
 from types import SimpleNamespace
 from pathlib import Path
@@ -136,8 +137,7 @@ async def test_lifecycle_trust_plan_start_once_stdin_and_disable(tmp_path, confi
     assert len(calls) == 3
 
 
-@pytest.mark.parametrize('native', [False, True])
-async def test_command_body_and_hook_context_reach_provider(tmp_path, config, box, monkeypatch, native):
+async def test_command_body_and_hook_context_reach_provider(tmp_path, config, box, monkeypatch):
     root = bundle(tmp_path)
     (root / '.mcp.json').unlink()
     install(str(root))
@@ -146,8 +146,7 @@ async def test_command_body_and_hook_context_reach_provider(tmp_path, config, bo
         return SimpleNamespace(ok=True, output='Keep changes minimal.')
     monkeypatch.setattr('eirene.core.plugin_runtime.shell.run', run)
     class Provider:
-        supports_tools = not native
-        owns_context = native
+        supports_tools = True
         async def stream(self, messages, model, **kwargs):
             assert 'Keep changes minimal.' in kwargs['system']
             assert 'Expanded instruction to inspect the diff.' in kwargs['system']
@@ -261,23 +260,6 @@ def test_declared_paths_cannot_escape(tmp_path, field):
     with pytest.raises(ValueError, match='leaves its directory'):
         install(str(root))
     assert not (paths.plugins_dir() / 'demo').exists()
-
-
-def test_native_mcp_configuration_and_changes_reset_threads():
-    from eirene.providers.codex_subscription import CodexSubscription
-    from eirene.providers.claude_code import ClaudeCode
-    servers = {'demo__docs': {'command': ['node', '/tmp/server.js'], 'env': {'MODE': 'test'}}}
-    codex, claude = CodexSubscription(), ClaudeCode()
-    codex._thread_id = 'old'
-    claude._session_id = 'old'
-    for provider in (codex, claude):
-        provider.set_plugins(servers)
-        assert provider._plugin_servers['demo__docs']['args'] == ['/tmp/server.js']
-    assert not codex._thread_id and not claude._session_id
-    assert codex._thread_options('model')['config']['mcp_servers']['demo__docs']['command'] == 'node'
-    for provider in (codex, claude):
-        provider.set_plugins({})
-        assert provider._plugin_servers == {}
 
 
 async def test_ponytail_replaces_startup_rules_on_mode_change(tmp_path, config, box, monkeypatch):
@@ -434,15 +416,6 @@ async def test_composer_routes_ponytail_control_without_an_ai_turn(tmp_path, con
         assert app.agent.plugin_runtime.ponytail_mode == 'ultra'
 
 
-def test_native_skill_budget_keeps_discoverable_paths(tmp_path):
-    from eirene.core.skills import Skill, inline_block
-    path = tmp_path / 'SKILL.md'
-    path.write_text('Very long skill instructions')
-    text = inline_block([Skill('demo:long', path, 'Long', 'Use for reviews', 100)], budget=1)
-    assert str(path) in text
-    assert 'Use for reviews' in text
-
-
 async def test_refresh_migrates_legacy_import_without_overwriting_resources(tmp_path, config):
     from eirene.commands.plugins import run
     root = bundle(tmp_path)
@@ -565,15 +538,43 @@ async def test_windows_sandbox_runs_mcp_in_the_appcontainer_runtime(monkeypatch,
 
 
 def test_hooks_can_reach_interpreters_outside_system_folders(tmp_path, monkeypatch):
-    from eirene.core.plugin_runtime import tool_dirs
+    from eirene.core.plugin_runtime import interpreter, tool_dirs
     home_node = tmp_path / ".nvm/versions/node/v22/bin"
     home_node.mkdir(parents=True)
     (home_node / "node").write_text("")
     monkeypatch.setattr('eirene.core.plugin_runtime.shell.IS_WINDOWS', False)
-    monkeypatch.setattr('eirene.core.plugin_runtime.shutil.which',
+    monkeypatch.setattr('eirene.core.plugin_runtime.which',
                         lambda name: str(home_node / name) if name == "node" else
                         ("/usr/bin/" + name if name == "bash" else None))
-    assert tool_dirs('node -e "require(1)"') == [str(home_node.resolve())]
-    assert tool_dirs("bash hooks/start") == []          # Already visible in the sandbox.
-    assert tool_dirs('"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.cmd" x') == []  # A bundle path.
-    assert tool_dirs('node "unterminated') == []
+    assert tool_dirs(interpreter('node -e "require(1)"')) == [str(home_node.resolve())]
+    assert tool_dirs(interpreter("bash hooks/start")) == []          # Already visible in the sandbox.
+    assert interpreter('"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.cmd" x') is None  # A bundle path.
+    assert interpreter('node "unterminated') is None
+
+
+def test_hook_interpreters_resolve_through_version_manager_links_and_shims(tmp_path, monkeypatch):
+    """fnm puts a symlinked folder on PATH and asdf a shim script; the sandbox sees neither."""
+    from eirene.core import plugin_runtime
+    real = tmp_path / "fnm/node-versions/v26/installation/bin"
+    real.mkdir(parents=True)
+    (real / "node").write_text("\x7fELF")
+    linked = tmp_path / "fnm_multishells/123"
+    linked.parent.mkdir()
+    linked.symlink_to(real.parent)
+    monkeypatch.setattr(plugin_runtime.shell, "IS_WINDOWS", False)
+    monkeypatch.setattr(plugin_runtime, "which", lambda name: str(linked / "bin" / name))
+    assert plugin_runtime.interpreter("node -e x") == (real / "node").resolve()
+
+    shims = tmp_path / "asdf/shims"
+    shims.mkdir(parents=True)
+    (shims / "node").write_text("#!/bin/sh\nexec asdf exec node \"$@\"\n")
+    monkeypatch.setattr(plugin_runtime, "which", lambda name: str(shims / name))
+    asked = []
+    def run(argv, **kwargs):
+        asked.append(argv)
+        return subprocess.CompletedProcess(argv, 0, str(real / "node"), "")
+    monkeypatch.setattr(plugin_runtime.subprocess, "run", run)
+    plugin_runtime._interpreters.clear()
+    assert plugin_runtime.interpreter("node -e x") == (real / "node").resolve()
+    assert plugin_runtime.interpreter("node -e y") == (real / "node").resolve()
+    assert len(asked) == 1 and asked[0][1] == "-e", "the shim is asked once for its real binary"

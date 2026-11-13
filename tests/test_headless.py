@@ -612,27 +612,6 @@ def test_tools_flag_limits_the_offered_tools(workdir, connected, recording, caps
     assert "look" in log and "Allowed tools" not in log
 
 
-def test_restricted_tools_fail_closed_on_a_native_tool_provider(workdir, connected, monkeypatch):
-    from eirene.core.agent import Agent, Failed
-    from eirene.headless import RunOutput, _drive
-    import asyncio
-
-    class Native:
-        owns_context, supports_tools = True, False
-
-    real_use = Agent.use
-
-    def use(self, provider, key, model):
-        real_use(self, provider, key, model)
-        self.provider = Native()
-    monkeypatch.setattr(Agent, "use", use)
-    output = RunOutput("x", True, True)
-    code = asyncio.run(_drive("x", workdir, "", "", "auto", True, output=output,
-                              tool_groups=["read"]))
-    assert code == 1 and output.result["error_kind"] == "config"
-    assert "cannot be enforced" in output.result["errors"][0]
-
-
 def test_json_result_lists_tools_files_and_duration(workdir, connected, recording, capsys):
     assert main(["-p", "write it", "-C", str(workdir), "--json"]) == 0
     result = json.loads(capsys.readouterr().out)

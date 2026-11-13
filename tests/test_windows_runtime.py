@@ -49,6 +49,20 @@ def test_toolchains_grant_install_roots_but_never_broad_or_private_folders(tmp_p
     assert found == {python.resolve(), cargo.resolve(), rustup.resolve(), uv_bin.resolve(), uv_python.resolve()}
 
 
+def test_sandbox_path_looks_programs_up_at_link_targets(tmp_path):
+    """nvm-windows' C:\\nvm4w\\nodejs junction does not admit the AppContainer."""
+    target = tmp_path / "nvm" / "v26"
+    target.mkdir(parents=True)
+    link = tmp_path / "nvm4w" / "nodejs"
+    link.parent.mkdir()
+    link.symlink_to(target, target_is_directory=True)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    value = os.pathsep.join([str(link), str(plain), "relative", "", str(tmp_path / "missing")])
+    assert runtime._sandbox_path(value).split(os.pathsep) == [
+        str(target.resolve()), str(plain), "relative", "", str(tmp_path / "missing")]
+
+
 def test_toolchain_grants_run_in_the_background_and_are_recorded_once_done(tmp_path, monkeypatch):
     import threading
     release, calls = threading.Event(), []

@@ -27,8 +27,6 @@ from eirene.core.modes import Mode
 @pytest.mark.parametrize("system,expected", [("Windows", "Get-Content"), ("Darwin", "BSD"), ("Linux", "Bubblewrap")])
 def test_platform_contract(system, expected):
     assert expected in platforms.guidance(system=system)
-    native = platforms.guidance(system=system, native=True)
-    assert "run_command" not in native and "start_process" not in native and "edit_file" not in native
 
 
 async def test_windows_powershell_preserves_unicode_and_reports_errors(workdir, monkeypatch):
@@ -57,7 +55,7 @@ async def test_windows_cmd_selects_system_processor(workdir, monkeypatch):
     await shell._start('"C:\\Program Files\\x.exe" "a b"', workdir, None, False, shell_name='cmd')
     # The shell form hands cmd the line verbatim; exec-style quoting would emit \".
     assert not exec_spawn.called
-    assert spawn.call_args.args[0] == 'chcp 65001 >nul & "C:\\Program Files\\x.exe" "a b"'
+    assert spawn.call_args.args[0] == 'chcp 65001 >nul <nul & "C:\\Program Files\\x.exe" "a b"'
 
 
 def test_sandboxed_cmd_receives_its_line_verbatim():
@@ -143,7 +141,7 @@ async def test_slow_provider_status_keeps_same_request(workdir, monkeypatch):
 
 async def test_status_and_usage_do_not_disable_retry(workdir, monkeypatch):
     monkeypatch.setattr(agent_mod, "RETRY_DELAY", 0)
-    provider = Script([base.ConnectionStatus("reconnecting"), base.Usage(1, 0), ProviderError("offline", retryable=True)], [base.TextDelta("ok"), base.Done()])
+    provider = Script([agent_mod.Notice("reconnecting", transient=True, phase="reconnecting"), base.Usage(1, 0), ProviderError("offline", retryable=True)], [base.TextDelta("ok"), base.Done()])
     events = await drive(build(workdir, provider))
     assert provider.calls == 2 and text(events) == "ok"
 
@@ -233,3 +231,19 @@ def test_build_preserves_unrelated_dist_files(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "smoke", lambda path: None)
     assert module.freeze(Path(sys.executable)) == binary
     assert keep.read_text() == "keep"
+
+
+def test_sandboxed_git_commits_as_the_user_without_their_whole_config(tmp_path, monkeypatch):
+    from eirene.tools import isolation
+    monkeypatch.setattr(isolation, "_identity", None)
+    monkeypatch.setattr(isolation.paths, "temp_dir", lambda: tmp_path)
+    monkeypatch.setattr(isolation.shutil, "which", lambda name: "/usr/bin/git")
+    answers = {"user.name": 'Ada "L" \\o/', "user.email": "ada@example.com"}
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda argv, **kw: subprocess.CompletedProcess(
+        argv, 0 if argv[-1] in answers else 1, answers.get(argv[-1], "") + "\n", ""))
+    env = isolation.git_identity()
+    assert env == {"GIT_CONFIG_GLOBAL": str(tmp_path / "eirene-git-identity")}
+    assert (tmp_path / "eirene-git-identity").read_text() == (
+        '[user]\n\tname = "Ada \\"L\\" \\\\o/"\n\temail = "ada@example.com"\n')
+    assert isolation.environment()["GIT_CONFIG_GLOBAL"] == env["GIT_CONFIG_GLOBAL"]
