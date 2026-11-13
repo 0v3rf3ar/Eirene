@@ -52,7 +52,7 @@ An NVIDIA GPU is assumed to have 8 GB, and Apple Silicon is assumed to have half
 conservative estimates, not benchmarks.
 
 The usable window is the smaller of the profile's allowance and the context length the model advertises. An entry in
-[`model_context_limits`](context-and-usage.md#set-context-limits) can lower it further but cannot raise it. Eirene passes
+A [`window_limits`](context-and-usage.md#set-context-limits) entry replaces the profile's allowance, up to what the model advertises. Eirene passes
 the result to Ollama as `num_ctx`.
 
 llama.cpp differs because its memory is allocated when the server starts. Eirene therefore uses the server's whole context, even above the profile's allowance, and a small context also lowers the profile. See [How Eirene adapts](../providers/README.md#how-eirene-adapts).
@@ -76,7 +76,7 @@ All profiles keep enabled skills, plugin guidance and MCP instructions and tools
 hard_limit       = smaller of the usable window and any configured limit
 reply_reserve    = maximum reply tokens + 256
 input_budget     = smaller of (80% of hard_limit) and (hard_limit - reply_reserve)
-                   and context_warning, if positive
+                   and compact_at, if positive
 history_budget   = input_budget - instructions and tools
 ```
 

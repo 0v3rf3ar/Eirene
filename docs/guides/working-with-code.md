@@ -35,8 +35,10 @@ and symbol edits, add the [Serena plugin](../extending/plugins/serena.md).
 
 ## Edit files
 
-Eirene can create files, replace exact text, and apply patches across several files. Edits go
-straight to your working tree and follow the [approval rules of your mode](modes-and-permissions.md#modes).
+Eirene can create files and replace exact text. A change that spans several places or files is applied as one
+all-or-nothing edit: if any replacement fails to match, or a write fails part-way, no file is left changed. Edits go
+straight to your working tree and follow the [approval rules of your mode](modes-and-permissions.md#modes), and a multi-file edit is
+approved once, with every diff shown together.
 
 Name the behavior to preserve:
 

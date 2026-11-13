@@ -16,8 +16,11 @@ eirene --resume               # choose from a list
 eirene --resume SESSION_ID    # open a specific session
 ```
 
-Add `-C /path/to/project` to resume for another directory. Only sessions from that exact workspace are
-listed, so a project you moved to a new path will not show its old sessions.
+`eirene --resume SESSION_ID` opens the session in the folder it was started in, wherever you run it from.
+Add `-C /path/to/project` to open it in another directory instead. The list from `eirene --resume` and
+`--continue` only covers the current workspace, so a project you moved to a new path will not show its old
+sessions. A session that is [running in the background](background-sessions.md) is attached to the same way,
+with its running program rather than a copy loaded from disk.
 
 Every process starts [sandboxed](modes-and-permissions.md#the-sandbox), even if the earlier one used full
 access.

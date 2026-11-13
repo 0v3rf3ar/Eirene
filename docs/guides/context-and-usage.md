@@ -41,9 +41,20 @@ Eirene checks the budget before every model request, including those after tool 
 
 1. It reserves room for the reply, then caps input at a share of the context window: 80% for most providers,
    and 95% by default for ChatGPT plan connections.
-2. If `context_warning` is set to a positive number, that lowers the cap further.
-3. Above the cap, it compacts down to about 65% of the budget for history, or higher if the latest request needs
+2. If `compact_at` is set to a positive number, that lowers the cap further.
+3. Above the cap, it first **clears old tool outputs**: every command, file read and search result except the six
+   newest is replaced by a short preview and, when its output was saved, a pointer to read the rest with
+   `read_output`. This calls no model and loses nothing that cannot be read back. If that makes enough room, it stops.
+4. Otherwise it compacts down to about 65% of the budget for history, or higher if the latest request needs
    more room.
+
+### When a model refuses a request as too large
+
+Eirene's size is an estimate, at roughly one token per four characters, so a request can still be refused. When a
+provider answers that the request was too large, Eirene does not fail the turn. It says so, makes room (aiming well below
+its own estimate this time), and sends the request again, up to twice. If the error names the model's real limit,
+Eirene remembers it, per model, in `context-windows.json` in the [data directory](../reference/data-directory.md), so the next
+session starts with the right size. Rate limits and server errors are never mistaken for this.
 
 With `auto_compact` set to `false`, Eirene skips compacting early but still compacts when a request would not
 otherwise fit. The session can continue indefinitely; the context limit only recycles older history.
@@ -51,54 +62,56 @@ otherwise fit. The session can continue indefinitely; the context limit only rec
 Above 85% of a known window, an indicator appears above the input, such as
 `context ~86% · 430k / 500k`.
 
-Codex and Claude Code connections manage context themselves. See
-[External CLI connections](#external-cli-connections).
-
 ## Set context limits
 
-Eirene normally learns each model's capacity from the provider. You can override it in
-[`config.json`](../reference/configuration.md). Merge these fields into the file with Eirene closed:
+Eirene does not assume a size for a model. It uses the first of these that applies:
+
+1. **Your setting.** A limit you wrote in the config, below.
+2. **A limit learned from a refused request**, as described above.
+3. **What the provider advertises.** Anthropic, Gemini, DeepSeek, Ollama and llama.cpp, and most gateways such as
+   OpenRouter and Groq, state each model's window in their model lists, and Eirene reads it.
+4. **A built-in estimate** for well-known models whose provider does not say, such as OpenAI's.
+5. **An assumed 128,000 tokens**, when nothing above knows. Eirene tells you once, the first time it matters, and learns
+   the real size from the first refusal.
+
+To set a size yourself, add it to the `context` section of [`config.json`](../reference/configuration.md) with Eirene closed:
 
 ```json
 {
-  "model_context_limits": {
-    "your-shared-model-id": 128000
+  "context": {
+    "window_limits": {
+      "your-shared-model-id": 128000
+    }
   },
-  "providers": {
-    "chatgpt-plan": {
-      "context_limit": 500000
-    },
-    "custom-openai": {
-      "model_context_limits": {"your-shared-model-id": 256000}
-    },
-    "ollama-local": {
-      "model_context_limits": {"your-local-model:tag": 65536}
+  "connection": {
+    "providers": {
+      "chatgpt-plan": {
+        "window": 500000
+      },
+      "custom-openai": {
+        "window_limits": {"your-shared-model-id": 256000}
+      },
+      "ollama-local": {
+        "window_limits": {"your-local-model:tag": 65536}
+      }
     }
   }
 }
 ```
 
-Eirene uses the first of these that applies:
+Your setting is taken from the first of these that applies:
 
-1. `providers.<provider>.model_context_limits`: one model on one provider.
-2. `model_context_limits`: one model on any provider.
-3. `providers.<provider>.context_limit`: every model on one provider.
-4. The capacity the provider advertises, or Eirene's built-in value.
-5. If none is known, a 60,000-token input threshold.
+1. `window_limits` under one provider in `connection.providers`: one model on one provider.
+2. `context.window_limits`: one model on any provider.
+3. `window` under one provider: every model on that provider.
 
 Values are token counts. Model IDs must match exactly, including any slashes or colons, and wildcards are not
-supported. Setting a limit only changes how Eirene budgets; it cannot enlarge what the model really supports,
-and a local Ollama or llama.cpp model can impose a smaller limit of its own.
+supported. Setting a limit only changes how Eirene budgets; it cannot enlarge what the model really supports. A
+llama.cpp server fixes its own window when it starts, so Eirene follows the server. With Ollama, your limit is the
+window Eirene asks for, up to what the model supports.
 
 ChatGPT plan connections use the capacity from their model catalog. Without one, they fall back to 500,000
 tokens for every model, which is an operational default and not a statement about a model's real capacity.
-
-### External CLI connections
-
-- **Codex** (`chatgpt-subscription`): Eirene forwards your configured capacity and a positive `context_warning`
-  to Codex. Without them, Codex uses its own defaults.
-- **Claude Code**: Claude Code compacts on its own. These settings only affect the summary that `/compact`
-  produces.
 
 ## Recaps
 
@@ -135,10 +148,12 @@ million tokens:
 
 ```json
 {
-  "model_costs": {
-    "your-model-id": {
-      "input_per_million": 1.25,
-      "output_per_million": 5.00
+  "context": {
+    "costs": {
+      "your-model-id": {
+        "input_per_million": 1.25,
+        "output_per_million": 5.00
+      }
     }
   }
 }
