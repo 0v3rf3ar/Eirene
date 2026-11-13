@@ -77,10 +77,12 @@ def command(command: str, root: Path, *, backend: str = "auto",
                 "--cap-drop", "ALL"]
         if network:
             argv += ["--share-net"]
+        # musl (Alpine) reads its library search path from /etc/ld-musl-<arch>.path.
+        musl_paths = [str(path) for path in sorted(Path("/etc").glob("ld-musl-*.path"))]
         for name in ("/usr", "/bin", "/sbin", "/lib", "/lib64",
                      "/etc/ssl", "/etc/pki", "/etc/crypto-policies", "/etc/ld.so.cache", "/etc/alternatives",
                      "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
-                     "/etc/passwd", "/etc/group", "/etc/localtime"):
+                     "/etc/passwd", "/etc/group", "/etc/localtime", *musl_paths):
             if Path(name).exists():
                 argv += ["--ro-bind", name, name]
         argv += ["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
@@ -103,9 +105,57 @@ def environment(extra=None) -> dict[str, str]:
         env.update({"HOME": scratch, "TMPDIR": scratch})
     else:
         env.update({"HOME": "/tmp/eirene-home", "TMPDIR": "/tmp"})
+    env.update(git_identity())
     if extra:
         env.update(extra)
     return env
+
+
+_identity: tuple[tuple, dict[str, str]] | None = None
+
+
+def git_identity() -> dict[str, str]:
+    """Let sandboxed git commit as the user.
+
+    Sandboxed commands get a private HOME, so git saw no ~/.gitconfig and refused
+    every commit ("Author identity unknown"). Only user.name and user.email are
+    shared, as the global config: a repository's own identity still wins, and
+    credential helpers, URL rewrites and the rest of the user's config stay out.
+    """
+    global _identity
+    git = shutil.which("git")
+    if not git:
+        return {}
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    sources = (Path.home() / ".gitconfig", config / "git" / "config")
+    stamp = tuple(path.stat().st_mtime_ns if path.is_file() else 0 for path in sources)
+    if _identity is None or _identity[0] != stamp:
+        import subprocess
+        from ..core.subprocesses import external_environment
+        values = {}
+        for key in ("name", "email"):
+            try:
+                answer = subprocess.run([git, "config", "--global", "--get", "user." + key],
+                                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10,
+                                        env=external_environment(), creationflags=0x08000000 if os.name == "nt" else 0)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            value = answer.stdout.strip()
+            if answer.returncode == 0 and value and "\n" not in value:
+                values[key] = value
+        _identity = (stamp, values)
+    values = _identity[1]
+    if not values:
+        return {}
+    quote = lambda value: '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    text = "[user]\n" + "".join(f"\t{key} = {quote(value)}\n" for key, value in values.items())
+    target = paths.temp_dir() / "eirene-git-identity"
+    try:
+        if not target.is_file() or target.read_text(encoding="utf-8") != text:
+            target.write_text(text, encoding="utf-8")
+    except OSError:
+        return {}
+    return {"GIT_CONFIG_GLOBAL": str(target)}
 
 
 def _mac_scratch() -> Path:

@@ -24,11 +24,10 @@ async def run(app, args):
         runtime = "Linux / Bubblewrap"
         available = bool(shutil.which("bwrap"))
         notes = ["No unsandboxed fallback.", "Requires Linux, bwrap, and permitted user namespaces."]
-    external = getattr(app.agent.provider, "owns_context", False)
     from ..core.permissions import full_access
     full = full_access(app.config)
     problem, fixes = "", []
-    if sys.platform.startswith("linux") and not external and not full:
+    if sys.platform.startswith("linux") and not full:
         import asyncio
         from ..tools.isolation import bubblewrap_problem
         # Start a real (no-op) sandbox: an installed bwrap can still be blocked.
@@ -45,8 +44,8 @@ async def run(app, args):
         width = min(max(width, *(len(line) + 4 for line in [problem, *fixes])), 96)
     body = Text("╭─ sandbox " + "─" * (width - 10) + "─╮\n", style=styles["heading"])
     rows = [("Permissions", app.config.get("permissions", "sandboxed")),
-            ("Runtime", "External CLI" if external else "Host (no isolation)" if full else runtime),
-            ("Status", "Full access" if full else "Managed by provider" if external
+            ("Runtime", "Host (no isolation)" if full else runtime),
+            ("Status", "Full access" if full
              else ("Ready" if available else "Unavailable") if sys.platform.startswith("linux")
              else "Installed" if available else "Unavailable"),
             ("Workspace", str(app.sandbox.root)),
@@ -60,7 +59,6 @@ async def run(app, args):
         line.truncate(width - 2, overflow="ellipsis")
         _append_box_line(body, line, width, styles)
     _append_rule(body, width, styles)
-    notes = (["External CLI owns its sandbox.", "Eirene forwards its approval requests."] if external else notes)
     if problem:
         import textwrap
         notes = [*textwrap.wrap(problem, width - 2),

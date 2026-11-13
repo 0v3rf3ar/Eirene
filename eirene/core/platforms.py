@@ -13,12 +13,11 @@ def shell_name() -> str:
     return "bash" if shutil.which("bash") else "sh"
 
 
-def guidance(*, native: bool = False, system: str | None = None, host=None) -> str:
+def guidance(*, system: str | None = None, host=None) -> str:
     system = system or platform.system()
     common = "Use the host's command syntax; never assume GNU utilities, Bash, or Unix paths exist. Use native-backed file/search tools for precise bounded reads; use edit tools for changes. Use the detected tool inventory; check availability only for additional optional programs."
     if system == "Windows":
-        selector = ("Select the appropriate shell with your native command tool." if native else
-                    "run_command and start_process prefer PowerShell; use shell=cmd for CMD syntax (powershell=true remains supported).")
+        selector = "run_command and start_process prefer PowerShell; use shell=cmd for CMD syntax (powershell=true remains supported)."
         detail = fr"""Windows command profile. {selector}
 CMD: dir /b, type "file", where program, set "NAME=value", %NAME%, and && for success chaining. Single quotes do not quote CMD arguments. Quote paths with double quotes.
 PowerShell: Get-ChildItem -LiteralPath '.', Get-Content -LiteralPath 'file' -TotalCount 80, Select-String, Get-Command, $env:NAME='value'. Use & 'C:\Program Files\tool.exe' for quoted executable paths. Windows PowerShell 5.1 has no &&; check $LASTEXITCODE for native programs. Use -LiteralPath for filenames containing brackets.
@@ -34,11 +33,6 @@ Native commands use kernel-enforced AppContainer isolation: the workspace is wri
         detail = """macOS command profile: Eirene uses /bin/bash (or /bin/sh), not the interactive login shell. Use POSIX syntax and BSD utilities. Built-in Bash may be 3.2: avoid associative arrays/mapfile. sed -i requires a backup suffix (sed -i '' ...); prefer edit_file. stat uses -f, date uses -v; GNU readlink -f, timeout, and grep -P may be absent. Use command -v, printf, head/tail, and python3 if installed. Both Intel and Apple Silicon paths must be discovered, not hardcoded."""
     else:
         detail = "Linux command profile: use POSIX/Bash syntax, command -v, head/tail, and bounded searches. Use ping -c 4 and sudo -n. Kernel command isolation uses Bubblewrap."
-    if native:
-        common = common.replace("Use the detected tool inventory; check availability only for additional optional programs.",
-                                "Check executable availability before using optional programs.")
-        detail = detail.replace("prefer edit_file", "prefer native file editing tools")
-        detail = detail.split("Native commands require individual approval")[0]
     return common + "\n" + detail
 
 

@@ -116,6 +116,40 @@ SAFE: dict[str, Callable[[list[str]], bool] | None] = {
                                                    "/flushdns") for a in args),
 }
 
+# Read-only PowerShell cmdlets and their default aliases, lower case. Cmdlets that
+# write files, run code or change state (Out-File, Set-*, Invoke-*, Start-*, Import-*)
+# are absent; so is Out-Host, whose -Paging waits for a key.
+POWERSHELL_SAFE = frozenset({
+    "get-childitem", "gci", "get-content", "gc", "type", "get-item", "gi",
+    "get-itemproperty", "gp", "get-itempropertyvalue", "gpv", "get-location", "gl",
+    "test-path", "resolve-path", "rvpa", "split-path", "join-path", "convert-path", "cvpa",
+    "select-string", "sls", "select-object", "select", "where-object", "where", "?",
+    "foreach-object", "foreach", "%", "sort-object", "group-object", "group",
+    "measure-object", "measure", "compare-object", "compare", "get-unique", "gu",
+    "format-table", "ft", "format-list", "fl", "format-wide", "fw", "out-string", "out-null",
+    "write-output", "write", "write-host", "get-command", "gcm", "get-alias", "gal",
+    "get-variable", "gv", "get-member", "gm", "get-module", "gmo", "get-psdrive", "gdr",
+    "get-psprovider", "get-host", "get-culture", "get-uiculture", "get-timezone",
+    "get-date", "get-random", "get-filehash", "get-acl", "get-process", "gps",
+    "get-service", "gsv", "get-computerinfo", "get-ciminstance", "gcim", "get-wmiobject",
+    "gwmi", "get-netipaddress", "get-netadapter", "get-volume", "get-disk",
+    "get-physicaldisk", "get-hotfix", "get-winevent", "get-executionpolicy", "get-uptime",
+    "convertfrom-json", "convertto-json", "convertfrom-csv", "convertto-csv",
+    "convertfrom-stringdata",
+})
+# Cmdlets that take a script block; ForEach-Object may take only a block, since
+# "ForEach-Object Delete" calls that method on every file.
+POWERSHELL_BLOCKS = frozenset({"where-object", "where", "?", "foreach-object", "foreach", "%",
+                               "sort-object", "group-object", "group", "measure-object", "measure"})
+_POWERSHELL_EACH = frozenset({"foreach-object", "foreach", "%"})
+_POWERSHELL_STRING = re.compile(r"'(?:[^']|'')*'|\"(?:[^\"`$]|\"\")*\"|\"(?:[^\"`]|\"\")*\"")
+# What a read-only script block may hold: variables and properties, operators,
+# numbers and strings. A bare word there would be a command.
+_POWERSHELL_VALUE = re.compile(r"!?\$[\w:.?]*|-\w+|!|\d[\w.]*|\x00")
+# Output discarded or merged, which writes no file.
+_NULL_REDIRECT = re.compile(r"(?:(?<=\s)|^)(?:[1-6*]?>\s*(?:\$null|/dev/null|nul)|[2-6*]>&[12])(?=\s|$|[|;])",
+                            re.IGNORECASE)
+
 # Shell syntax that could write or run something else.
 UNSAFE_SYNTAX = (">", "$(", "`", "${", "\n")
 
@@ -125,6 +159,10 @@ def is_safe(command: str) -> bool:
     text = (command or "").strip()
     if not text or len(text) > 2000:
         return False
+    text = _NULL_REDIRECT.sub(" ", text)
+    if "<<" not in text:
+        # Separate statements, as in a PowerShell script; heredoc bodies are data.
+        text = re.sub(r"\r?\n", ";", text)
     if any(token in text for token in UNSAFE_SYNTAX):
         return False
     if screen(text):
@@ -134,9 +172,16 @@ def is_safe(command: str) -> bool:
 
 
 def _safe_segment(segment: str) -> bool:
+    if not segment.strip():
+        return True  # An empty statement, such as a script's blank line.
     tokens = _tokenize(segment)
     if not tokens:
         return False
+    first = segment.split()[0].lower()
+    # PowerShell names collide with POSIX ones (write, select, group), and "$x args" is a
+    # command in POSIX shells: this reading applies only where PowerShell is the shell.
+    if IS_WINDOWS and first not in SAFE and (first in POWERSHELL_SAFE or first.startswith("$")):
+        return _powershell_safe(segment)
     name = Path(tokens[0].strip("'\"")).name.lower()
     if name.endswith(".exe"):
         name = name[:-4]
@@ -163,6 +208,30 @@ def _safe_segment(segment: str) -> bool:
         return bool(check(tokens[1:]))
     except (IndexError, TypeError):
         return False
+
+def _powershell_safe(segment: str) -> bool:
+    """A read-only cmdlet or expression whose arguments cannot run anything."""
+    text = _POWERSHELL_STRING.sub(" \x00 ", segment)
+    # Strings are literal or only expand variables ("$(" was refused already).
+    # Outside them, parentheses, [Type]::Method, @() and assignments could run code.
+    if any(char in text for char in "'\"()[]@="):
+        return False
+    blocks = re.findall(r"\{([^{}]*)\}", text)
+    outside = re.sub(r"\{[^{}]*\}", " \x01 ", text)
+    if "{" in outside or "}" in outside:
+        return False
+    words = outside.split()
+    name = words[0].lower()
+    if name.startswith("$"):
+        return not blocks and all(_POWERSHELL_VALUE.fullmatch(word) or word == "," for word in words)
+    if blocks and name not in POWERSHELL_BLOCKS:
+        return False
+    if any(not _POWERSHELL_VALUE.fullmatch(word) for block in blocks for word in block.replace(",", " ").split()):
+        return False
+    if name in _POWERSHELL_EACH:
+        return all(word == "\x01" or word.startswith("-") for word in words[1:])
+    return True
+
 
 NONINTERACTIVE_ENV = {
     "GIT_TERMINAL_PROMPT": "0",
@@ -509,8 +578,10 @@ async def _start(command: str, cwd: Path, env: dict[str, str] | None,
         encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
         launch_argv = [executable, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     elif selected == "cmd":
+        # chcp reads its standard input; a sandboxed command's input is a file whose
+        # position the whole tree shares, so chcp would swallow a hook's JSON first.
         launch_argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c",
-                       "chcp 65001 >nul & " + command]
+                       "chcp 65001 >nul <nul & " + command]
     else:
         launch_argv = posix_argv(command, selected)
     if IS_WINDOWS and (isolation != "none" or read_only):

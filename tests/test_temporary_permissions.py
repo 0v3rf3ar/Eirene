@@ -261,28 +261,6 @@ async def test_cancellation_stops_temporarily_unrestricted_service(workdir, pyth
         await processes.stop_all()
 
 
-async def test_native_approval_uses_same_response_lease(workdir):
-    class Native(Script):
-        owns_context = True
-        def set_context(self, root, mode, approve, choose):
-            self.approve = approve
-        async def stream(self, *args, **kwargs):
-            assert await self.approve("run_command", "install", "", "host command") == "yes"
-            assert runner.config.get("permissions") == "full-access"
-            assert await self.approve("run_command", "verify", "", "host command") == "yes"
-            yield TextDelta("done")
-            yield Done("stop")
-    runner = build(workdir, Native())
-    approvals = []
-    async def approve(*args):
-        approvals.append(args)
-        return "always"
-    runner.approve = approve
-    await drive(runner)
-    assert len(approvals) == 1
-    assert runner.config.get("permissions") == "sandboxed"
-
-
 async def test_mcp_restarts_for_approved_access_and_closes_after_response(workdir, monkeypatch):
     from eirene.core import agent as agent_mod
     managers = []
@@ -361,12 +339,3 @@ async def test_accept_mode_asks_only_for_file_changes(workdir, call, asks):
     runner.approve = approve
     await drive(runner)
     assert bool(asked) == asks, asked
-
-
-def test_native_providers_follow_accept_mode():
-    from eirene.core.agent import _native_tool_runs_freely
-    assert _native_tool_runs_freely("run_command", "pytest -q", "Claude Code tool")
-    assert not _native_tool_runs_freely("run_command", "rm -rf build", "Claude Code tool")
-    assert not _native_tool_runs_freely(
-        "run_command", "ls", "Claude Code wants to run this command outside its sandbox")
-    assert not _native_tool_runs_freely("native_edit_file", "a.py", "Codex file change")

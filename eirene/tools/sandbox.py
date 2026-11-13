@@ -40,7 +40,12 @@ class Sandbox:
         raw = str(path).strip()
         if not raw:
             raise SandboxError("empty path")
-        candidate = Path(raw).expanduser()
+        if "\0" in raw:
+            raise SandboxError("a path cannot contain a null character")
+        try:
+            candidate = Path(raw).expanduser()
+        except (RuntimeError, ValueError, OSError) as exc:   # "~nobody" with no such user
+            raise SandboxError(f"cannot read the path '{raw}': {exc}") from exc
         if not candidate.is_absolute():
             candidate = self.root / candidate
         resolved = self._resolve_strict(candidate)
@@ -60,14 +65,14 @@ class Sandbox:
         granted: set[Path] = set()
         for path in paths:
             raw = str(path or "").strip()
-            if not raw:
+            if not raw or "\0" in raw:
                 continue
-            candidate = Path(raw).expanduser()
-            if not candidate.is_absolute():
-                candidate = self.root / candidate
             try:
+                candidate = Path(raw).expanduser()
+                if not candidate.is_absolute():
+                    candidate = self.root / candidate
                 granted.add(self._resolve_strict(candidate))
-            except SandboxError:
+            except (SandboxError, RuntimeError, ValueError):
                 continue
         token = self._grants.set(self._grants.get() | granted)
         try:
@@ -79,14 +84,14 @@ class Sandbox:
         """Display path relative to root."""
         try:
             return str(Path(path).resolve().relative_to(self.root)) or "."
-        except (ValueError, OSError):
+        except (ValueError, OSError, RuntimeError):
             return str(path)
 
     def _resolve_strict(self, candidate: Path) -> Path:
         """Resolve symlinks even for missing files."""
         try:
             return candidate.resolve()
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError) as exc:
             raise SandboxError(f"cannot resolve '{candidate}': {exc}") from exc
 
     def check_write_target(self, path: Path | str) -> Path:

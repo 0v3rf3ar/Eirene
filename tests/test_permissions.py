@@ -9,8 +9,6 @@ from eirene.core.config import Config
 from eirene.core.errors import CommandError
 from eirene.core.modes import Mode
 from eirene.providers.base import Done, ToolCall
-from eirene.providers.claude_code import ClaudeCode
-from eirene.providers.codex_subscription import CodexSubscription
 from test_agent import Script, build, drive
 
 
@@ -144,35 +142,10 @@ async def test_preflight_reaches_first_model_call(workdir, monkeypatch):
     await drive(runner)
     assert "distribution: Fedora Linux 44" in provider.systems[0]
     assert "system package manager: dnf" in provider.systems[0]
-    provider.owns_context = True
     assert "system package manager: dnf" in runner.system_prompt()
     from eirene.providers.local_profile import LocalProfile
     compact = LocalProfile("compact", 3, 8, 4, 0).system(provider.systems[0])
     assert "system package manager: dnf" in compact
-
-
-@pytest.mark.parametrize("provider_class", [CodexSubscription, ClaudeCode])
-def test_native_full_access_and_plan_policies(provider_class, workdir):
-    provider = provider_class()
-    provider.set_context(workdir, "manual")
-    provider.set_permissions("full-access")
-    if isinstance(provider, CodexSubscription):
-        assert provider._turn_policy()["sandboxPolicy"]["type"] == "dangerFullAccess"
-        assert provider._thread_options("test")["sandbox"] == "danger-full-access"
-        assert provider._turn_policy()["approvalPolicy"] == "untrusted"
-    else:
-        assert provider._permission_mode() == "default"
-    provider.set_context(workdir, "plan")
-    if isinstance(provider, CodexSubscription):
-        assert provider._turn_policy()["sandboxPolicy"]["type"] == "readOnly"
-    else:
-        assert provider._permission_mode() == "plan"
-    provider.set_permissions("sandboxed")
-    provider.set_context(workdir, "manual")
-    if isinstance(provider, CodexSubscription):
-        assert provider._turn_policy()["sandboxPolicy"]["type"] == "workspaceWrite"
-    else:
-        assert provider._permission_mode() == "default"
 
 
 @pytest.mark.parametrize("permissions", ["sandboxed", "full-access"])
@@ -231,23 +204,6 @@ async def test_session_edit_permission_does_not_approve_commands(workdir):
     assert not (workdir / "unapproved.txt").exists()
 
 
-@pytest.mark.parametrize("answer,expected", [("yes", 2), ("always", 1)])
-async def test_native_manual_file_approvals_share_session_edit_permission(workdir, answer, expected):
-    runner = build(workdir, Script([]), mode=Mode.MANUAL, permissions="full-access")
-    asked = []
-
-    async def approve(name, *args):
-        asked.append(name)
-        return answer
-
-    runner.approve = approve
-    for name in ("native_write_file", "native_edit_file"):
-        assert await runner._approve_native(name, "file.txt", "diff", "edit") == "yes"
-    assert len(asked) == expected
-    runner.mode = Mode.PLAN
-    assert await runner._approve_native("native_write_file", "file.txt", "diff", "edit") == "no"
-
-
 async def test_temporary_host_access_keeps_manual_file_prompts(workdir, outside):
     runner = build(workdir, Script(
         [ToolCall("access", "request_full_access", {"reason": "host work"}), Done("tool_calls")],
@@ -268,16 +224,3 @@ async def test_temporary_host_access_keeps_manual_file_prompts(workdir, outside)
     assert (outside / "first.txt").read_text() == "first"
     assert (workdir / "second.txt").read_text() == "second"
     assert runner.config.get("permissions") == "sandboxed"
-
-
-@pytest.mark.parametrize("provider_class", [CodexSubscription, ClaudeCode])
-def test_native_auto_full_access_skips_approvals(provider_class, workdir):
-    provider = provider_class()
-    provider.set_context(workdir, "auto")
-    provider.set_permissions("full-access")
-    if isinstance(provider, CodexSubscription):
-        policy = provider._turn_policy()
-        assert policy["approvalPolicy"] == "never"
-        assert policy["sandboxPolicy"]["type"] == "dangerFullAccess"
-    else:
-        assert provider._permission_mode() == "bypassPermissions"

@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import re
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
@@ -116,6 +118,29 @@ TOOLS: list[Tool] = [
             "replace_all": {"type": "boolean", "description": "Replace every occurrence."},
         },
         "required": ["path", "old_string", "new_string"],
+    }, ""),
+    Tool("edit_files", WRITE,
+         "Apply several exact-text edits, in one or many files, as a single all-or-nothing change. "
+         "Use it when one change touches more than one place. Edits to the same file apply in the "
+         "order given, each to the result of the one before. If any edit fails, no file is changed.", {
+        "type": "object",
+        "properties": {
+            "edits": {
+                "type": "array",
+                "description": "Up to 50 edits, each with path, old_string, new_string and optional replace_all.",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "old_string": {"type": "string", "description": "Exact text to replace."},
+                        "new_string": {"type": "string", "description": "Replacement text."},
+                        "replace_all": {"type": "boolean", "description": "Replace every occurrence."},
+                    },
+                    "required": ["path", "old_string", "new_string"],
+                },
+            },
+        },
+        "required": ["edits"],
     }, ""),
     Tool("list_dir", READ, "List the entries of a directory.", {
         "type": "object",
@@ -363,7 +388,7 @@ def specs(include_exec: bool = True) -> list[dict[str, Any]]:
 # Coarse capability groups used to limit scheduled runs. Anything not named
 # here only reads (files, plans, skills, process output, attachments).
 TOOL_GROUP = {
-    "write_file": "edit", "edit_file": "edit", "browser_screenshot": "web",
+    "write_file": "edit", "edit_file": "edit", "edit_files": "edit", "browser_screenshot": "web",
     "run_command": "commands", "start_process": "commands", "stop_process": "commands",
     "request_full_access": "commands",
     "web_search": "web", "web_fetch": "web", "http_request": "web",
@@ -450,6 +475,21 @@ def describe(name: str, args: dict[str, Any], box: Sandbox) -> str:
         method = str(args.get("method", "GET")).strip().upper() or "GET"
         url = str(args.get("url", "")).strip() or "(empty URL)"
         return f"{method} {url}"
+    if name == "edit_files":
+        shown = []
+        for item in args.get("edits") or []:
+            raw = item.get("path") if isinstance(item, dict) else None
+            if not raw:
+                continue
+            try:
+                label = box.relative(box.resolve(str(raw)))
+            except SandboxError:
+                label = str(raw)
+            if label not in shown:
+                shown.append(label)
+        if not shown:
+            return name
+        return ", ".join(shown[:3]) + (f" +{len(shown) - 3} more" if len(shown) > 3 else "")
     path = str(args.get("path", "") or args.get("pattern", ""))
     if name == "glob":
         where = args.get("path") or "."
@@ -683,6 +723,9 @@ def _run_file_tool(name: str, args: dict[str, Any], box: Sandbox, *, max_chars: 
         return files.edit_file(box, _text(args, "path"), str(args.get("old_string", "")),
                                str(args.get("new_string", "")),
                                args.get("replace_all", False), expected=expected_file)
+    if name == "edit_files":
+        return files.edit_files(box, args.get("edits"),
+                                expected=expected_file if isinstance(expected_file, dict) else None)
     if name == "list_dir":
         return files.list_dir(box, str(args.get("path") or "."))
     if name == "glob":
@@ -732,16 +775,37 @@ def touched_path(name: str, args: dict[str, Any]) -> str | None:
     return None
 
 
+def batch_paths(args: dict[str, Any]) -> list[str]:
+    """Every distinct path an edit_files call names, in order."""
+    found: list[str] = []
+    for item in args.get("edits") or []:
+        value = item.get("path") if isinstance(item, dict) else None
+        if value and str(value) not in found:
+            found.append(str(value))
+    return found
+
+
 def escape_paths(name: str, args: dict[str, Any]) -> list[str]:
     """Paths a call needs outside the root, mirroring sandbox_escape."""
     if name in ("run_command", "start_process"):
         return [str(p) for key in ("read_paths", "write_paths") for p in args.get(key, [])]
+    if name == "edit_files":
+        return batch_paths(args)
     value = args.get("path")
     return [str(value)] if value else []
 
 
-def prepare_change(name: str, args: dict[str, Any], box: Sandbox) -> tuple[str, files.FileVersion]:
+def prepare_change(name: str, args: dict[str, Any], box: Sandbox) -> tuple[str, Any]:
     """Render the preview from the exact version execution must validate."""
+    if name == "edit_files":
+        versions: dict = {}
+        for raw in batch_paths(args):
+            try:
+                version = files.file_version(box, raw)
+            except OSError as exc:
+                raise files._edit_error(raw, exc) from exc
+            versions[version.path] = version
+        return files.edit_files_preview(box, args.get("edits"), expected=versions), versions
     path = _text(args, "path")
     try:
         version = files.file_version(box, path)
@@ -771,13 +835,22 @@ def preview(name: str, args: dict[str, Any], box: Sandbox) -> str:
                                       args.get("replace_all", False))
         except Exception:  # noqa: BLE001
             return ""
+    if name == "edit_files":
+        try:
+            return files.edit_files_preview(box, args.get("edits"))
+        except Exception:  # noqa: BLE001
+            return ""
     if name == "run_command":
         return str(args.get("command", ""))
     return ""
 
 
-def sandbox_escape(name: str, args: dict[str, Any], box: Sandbox) -> str:
-    """Reason a call leaves the sandbox, or empty."""
+def sandbox_escape(name: str, args: dict[str, Any], box: Sandbox, *, isolated: bool = False) -> str:
+    """Reason a call leaves the sandbox, or empty.
+
+    isolated: commands run under kernel isolation, which contains whatever a
+    command expands to; only paths it names outside the workspace ask first.
+    """
     if name == "load_plugin_resource":
         # This reader validates against the enabled bundle root, not the
         # workspace root. It cannot widen general file access.
@@ -795,18 +868,27 @@ def sandbox_escape(name: str, args: dict[str, Any], box: Sandbox) -> str:
             requests.append("network access")
         if requests:
             return "requesting " + "; ".join(requests)
+    if name == "edit_files":
+        for value in batch_paths(args):
+            if not box.contains(value, write=True):
+                return f"{value} is outside {box.root}"
     for key in ("path", "cwd"):
         value = args.get(key)
         reading = key == "path" and kind_of(name) == READ
         if value and not box.contains(str(value), write=not reading):
             return f"{value} is outside {box.root}"
     if name in ("run_command", "start_process"):
-        return _command_escape(str(args.get("command", "")), box)
+        return _command_escape(str(args.get("command", "")), box, isolated=isolated)
     return ""
 
 
-DANGEROUS = ("rm -rf /", "rm -fr /", ":(){", "mkfs", "dd if=", "> /dev/sd",
+DANGEROUS = (":(){", "mkfs", "dd if=", "> /dev/sd",
              "shutdown", "reboot", "format c:", "del /f /s /q c:\\")
+# rm -rf on the filesystem root itself, not on any absolute path such as the workspace's.
+ROOT_WIPE = re.compile(r"\brm\s+-(?:rf|fr)\s+/(?=\s|\*|$)")
+# A cmd or Windows program switch such as /s, /q or /MIR, which Windows tools take where
+# POSIX tools take -s; "rmdir /s /q build" changes only the workspace.
+WINDOWS_SWITCH = re.compile(r"/[^/\\]{1,15}")
 
 HARMLESS_DEVICES = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/stdin",
                               "/dev/tty"})
@@ -817,21 +899,64 @@ MUTATING = {"rm","rmdir", "mv", "cp", "chmod", "chown", "chgrp", "ln", "dd", "te
             "brew", "npm", "pip", "pip3", "cargo", "go", "make", "git"}
 
 
-def _command_escape(command: str, box: Sandbox) -> str:
+SHELL_NAMES = frozenset({"sh", "bash", "zsh", "dash", "ash", "ksh", "fish", "busybox", "su", "sudo"})
+_SHELL_FLAG = re.compile(r"^-[a-z]*c[a-z]*$")
+
+
+def _with_inner_scripts(tokens: list[str], depth: int = 2) -> list[str]:
+    """Tokens plus the words of any script handed to a shell (sh -c '...', eval '...').
+
+    Quoted text normally stays one word, but a quoted script is code, so its own words
+    must be read like the rest of the command.
+    """
+    if depth <= 0:
+        return tokens
+    result = list(tokens)
+    for index, token in enumerate(tokens):
+        previous = tokens[index - 1] if index else ""
+        runs_script = previous == "eval" or (
+            index >= 2 and bool(_SHELL_FLAG.match(previous))
+            and Path(tokens[index - 2].strip("'\"")).name in SHELL_NAMES)
+        if not runs_script or not any(ch.isspace() for ch in token):
+            continue
+        text = token.replace(">>", " > ").replace(">", " > ")
+        try:
+            inner = shlex.split(text)
+        except ValueError:
+            inner = text.split()
+        result.extend(_with_inner_scripts(inner, depth - 1))
+    return result
+
+
+def _command_escape(command: str, box: Sandbox, *, isolated: bool = False) -> str:
     lowered = command.lower()
+    if ROOT_WIPE.search(lowered):
+        return "contains 'rm -rf /'"
     for pattern in DANGEROUS:
         if pattern in lowered:
             return f"contains '{pattern.strip()}'"
-    if "$(" in command or "`" in command:
+    # Without isolation this text check is the only guard, so what it cannot read asks.
+    # Under isolation the kernel confines the command anyway: asking would turn
+    # ordinary PowerShell ("$($x.Count)", `t escapes, multi-line scripts) into a
+    # request for full host access when it can run in the sandbox.
+    if not isolated and ("$(" in command or "`" in command):
         return "uses indirect shell command expansion that cannot be preflighted"
-    if "\n" in command or "\r" in command:
+    if not isolated and ("\n" in command or "\r" in command):
         return "contains multiple shell lines that require explicit approval"
-    tokens = command.replace(">>", " > ").replace(">", " > ").split()
+    text = command.replace(">>", " > ").replace(">", " > ")
+    try:
+        # Quoted text stays one word: a commit message's "/api" is not a path.
+        tokens = shlex.split(text, posix=not shell.IS_WINDOWS)
+    except ValueError:
+        tokens = text.split()
+    tokens = _with_inner_scripts(tokens)
     verbs = {Path(t.strip("'\"")).name for t in tokens}
     mutating = bool(verbs & MUTATING)
     for index, token in enumerate(tokens):
         stripped = token.strip("'\"")
         if not stripped.startswith("/") or stripped.startswith("//"):
+            continue
+        if shell.IS_WINDOWS and WINDOWS_SWITCH.fullmatch(stripped):
             continue
         redirect = index > 0 and tokens[index - 1] == ">"
         if not (mutating or redirect):

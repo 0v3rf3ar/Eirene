@@ -179,6 +179,43 @@ def test_anything_that_acts_is_not_safe(command):
     assert shell.is_safe(command) is False
 
 
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem -Recurse -Filter *.py | Select-Object FullName",
+    "Get-Content README.md -TotalCount 20", "Select-String -Path *.py -Pattern 'TODO(x)'",
+    "$PSVersionTable.PSVersion", "Get-Process | Sort-Object CPU -Descending | Select-Object -First 5",
+    "gci | ? { $_.Length -gt 1kb -and !$_.PSIsContainer } | % { $_.Name }",
+    "Get-ChildItem 2>$null | Measure-Object", "git status 2>&1", "ls 2>/dev/null",
+    "Get-ChildItem\nGet-Content a.txt\n", "Get-Item x | Format-List *", 'Get-Content "a b.txt"',
+    "Get-ChildItem -Exclude *.log,*.tmp", "systeminfo",
+])
+def test_read_only_powershell_is_safe(command, monkeypatch):
+    monkeypatch.setattr(shell, "IS_WINDOWS", True)
+    assert shell.is_safe(command) is True
+
+
+@pytest.mark.parametrize("command", [
+    "write alice hello", "$X -rf", "$X $Y", "select", "group", "gci /etc",
+    "Get-Content /etc/passwd", "Get-Process | Sort-Object CPU"])
+def test_powershell_names_mean_nothing_special_to_a_posix_shell(command, monkeypatch):
+    # `write` messages another user's terminal; "$X args" runs whatever $X expands to.
+    monkeypatch.setattr(shell, "IS_WINDOWS", False)
+    assert shell.is_safe(command) is False
+
+
+@pytest.mark.parametrize("command", [
+    "Get-ChildItem | ForEach-Object Delete", "gci | % -MemberName Delete", "gci | % $sb",
+    "gci | % { Remove-Item $_ }", "gci | % { $_.Delete() }", "Get-Item x | % { $_ ; rm y }",
+    "Get-Content (Remove-Item x)", "[IO.File]::Delete('x')", "Get-ChildItem @('a')", "$x = gci",
+    "Get-ChildItem | Remove-Item", "Get-Content x | Set-Content y", "Get-Process | Stop-Process",
+    "& { rm x }", ". ./x.ps1", "Get-Content x | iex", "Where-Object { $_ } | Invoke-Expression",
+    "Get-Content x > y", "Get-Content x 2>y.txt", 'Write-Output "$(rm x)"', "Out-Host -Paging",
+    "cat <<EOF\nls\nEOF",
+])
+def test_powershell_that_could_act_is_not_safe(command, monkeypatch):
+    monkeypatch.setattr(shell, "IS_WINDOWS", True)
+    assert shell.is_safe(command) is False
+
+
 def test_a_pipeline_is_only_safe_if_every_part_is():
     assert shell.is_safe("cat a | grep b | sort") is True
     assert shell.is_safe("cat a | grep b | tee out") is False

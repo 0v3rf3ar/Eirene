@@ -137,7 +137,7 @@ def sandboxed_installer(installer, tmp_path):
             continue
         for entry in os.listdir(folder):
             target = system / entry
-            if entry != "bwrap" and not target.exists():
+            if entry != "bwrap" and not os.path.lexists(target):
                 target.symlink_to(os.path.join(folder, entry))
     path = f"{tools}{os.pathsep}{system}"
 

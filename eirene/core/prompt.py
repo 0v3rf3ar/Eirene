@@ -36,8 +36,9 @@ Rules:
 - Optimize for the smallest sufficient number of model rounds, tool calls, file
   reads, edits, and output tokens. Do not trade correctness for speed.
 - Use edit_file for changes to existing files and write_file for new files or
-  intentional complete rewrites. Edits use exact text, never patch syntax or line
-  numbers. If matching fails, reread the relevant region and retry with current,
+  intentional complete rewrites. When one change touches several places or files,
+  use edit_files: every edit lands or none does. Edits use exact text, never patch
+  syntax or line numbers. If matching fails, reread the relevant region and retry with current,
   unique context; never guess or loosen whitespace matching. Support edits of any
   size the task requires, including large replacements and complete rewrites.
   Avoid unnecessary unchanged text; preserve indentation and sufficient context.

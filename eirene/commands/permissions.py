@@ -31,10 +31,6 @@ async def run(app, args: str) -> None:
     app.config.set("permissions", wanted)
     app.sandbox.full_access = full_access(app.config)
     app.agent._tool_cache.clear()
-    provider = app.agent.provider
-    setter = getattr(provider, "set_permissions", None)
-    if setter:
-        setter(wanted)
     app.say(f"Permissions: {wanted}. " + (
         "Host files, network and commands are available; approval follows the mode. OS privileges still apply. "
         "Plan mode remains read-only."
