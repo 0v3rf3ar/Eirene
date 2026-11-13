@@ -58,6 +58,8 @@ jobs:
           expected=(
             "eirene-Linux-amd64-$version.tar.gz"
             "eirene-Linux-arm64-$version.tar.gz"
+            "eirene-Linux-musl-amd64-$version.tar.gz"
+            "eirene-Linux-musl-arm64-$version.tar.gz"
             "eirene-MacOS-silicon-$version.tar.gz"
             "eirene-Windows-amd64-$version.zip"
           )
@@ -89,6 +91,8 @@ jobs:
           gh release upload "$RELEASE_TAG" --clobber \
             "release/eirene-Linux-amd64-$version.tar.gz" \
             "release/eirene-Linux-arm64-$version.tar.gz" \
+            "release/eirene-Linux-musl-amd64-$version.tar.gz" \
+            "release/eirene-Linux-musl-arm64-$version.tar.gz" \
             "release/eirene-MacOS-silicon-$version.tar.gz" \
             "release/eirene-Windows-amd64-$version.zip" \
             release/install.sh \

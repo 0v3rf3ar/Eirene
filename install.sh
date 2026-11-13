@@ -1,5 +1,16 @@
 #!/usr/bin/env bash
 # Install the matching Linux or macOS release.
+# Plain POSIX up to the next comment: Alpine and other BusyBox systems run `sh`, not bash.
+if [ -z "${BASH_VERSION:-}" ]; then
+    if command -v bash >/dev/null 2>&1 && [ -f "$0" ]; then exec bash "$0" "$@"; fi
+    printf 'error: this installer needs bash.\n' >&2
+    if command -v apk >/dev/null 2>&1; then
+        printf '  Alpine: apk add bash curl\n  then: bash <(curl -fsSL URL) or bash install.sh\n' >&2
+    else
+        printf '  Install bash, then run: bash install.sh\n' >&2
+    fi
+    exit 1
+fi
 set -Eeuo pipefail
 
 path_only=0
@@ -108,20 +119,43 @@ version=${EIRENE_VERSION:-latest}
 if [[ "$edge" == 1 ]]; then version=edge; fi
 install_dir=${EIRENE_INSTALL_DIR:-"$HOME/.local/bin"}
 case "$install_dir" in /*) ;; *) install_dir="$PWD/$install_dir" ;; esac
+# How to install a missing tool with this system's package manager (empty if unknown).
+package_install_hint() {
+    local sudo=''
+    [[ "$(id -u 2>/dev/null || echo 1)" == 0 ]] || sudo='sudo '
+    if command -v apk >/dev/null 2>&1; then printf '%sapk add %s' "$sudo" "$1"
+    elif command -v apt-get >/dev/null 2>&1; then printf '%sapt install %s' "$sudo" "$1"
+    elif command -v dnf >/dev/null 2>&1; then printf '%sdnf install %s' "$sudo" "$1"
+    elif command -v pacman >/dev/null 2>&1; then printf '%spacman -S %s' "$sudo" "$1"
+    elif command -v zypper >/dev/null 2>&1; then printf '%szypper install %s' "$sudo" "$1"
+    elif command -v xbps-install >/dev/null 2>&1; then printf '%sxbps-install -S %s' "$sudo" "$1"
+    fi
+}
+require_tool() {
+    local hint
+    command -v "$1" >/dev/null 2>&1 && return 0
+    hint=$(package_install_hint "${2:-$1}")
+    fail "$1 is required${hint:+; install it with: $hint}"
+}
 for tool in curl uname mktemp awk cat rm; do
-    command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
+    require_tool "$tool"
 done
 case "$install_dir" in *$'\n'*|*$'\r'*|*:*) fail 'install directory must not contain newlines or a colon (PATH separator)' ;; esac
 os_name=$(uname -s)
 cpu=$(uname -m)
 for tool in tar grep cp chmod mv mkdir sleep ps wc; do
-    command -v "$tool" >/dev/null 2>&1 || fail "$tool is required"
+    require_tool "$tool"
 done
 case "$os_name" in
     Linux)
+        # Alpine and other musl systems cannot run the glibc build.
+        libc=''
+        for loader in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+            [[ -e "$loader" ]] && libc=musl-
+        done
         case "$cpu" in
-            x86_64|amd64) target=Linux-amd64 ;;
-            aarch64|arm64) target=Linux-arm64 ;;
+            x86_64|amd64) target=Linux-${libc}amd64 ;;
+            aarch64|arm64) target=Linux-${libc}arm64 ;;
             *) fail "unsupported Linux architecture: $cpu" ;;
         esac ;;
     Darwin)
@@ -380,7 +414,7 @@ if [[ "$path_only" == 0 ]]; then
     else
         printf 'Eirene installer\n'
     fi
-    done_step "${os_name/Darwin/macOS} · $cpu"
+    done_step "${os_name/Darwin/macOS} · $cpu${libc:+ · musl}"
 
     begin 'Finding the release'
     if [[ "$version" == edge ]]; then
@@ -445,6 +479,7 @@ if [[ "$path_only" == 0 ]]; then
     step='checking the executable; check OS compatibility and whether the install directory allows execution'
     "$staged" --version > "$temporary/version.txt" 2>&1 || {
         cat "$temporary/version.txt" >&2
+        [[ -z "${libc:-}" ]] || warn 'on Alpine this usually means missing runtime libraries; try: apk add libgcc libstdc++'
         fail 'downloaded executable could not run; existing installation was not changed'
     }
     "$staged" --help > "$temporary/help.txt" 2>&1 || fail 'downloaded executable failed --help'

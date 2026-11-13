@@ -109,3 +109,46 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 7
+
+  build-musl:
+    name: Build ${{ matrix.target }} (Alpine, Python 3.14)
+    needs: [test, windows-sandbox]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: linux-musl-amd64
+          - runner: ubuntu-22.04-arm
+            target: linux-musl-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+      # Run inside Alpine by hand: the JavaScript actions cannot run in a musl container.
+      - name: Build, smoke-test and package on Alpine
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e TARGET=${{ matrix.target }} \
+            python:3.14-alpine sh -euc '
+              apk add --no-cache bash binutils build-base git curl libffi-dev
+              pip install --quiet uv==0.13.1
+              export UV_PROJECT_ENVIRONMENT=/tmp/venv UV_PYTHON=/usr/local/bin/python
+              uv sync --locked --no-dev --group build
+              uv run --no-sync python build.py --no-install --skip-tests
+              uv run --no-sync python scripts/package_release.py --target "$TARGET"
+            '
+      - name: Run the release archive on a bare Alpine image
+        run: |
+          docker run --rm -v "$PWD/release:/release:ro" alpine:3.21 sh -euc '
+            apk add --no-cache libgcc libstdc++ bubblewrap
+            mkdir /t && tar -xzf /release/eirene-Linux-musl-*.tar.gz -C /t
+            /t/eirene --version
+            /t/eirene --help >/dev/null
+          '
+      - uses: actions/upload-artifact@v6
+        with:
+          name: release-${{ matrix.target }}
+          path: release/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
