@@ -30,7 +30,7 @@ def test_defaults_when_missing():
 
 
 @pytest.mark.parametrize("provider", ["chatgpt-plan", "chatgpt", "anthropic", "gemini",
-    "ollama-local", "custom-openai", "custom-anthropic", "chatgpt-subscription", "claude-code"])
+    "ollama-local", "custom-openai", "custom-anthropic"])
 def test_provider_model_context_override_and_persistence(provider):
     config = Config.load()
     config.set("model_context_limits", {"same-model": 128000})

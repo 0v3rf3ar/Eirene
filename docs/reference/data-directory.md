@@ -23,6 +23,9 @@ Some items appear only once a feature has been used.
 ├── config.json                 settings and saved connections
 ├── config.json.bak             copy made after a malformed config
 ├── session-index.sqlite3       cache for session lists; safe to delete
+├── config.pre-v6.json          your config as it was before the sectioned layout
+├── local-speed.json            measured speed of local models; safe to delete
+├── context-windows.json        model windows learned from provider errors; safe to delete
 ├── sessions/
 │   └── <session-uuid>.jsonl    one conversation's event log
 ├── outputs/
@@ -51,6 +54,11 @@ Some items appear only once a feature has been used.
 │   └── <task-id>/<run-id>/     isolated Git copies kept by runs that changed files
 ├── task-locks/
 │   └── <task-id>.lock          prevents overlapping runs
+├── background/
+│   ├── <session-id>.json       a detached session's state, for eirene ls
+│   └── <pid>.sock              where the running program accepts a terminal (Unix only)
+├── task-scripts/
+│   └── eirene-<task-id>.sh     cron launcher, Linux without systemd only
 └── logs/
     ├── eirene.jsonl            runtime log
     ├── eirene.jsonl.1          most recent rotated log
@@ -83,7 +91,7 @@ Each line of a session log is a JSON object with a type field `t` and usually a 
 | `tool_result` | `tool_call_id`, `name`, `content`, `is_error`, `seconds` and `artifact_id`. |
 | `rename` | A later title. |
 | `compact` | `summary` and `messages`, which replace the active context. Earlier lines stay in the file. |
-| `provider_tool` | Activity from an external CLI. |
+| `provider_tool` | Activity recorded by older versions from an external CLI; still shown when such a session is resumed. |
 | `turn_status` | `status`, `seconds` and `output_tokens` of a finished turn. The last one is shown again on resume. |
 | Others | Diagnostics such as `tool_state`, `permissions`, `guard`, `cancelled` and `error`. |
 
@@ -100,7 +108,6 @@ Close Eirene and copy the whole data directory. Back up your projects separately
 A copy does not include:
 
 - system keyring entries;
-- Codex and Claude Code logins;
 - databases of external services, such as an [OmniRoute](../providers/omniroute.md) gateway;
 - OS scheduler entries.
 
@@ -116,7 +123,8 @@ Scheduler entries live outside the data directory:
 
 | System | Location |
 | --- | --- |
-| Linux | `~/.config/systemd/user/eirene-TASK_ID.service` and `.timer` |
+| Linux with systemd | `~/.config/systemd/user/eirene-TASK_ID.service` and `.timer` |
+| Linux without systemd | A line ending in `#eirene:TASK_ID` in your crontab, a launcher at `task-scripts/eirene-TASK_ID.sh` in the data directory, and for startup routines on BusyBox `/etc/local.d/eirene-TASK_ID.start` |
 | macOS | `~/Library/LaunchAgents/com.eirene.TASK_ID.plist` |
 | Windows | `Eirene-TASK_ID` in Task Scheduler |
 

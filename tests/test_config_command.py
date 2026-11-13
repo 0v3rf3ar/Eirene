@@ -67,7 +67,7 @@ async def test_edits_are_reloaded_after_a_terminal_editor(monkeypatch, config, t
     assert "Reloaded" in app.said[-1]
     # A later save keeps the edit instead of writing stale settings over it.
     config.save()
-    assert json.loads(config.path.read_text())["theme"] == "edited-theme"
+    assert json.loads(config.path.read_text())["interface"]["theme"] == "edited-theme"
 
 
 async def test_invalid_json_keeps_the_running_settings(monkeypatch, config, tmp_path):

@@ -4,7 +4,7 @@
 
 Slash commands handle most settings, validating your choices and saving them for you. This page describes the underlying file, `config.json`, for settings without a command and for anyone who prefers to edit by hand.
 
-**On this page:** [Edit the file](#edit-the-file) · [How the file is loaded](#how-the-file-is-loaded) · [Defaults](#defaults) · [Providers](#providers) · [Credentials](#credentials) · [Modes and access](#modes-and-access) · [Interface](#interface) · [Numeric limits](#numeric-limits) · [Context and costs](#context-limits-and-costs) · [Skills and plugins](#skills-and-plugins) · [MCP servers](#mcp-servers) · [Tool hooks](#tool-hooks) · [Search API](#search-api) · [Environment variables](#environment-variables)
+**On this page:** [Edit the file](#edit-the-file) · [How the file is loaded](#how-the-file-is-loaded) · [The layout](#the-layout) · [connection](#connection) · [agent](#agent) · [context](#context) · [interface](#interface) · [extensions](#extensions) · [system](#system) · [MCP servers](#mcp-servers) · [Tool hooks](#tool-hooks) · [Search API](#search-api) · [Environment variables](#environment-variables) · [Upgrading from the flat file](#upgrading-from-the-flat-file)
 
 ## Edit the file
 
@@ -19,7 +19,7 @@ $env:EIRENE_HOME = 'C:\Users\you\eirene-data'
 eirene
 ```
 
-There is no `--config` option and no per-project configuration. Separate `EIRENE_HOME` directories have separate preferences and history, but share your system keyring entries and external CLI logins.
+There is no `--config` option and no per-project configuration. Separate `EIRENE_HOME` directories have separate preferences and history, but share your system keyring entries.
 
 The easiest way to edit it is `/config`, which opens the file in your `editor` setting, then nvim, vim or the system default. After a terminal editor closes, Eirene reloads the file, or reports a JSON error and keeps its current settings.
 
@@ -31,76 +31,104 @@ The file is UTF-8 JSON, with double quotes, lowercase `true`, `false` and `null`
 
 1. A missing or empty file loads as an empty object.
 2. If the JSON is invalid, or the top level is not an object, Eirene copies the file to `config.json.bak` and uses defaults. The next save replaces the original, so [recover it promptly](../help/troubleshooting.md#settings-reset-to-defaults).
-3. Older versions are migrated in memory, and written out at the next save.
-4. Your top-level values replace the defaults. Nested objects replace the default as a whole and are not merged.
+3. A file from before the sectioned layout is upgraded: see [Upgrading from the flat file](#upgrading-from-the-flat-file).
+4. Your values replace the defaults one setting at a time. An object setting such as `window_limits` replaces its default as a whole and is not merged.
 5. Selected types and ranges are corrected, as described in the tables below.
 
-A permissions error while reading stops with an error instead of using defaults. The object fields `providers`, `skills`, `plugins`, `hooks`, `mcp_servers`, `mcp_enabled`, `model_context_limits`, `model_costs` and `search_api` are reset to empty if they are not objects. Unknown top-level keys are kept but do nothing. Not every nested field is checked on load, so a bad value can fail later, when it is used.
+A permissions error while reading stops with an error instead of using defaults. The object settings (`providers`, `skills`, `plugins`, `hooks`, `mcp_servers`, `mcp_enabled`, `window_limits`, `costs` and `search_api`) are reset to empty if they are not objects, and a section that is not an object is ignored. Keys Eirene does not know are kept where you put them but do nothing. Not every nested field is checked on load, so a bad value can fail later, when it is used.
 
 Saves are atomic. On Linux and macOS, the file is mode `0600` and its folder `0700`.
 
-`version` is the file's schema version, currently `5`, and does not select a program release. Lowering it re-runs migrations, which can change your settings.
+`version` is the file's layout version, currently `6`, and does not select a program release. Lowering it re-runs migrations, which can change your settings.
 
-## Defaults
+## The layout
 
-A new configuration has these values:
+The file has six sections, in the order you will look for things. Every setting is always written, so you can see what can be changed. Nothing in it is secret except the keys inside `connection.providers`, unless you use the [keyring](#credentials).
 
 ```json
 {
-  "version": 5,
-  "provider": null,
-  "model": null,
-  "mode": "manual",
-  "theme": "default",
-  "seasonal_effects": true,
-  "providers": {},
-  "trusted_workspaces": [],
-  "skills": {},
-  "shell_timeout": 120,
-  "max_iterations": 0,
-  "max_output_bytes": 200000,
-  "max_attachment_bytes": 20000000,
-  "request_timeout": 300,
-  "retry_attempts": 12,
-  "notifications": false,
-  "max_tokens": 16384,
-  "context_warning": 0,
-  "log_level": "INFO",
-  "log_max_bytes": 2000000,
-  "log_backups": 3,
-  "execution_isolation": "auto",
-  "permissions": "sandboxed",
-  "prompt_suggest": false,
-  "recap": true,
-  "fast_mode": false,
-  "isolate_network": true,
-  "plugins": {},
-  "hooks": {},
-  "mcp_servers": {},
-  "mcp_enabled": {},
-  "auto_compact": true,
-  "model_context_limits": {},
-  "model_costs": {},
-  "reduce_motion": false,
-  "companion": false,
-  "accessible_icons": false,
-  "mouse": "auto",
-  "credential_store": "file",
-  "search_api": {},
-  "check_updates": true,
-  "editor": ""
+  "version": 6,
+  "connection": {
+    "provider": "deepseek",
+    "model": "deepseek-v4-pro",
+    "providers": {},
+    "request_timeout": 300,
+    "retry_attempts": 12,
+    "credential_store": "file"
+  },
+  "agent": {
+    "mode": "manual",
+    "max_steps": 0,
+    "reply_tokens": 16384,
+    "command_timeout": 120,
+    "max_output_bytes": 200000,
+    "max_attachment_bytes": 20000000,
+    "fast_mode": false,
+    "isolate_network": true,
+    "trusted_workspaces": []
+  },
+  "context": {
+    "auto_compact": true,
+    "compact_at": 0,
+    "window_limits": {},
+    "local_profile": "auto",
+    "costs": {}
+  },
+  "interface": {
+    "theme": "default",
+    "seasonal_effects": true,
+    "reduce_motion": false,
+    "accessible_icons": false,
+    "mouse": "auto",
+    "companion": false,
+    "notifications": false,
+    "prompt_suggest": false,
+    "recap": true,
+    "editor": ""
+  },
+  "extensions": {
+    "skills": {},
+    "plugins": {},
+    "plugin_trust": {},
+    "hooks": {},
+    "mcp_servers": {},
+    "mcp_enabled": {},
+    "search_api": {}
+  },
+  "system": {
+    "check_updates": true,
+    "log_level": "INFO",
+    "log_max_bytes": 2000000,
+    "log_backups": 3
+  }
 }
 ```
 
-## Providers
+| Section | What lives there |
+| --- | --- |
+| `connection` | Who Eirene talks to: the active provider and model, the saved connections and their keys, request timeouts and retries. |
+| `agent` | How it works: the mode, limits per turn and per command, the network rule and trusted workspaces. |
+| `context` | How much it reads: when to compact, model window sizes, the local-model profile and cost rates. |
+| `interface` | What you see: theme, motion, the mouse, suggestions, recaps and the editor. |
+| `extensions` | What you added: skills, plugins, tool hooks, MCP servers and the search API. |
+| `system` | Housekeeping: update checks and logs. |
+
+Not saved: the access level (`permissions`), which always starts as `sandboxed` and lasts only for the current process, and the isolation backend, which is always `auto`. If you write either, it is ignored.
+
+The examples below are fragments to merge into the matching section.
+
+## connection
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `provider` | string or null | The active provider's canonical key, set by `/connect`. |
 | `model` | string or null | The active model, set by `/model`. |
 | `providers` | object | Saved connections, by canonical key. |
+| `request_timeout` | 300 | Seconds for provider requests, from 1 to 86,400. Both Ollama connections and `llamacpp` use at least 600. |
+| `retry_attempts` | 12 | Total attempts per eligible provider call, from 1 to 100. |
+| `credential_store` | `"file"` | `file` or `keyring`. See [Credentials](#credentials). |
 
-Use canonical keys from the [provider list](../providers/README.md#choose-a-connection). Aliases such as `codex` work only in commands.
+Use canonical keys from the [provider list](../providers/README.md#choose-a-connection). Aliases such as `gpt` work only in commands.
 
 Each entry in `providers` can contain:
 
@@ -112,8 +140,9 @@ Each entry in `providers` can contain:
 | `model` | string | The remembered model for this provider. |
 | `think` | boolean | [Thinking](../providers/thinking.md#local-models) for `ollama-local` and `llamacpp`. Defaults to true. |
 | `reasoning_efforts` | object | [Per-model level](../providers/thinking.md#deepseek-and-chatgpt-plan) for DeepSeek or ChatGPT plan. DeepSeek accepts `default`, `none`, `low`, `high` and `max`. |
-| `context_limit` | integer | [Context limit](../guides/context-and-usage.md#set-context-limits) for all models on this provider. |
-| `model_context_limits` | object | Context limits for exact models on this provider. |
+| `window` | integer | [Window](../guides/context-and-usage.md#set-context-limits) for every model on this provider. |
+| `window_limits` | object | Windows for exact models on this provider. |
+| `local_profile` | string | `compact`, `balanced` or `full` for this local connection, instead of measuring. |
 
 ```json
 {
@@ -134,13 +163,15 @@ Each entry in `providers` can contain:
 }
 ```
 
-## Credentials
+(`context_limit`, `model_context_limits` and `local_tier` are the older names of `window`, `window_limits` and `local_profile`. They still work.)
+
+### Credentials
 
 By default, `credential_store` is `"file"`, so API keys are saved in `config.json`. Do not share that file. Set it to `"keyring"` to save new provider and search keys in your system's credential store, which needs a working keyring service. `eirene --doctor --json` reports whether one is available.
 
 Eirene looks for a provider's key in this order:
 
-1. A non-empty environment variable, `EIRENE_<PROVIDER>_API_KEY`, using the canonical name in uppercase, such as `EIRENE_ANTHROPIC_API_KEY`. A hyphen in the name stays a hyphen, so set such names with your platform's environment tools. This does not apply to the Codex and Claude Code CLIs, or to the search API.
+1. A non-empty environment variable, `EIRENE_<PROVIDER>_API_KEY`, using the canonical name in uppercase, such as `EIRENE_ANTHROPIC_API_KEY`. A hyphen in the name stays a hyphen, so set such names with your platform's environment tools. This does not apply to the search API.
 2. The keyring, if `api_key_ref` is `"keyring"`. A missing keyring value does not fall back to the file.
 3. `api_key` in the file.
 
@@ -148,72 +179,64 @@ Changing `credential_store` does not move existing keys. Enter them again with `
 
 The keyring service name is `eirene`, with provider keys as usernames and `search:tavily` for Tavily. Credentials for ChatGPT plan and MCP servers are stored in private files in the [data directory](data-directory.md).
 
-## Modes and access
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `mode` | `"manual"` | `manual`, `accept`, `auto` or `plan`. Invalid values become `manual`. Headless runs default to Auto. |
-| `permissions` | `"sandboxed"` | Always `sandboxed` on load. [Full access](../guides/modes-and-permissions.md#full-access) lasts only for the current process. |
-| `execution_isolation` | `"auto"` | Always `auto`, which selects your platform's sandbox. |
-| `isolate_network` | `true` | Restrict network access in the sandbox. MCP servers can declare their own grant. |
-| `trusted_workspaces` | `[]` | Paths you have [trusted](../guides/sessions.md#workspace-trust). |
-
-## Interface
-
-| Field | Default | Meaning |
-| --- | --- | --- |
-| `theme` | `"default"` | [Theme name](../guides/appearance.md#themes). |
-| `mouse` | `"auto"` | `"eirene"` or `"auto"`: Eirene handles the mouse, including over SSH. `"terminal"`: selection, copying and link clicks are left to your terminal. F4 switches for the session. |
-| `reduce_motion` | `false` | [Reduce motion](../guides/appearance.md#reduce-motion). |
-| `companion` | `false` | The [companion](../guides/appearance.md#companion). |
-| `accessible_icons` | `false` | [Simpler icons](../guides/appearance.md#accessible-icons). |
-| `seasonal_effects` | `true` | [December snowfall](../guides/appearance.md#december-snowfall). |
-| `notifications` | `false` | [Desktop notifications](../guides/notifications.md). |
-| `prompt_suggest` | `false` | [Follow-up suggestions](../guides/prompt-suggestions.md), using extra model requests. |
-| `recap` | `true` | [Session recaps](../guides/context-and-usage.md#recaps), using extra model requests. |
-| `fast_mode` | `false` | [Fast mode](../providers/fast-mode.md). |
-| `check_updates` | `true` | [Startup update checks](../getting-started/updating.md#turn-off-update-checks). |
-| `editor` | `""` | The editor `/config` opens. |
-
-## Numeric limits
+## agent
 
 Values are converted to integers and limited to the range shown. A value that cannot be converted uses the default. Timeouts for providers, MCP, commands and headless runs are all separate, so raising one does not raise the others.
 
 | Field | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `shell_timeout` | 120 | 1 to 86,400 | Seconds for [commands without a more specific limit](../guides/running-commands.md#timeouts) and for tool hooks. |
-| `max_iterations` | 0 | 0 to 10,000 | Model and tool rounds per turn. 0 means no configured limit, though local profiles and subagents have their own. |
+| `mode` | `"manual"` | | `manual`, `accept`, `auto` or `plan`. Invalid values become `manual`. Headless runs default to Auto. |
+| `max_steps` | 0 | 0 to 10,000 | Model and tool rounds per turn. 0 means no configured limit, though local profiles and subagents have their own. |
+| `reply_tokens` | 16,384 | 512 to 393,216 | Output tokens requested per response. Most providers are capped at 200,000. DeepSeek uses its model's limit. Not honored by ChatGPT plan. |
+| `command_timeout` | 120 | 1 to 86,400 | Seconds for [commands without a more specific limit](../guides/running-commands.md#timeouts) and for tool hooks. |
 | `max_output_bytes` | 200,000 | 1,024 to 100,000,000 | Command output kept at the execution layer. Saved output has its own 20 MB limit. |
 | `max_attachment_bytes` | 20,000,000 | 1 to 1,000,000,000 | Maximum size of each [attached file](../guides/terminal-interface.md#attach-files). |
-| `request_timeout` | 300 | 1 to 86,400 | Seconds for provider requests. Both Ollama connections and `llamacpp` use at least 600. |
-| `retry_attempts` | 12 | 1 to 100 | Total attempts per eligible provider call. |
-| `max_tokens` | 16,384 | 512 to 393,216 | Output tokens requested per response. Most providers are capped at 200,000. DeepSeek uses its model's limit. Not honored by ChatGPT plan. |
-| `context_warning` | 0 | 0 to 10,000,000 | 0 budgets from the model's size. A positive value makes compaction start earlier. |
-| `log_max_bytes` | 2,000,000 | 10,000 to 100,000,000 | Size at which the runtime log rotates. |
-| `log_backups` | 3 | 0 to 20 | Rotated logs kept. |
+| `fast_mode` | `false` | | [Fast mode](../providers/fast-mode.md). |
+| `isolate_network` | `true` | | Restrict network access in the sandbox. MCP servers can declare their own grant. |
+| `trusted_workspaces` | `[]` | | Paths you have [trusted](../guides/sessions.md#workspace-trust). |
 
-`log_level` is `INFO` by default, and can be `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Other values become `INFO`.
+[Full access](../guides/modes-and-permissions.md#full-access) is not a setting: it lasts only for the current process.
 
-## Context limits and costs
+## context
 
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `auto_compact` | `true` | Compact before the limit is reached. When false, compaction still happens when a request would not otherwise fit. |
-| `model_context_limits` | `{}` | Exact model ID to token limit, on any provider. |
-| `model_costs` | `{}` | Exact model ID to `input_per_million` and `output_per_million`, in US dollars. |
+| `compact_at` | 0 | 0 budgets from the model's window. A positive token count makes compaction start earlier, from 0 to 10,000,000. |
+| `window_limits` | `{}` | Exact model ID to window in tokens, on any provider. |
+| `local_profile` | `"auto"` | Profile for Ollama and llama.cpp models: `auto` measures the machine, or force `compact`, `balanced` or `full`. A connection can set its own. See [How Eirene adapts](../providers/README.md#how-eirene-adapts). |
+| `costs` | `{}` | Exact model ID to `input_per_million` and `output_per_million`, in US dollars. |
 
-[Context and usage](../guides/context-and-usage.md#set-context-limits) explains the order of precedence and has examples. An oversized `max_tokens` can leave no room for input, because Eirene reserves it plus an overhead of 2,048 tokens (256 on local profiles) before fitting the conversation.
+[Context and usage](../guides/context-and-usage.md#set-context-limits) explains where a window comes from, in order of precedence, with examples. An oversized `reply_tokens` can leave no room for input, because Eirene reserves it plus an overhead of 2,048 tokens (256 on local profiles) before fitting the conversation.
 
-In `model_costs`, a used model with no entry makes the estimate unavailable, while an omitted rate inside an entry counts as zero.
+In `costs`, a used model with no entry makes the estimate unavailable, while an omitted rate inside an entry counts as zero.
 
-## Skills and plugins
+## interface
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `theme` | `"default"` | [Theme name](../guides/appearance.md#themes). |
+| `seasonal_effects` | `true` | [December snowfall](../guides/appearance.md#december-snowfall). |
+| `reduce_motion` | `false` | [Reduce motion](../guides/appearance.md#reduce-motion). |
+| `accessible_icons` | `false` | [Simpler icons](../guides/appearance.md#accessible-icons). |
+| `mouse` | `"auto"` | `"eirene"` or `"auto"`: Eirene handles the mouse, including over SSH. `"terminal"`: selection, copying and link clicks are left to your terminal. F4 switches for the session. |
+| `companion` | `false` | The [companion](../guides/appearance.md#companion). |
+| `notifications` | `false` | [Desktop notifications](../guides/notifications.md). |
+| `prompt_suggest` | `false` | [Follow-up suggestions](../guides/prompt-suggestions.md), using extra model requests. |
+| `recap` | `true` | [Session recaps](../guides/context-and-usage.md#recaps), using extra model requests. |
+| `editor` | `""` | The editor `/config` opens. |
+
+## extensions
 
 | Field | Shape | Behavior |
 | --- | --- | --- |
 | `skills` | skill ID to boolean | Missing means enabled. IDs are the filename stem, the folder name, or `folder:skill` and `plugin:skill`. |
 | `plugins` | plugin name to boolean | Missing means enabled, though the plugin also needs trust. |
 | `plugin_trust` | plugin name to boolean | Only `true` lets a plugin work. Missing means off. Added by commands. |
+| `hooks` | event to commands | See [Tool hooks](#tool-hooks). |
+| `mcp_servers` | name to definition | See [MCP servers](#mcp-servers). |
 | `mcp_enabled` | server ID to boolean | For a server you added, only `true` turns it on. For a trusted plugin's server, only `false` turns it off. |
+| `search_api` | object | See [Search API](#search-api). |
 
 ```json
 {
@@ -226,9 +249,18 @@ In `model_costs`, a used model with no entry makes the estimate unavailable, whi
 
 Prefer `/skills`, `/plugins` and `/mcp`. Plugin servers are named `PLUGIN__SERVER`, and an entry in `mcp_servers` with the same name takes precedence.
 
+## system
+
+| Field | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `check_updates` | `true` | | [Startup update checks](../getting-started/updating.md#turn-off-update-checks). |
+| `log_level` | `"INFO"` | | `DEBUG`, `INFO`, `WARNING`, `ERROR` or `CRITICAL`. Other values become `INFO`. |
+| `log_max_bytes` | 2,000,000 | 10,000 to 100,000,000 | Size at which the runtime log rotates. |
+| `log_backups` | 3 | 0 to 20 | Rotated logs kept. |
+
 ## MCP servers
 
-`mcp_servers` maps names to server definitions. [`/mcp add`](../extending/mcp.md#add-a-server) is usually easier than writing them by hand.
+`mcp_servers`, in the `extensions` section, maps names to server definitions. [`/mcp add`](../extending/mcp.md#add-a-server) is usually easier than writing them by hand.
 
 ```json
 {
@@ -269,11 +301,9 @@ Prefer `/skills`, `/plugins` and `/mcp`. Plugin servers are named `PLUGIN__SERVE
 
 Use literal absolute paths for executables: variables, `~`, quotes, redirects and pipes are not expanded in `command`. A runtime outside system folders may need its whole install folder in `read_paths`.
 
-Codex and Claude Code receive only `command`, `args`, `env` and `cwd`.
-
 ## Tool hooks
 
-`hooks` runs shell commands around each tool call. These are different from [plugin hooks](../extending/writing-plugins.md#hooks).
+`hooks`, in the `extensions` section, runs shell commands around each tool call. These are different from [plugin hooks](../extending/writing-plugins.md#hooks).
 
 ```json
 {
@@ -284,13 +314,13 @@ Codex and Claude Code receive only `command`, `args`, `env` and `cwd`.
 }
 ```
 
-Hooks run under the current sandbox, with `shell_timeout` as their limit and output capped at 50,000 bytes. Their environment includes `EIRENE_HOOK_EVENT`, `EIRENE_TOOL_NAME` and `EIRENE_TOOL_FAILED` (`"1"` or `"0"`). A failing hook raises a tool error. Having any hook turns off parallel reads, so the order stays predictable.
+Hooks run under the current sandbox, with `command_timeout` as their limit and output capped at 50,000 bytes. Their environment includes `EIRENE_HOOK_EVENT`, `EIRENE_TOOL_NAME` and `EIRENE_TOOL_FAILED` (`"1"` or `"0"`). A failing hook raises a tool error. Having any hook turns off parallel reads, so the order stays predictable.
 
 These commands run without a trust prompt, so add only commands you understand.
 
 ## Search API
 
-`search_api` is empty by default. It configures the [Tavily fallback](../guides/web-and-browser.md#optional-tavily-fallback), and `/search-api` writes it for you.
+`search_api`, in the `extensions` section, is empty by default. It configures the [Tavily fallback](../guides/web-and-browser.md#optional-tavily-fallback), and `/search-api` writes it for you.
 
 ```json
 {
@@ -316,3 +346,28 @@ Use `api_key` instead of `api_key_ref` for file storage.
 | `NO_COLOR` | Disable color. |
 
 The installer has [its own variables](../getting-started/installation.md#installer-options).
+
+## Upgrading from the flat file
+
+Before version 6, `config.json` was one long list of settings with no grouping. The first time a newer Eirene starts, it regroups your file:
+
+1. The old file is copied to `config.pre-v6.json` beside it, and never overwritten. It can hold API keys, so treat it like the original.
+2. The settings are written into the sections above, with all of your values kept, including unknown keys. Empty placeholder connections, and the entries of the retired Codex and Claude Code connections, are not carried over.
+3. The file now says `"version": 6`.
+
+Nothing else changes, and a file that is already sectioned is left alone. You can still write a setting as a plain top-level key, under either its old or its new name. Eirene reads it, and it wins over the section's value, and the next save moves it to its place.
+
+Seven settings have a clearer name in the file. Inside Eirene, in commands and in headless flags, nothing is renamed.
+
+| Before | Now |
+| --- | --- |
+| `max_iterations` | `agent.max_steps` |
+| `max_tokens` | `agent.reply_tokens` |
+| `shell_timeout` | `agent.command_timeout` |
+| `context_warning` | `context.compact_at` |
+| `model_context_limits` | `context.window_limits` |
+| `model_costs` | `context.costs` |
+| `local_tier` | `context.local_profile` |
+
+Everything else kept its name and moved into a section.
+

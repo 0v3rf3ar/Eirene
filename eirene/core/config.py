@@ -1,4 +1,10 @@
-"""Persistent config at ~/.local/share/eirene/config.json."""
+"""Persistent config at ~/.local/share/eirene/config.json.
+
+On disk the file is grouped into sections you can find things in (connection, agent,
+context, interface, extensions, system). In memory every setting is one flat key, so the
+rest of Eirene reads ``config.get("max_steps")``-style names that never change. Both the
+old flat file and the sectioned one load, and a save always writes the sectioned layout.
+"""
 
 from __future__ import annotations
 
@@ -10,9 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ConfigError
-from . import paths
+from . import paths, safe_json
 
-CONFIG_VERSION = 5
+CONFIG_VERSION = 6
 
 DEFAULTS: dict[str, Any] = {
     "version": CONFIG_VERSION,
@@ -47,6 +53,8 @@ DEFAULTS: dict[str, Any] = {
     "mcp_servers": {},
     "mcp_enabled": {},
     "auto_compact": True,
+    # Local models (Ollama, llama.cpp): "auto" measures the machine; or compact, balanced, full.
+    "local_tier": "auto",
     "model_context_limits": {},
     "model_costs": {},
     "reduce_motion": False,
@@ -77,34 +85,154 @@ INTEGER_LIMITS = {
 }
 
 
+# The file's layout: section -> (name in the file, name inside Eirene). Order is the order
+# a reader sees. A few names are clearer on disk than they were as flat keys.
+LAYOUT: dict[str, list[tuple[str, str]]] = {
+    "connection": [
+        ("provider", "provider"), ("model", "model"), ("providers", "providers"),
+        ("request_timeout", "request_timeout"), ("retry_attempts", "retry_attempts"),
+        ("credential_store", "credential_store"),
+    ],
+    "agent": [
+        ("mode", "mode"), ("max_steps", "max_iterations"), ("reply_tokens", "max_tokens"),
+        ("command_timeout", "shell_timeout"), ("max_output_bytes", "max_output_bytes"),
+        ("max_attachment_bytes", "max_attachment_bytes"), ("fast_mode", "fast_mode"),
+        ("isolate_network", "isolate_network"), ("trusted_workspaces", "trusted_workspaces"),
+    ],
+    "context": [
+        ("auto_compact", "auto_compact"), ("compact_at", "context_warning"),
+        ("window_limits", "model_context_limits"), ("local_profile", "local_tier"),
+        ("costs", "model_costs"),
+    ],
+    "interface": [
+        ("theme", "theme"), ("seasonal_effects", "seasonal_effects"),
+        ("reduce_motion", "reduce_motion"), ("accessible_icons", "accessible_icons"),
+        ("mouse", "mouse"), ("companion", "companion"), ("notifications", "notifications"),
+        ("prompt_suggest", "prompt_suggest"), ("recap", "recap"), ("editor", "editor"),
+    ],
+    "extensions": [
+        ("skills", "skills"), ("plugins", "plugins"), ("plugin_trust", "plugin_trust"),
+        ("hooks", "hooks"), ("mcp_servers", "mcp_servers"), ("mcp_enabled", "mcp_enabled"),
+        ("search_api", "search_api"),
+    ],
+    "system": [
+        ("check_updates", "check_updates"), ("log_level", "log_level"),
+        ("log_max_bytes", "log_max_bytes"), ("log_backups", "log_backups"),
+    ],
+}
+# Settings that are decided at start-up and never read back from the file.
+NOT_SAVED = {"permissions", "execution_isolation", "container_image"}
+# Connections that no longer exist; their saved entries are dropped rather than carried along.
+RETIRED_PROVIDERS = {"claude-code", "chatgpt-subscription"}
+_RENAMES = {disk: inner for items in LAYOUT.values() for disk, inner in items if disk != inner}
+_INNER_TO_DISK = {inner: (section, disk) for section, items in LAYOUT.items() for disk, inner in items}
+
+
+def flatten(raw: dict[str, Any]) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read either layout into flat settings. Also returns which section each unknown key sat in."""
+    flat: dict[str, Any] = {}
+    origins: dict[str, str] = {}
+    for section, body in raw.items():
+        if section in LAYOUT and isinstance(body, dict):
+            for name, value in body.items():
+                inner = _RENAMES.get(name, name)
+                flat[inner] = value
+                if inner not in _INNER_TO_DISK:
+                    origins[inner] = section
+    # A setting written outside its section is a hand edit (Eirene never saves one there),
+    # so it wins over the section's value and moves into place at the next save.
+    for key, value in raw.items():
+        if key not in LAYOUT:
+            flat[_RENAMES.get(key, key)] = value
+    return flat, origins
+
+
+def _saved_providers(providers: Any) -> Any:
+    """Connections worth keeping: not empty placeholders, not ones that no longer exist."""
+    if not isinstance(providers, dict):
+        return providers
+    return {name: entry for name, entry in providers.items()
+            if name not in RETIRED_PROVIDERS and not (isinstance(entry, dict) and not entry)}
+
+
+def nest(flat: dict[str, Any], origins: dict[str, str] | None = None) -> dict[str, Any]:
+    """The sectioned layout written to disk."""
+    origins = origins or {}
+    flat = {**flat, "providers": _saved_providers(flat.get("providers"))} if "providers" in flat else flat
+    out: dict[str, Any] = {"version": CONFIG_VERSION}
+    placed = {"version"} | NOT_SAVED
+    for section, items in LAYOUT.items():
+        body: dict[str, Any] = {}
+        for disk, inner in items:
+            if inner in flat:
+                body[disk] = flat[inner]
+                placed.add(inner)
+        for inner, home in origins.items():
+            if home == section and inner in flat and inner not in placed:
+                body[inner] = flat[inner]
+                placed.add(inner)
+        out[section] = body
+    for key, value in flat.items():
+        if key not in placed:
+            out[key] = value
+    return out
+
+
+def is_legacy(raw: dict[str, Any]) -> bool:
+    """A file from before the sectioned layout: real settings, none of them in a section."""
+    if not raw or any(isinstance(raw.get(section), dict) for section in LAYOUT):
+        return False
+    return any(key != "version" for key in raw)
+
+
 class Config:
     """Loaded config with atomic saves."""
 
-    def __init__(self, data: dict[str, Any], path: Path):
+    def __init__(self, data: dict[str, Any], path: Path, origins: dict[str, str] | None = None):
         self.data = data
         self.path = path
+        self._origins = origins or {}
+        # Set when this start regrouped an older file, so the interface can say so once.
+        self.upgraded_from = ""
 
     # loading
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Config":
         path = path or paths.config_file()
-        data = _read(path)
-        merged = _merge_defaults(data)
-        return cls(merged, path)
+        raw = _read(path)
+        flat, origins = flatten(raw)
+        config = cls(_merge_defaults(flat), path, origins)
+        if is_legacy(raw):
+            config._upgrade_file(raw)
+        return config
+
+    def _upgrade_file(self, raw: dict[str, Any]) -> None:
+        """First start after an update: keep the old file beside the new one, then rewrite it sectioned."""
+        backup = self.path.with_name(f"{self.path.stem}.pre-v{CONFIG_VERSION}{self.path.suffix}")
+        try:
+            if not backup.exists():
+                shutil.copy2(self.path, backup)
+            self.save()
+            self.upgraded_from = backup.name
+        except OSError:
+            pass  # the settings still load; the file is rewritten at the next save
 
     def reload(self) -> str:
         """Pick up edits made to the file; on bad JSON keep the live settings and say why."""
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8") or "{}")
+            data = safe_json.loads(self.path.read_text(encoding="utf-8") or "{}")
         except OSError as exc:
             return f"cannot read {self.path}: {exc}"
+        except RecursionError:
+            return f"{self.path} is nested too deeply to read"
         except ValueError as exc:
             return f"{self.path} is not valid JSON ({exc})"
         if not isinstance(data, dict):
             return f"{self.path} must contain a JSON object"
         permissions = self.data.get("permissions")
-        self.data = _merge_defaults(data)
+        flat, self._origins = flatten(data)
+        self.data = _merge_defaults(flat)
         # Full access is process-local and is never read back from the file.
         if permissions is not None:
             self.data["permissions"] = permissions
@@ -112,7 +240,7 @@ class Config:
 
     def save(self) -> None:
         # Full access is an explicit process-local choice, never a startup default.
-        _atomic_write(self.path, {**self.data, "permissions": "sandboxed"})
+        _atomic_write(self.path, nest(self.data, self._origins))
 
     # generic access
 
@@ -130,13 +258,14 @@ class Config:
     def model_context_limit(self, provider: str, model: str) -> int:
         """Provider-specific model limits take precedence over shared limits."""
         entry = self.get("providers", {}).get(provider, {})
-        scoped = entry.get("model_context_limits", {}) if isinstance(entry, dict) else {}
+        entry = entry if isinstance(entry, dict) else {}
+        scoped = entry.get("window_limits") or entry.get("model_context_limits") or {}
         shared = self.get("model_context_limits", {})
         for limits in (scoped, shared):
             value = limits.get(model) if isinstance(limits, dict) else None
             if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                 return value
-        value = entry.get("context_limit") if isinstance(entry, dict) else None
+        value = entry.get("window") or entry.get("context_limit")
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             return value
         return 0
@@ -262,12 +391,19 @@ def _read(path: Path) -> dict[str, Any]:
         return {}
     try:
         raw = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        # Not UTF-8 (a damaged or wrongly saved file): keep a copy, then read what can be read.
+        _quarantine(path)
+        try:
+            raw = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError as exc:
+            raise ConfigError(f"cannot read config: {exc}") from exc
     except OSError as exc:
         raise ConfigError(f"cannot read config: {exc}") from exc
     if not raw.strip():
         return {}
     try:
-        data = json.loads(raw)
+        data = safe_json.loads(raw)
     except (json.JSONDecodeError, ValueError):
         _quarantine(path)
         return {}
@@ -290,6 +426,7 @@ def _merge_defaults(data: dict[str, Any]) -> dict[str, Any]:
     merged = json.loads(json.dumps(DEFAULTS))
     for key, value in data.items():
         merged[key] = value
+    _coerce(merged)
     merged["version"] = CONFIG_VERSION
     if not isinstance(merged.get("providers"), dict):
         merged["providers"] = {}
@@ -329,6 +466,36 @@ def _merge_defaults(data: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _coerce(merged: dict[str, Any]) -> None:
+    """A setting of the wrong type is a damaged or hand-edited file: use the default for it.
+
+    Everything below the loader may then rely on the types in DEFAULTS.
+    """
+    for key, default in DEFAULTS.items():
+        value = merged.get(key, default)
+        if default is None:
+            fine = value is None or isinstance(value, str)
+        elif isinstance(default, bool):
+            if isinstance(value, (int, float)) and not isinstance(value, bool) and value == value:
+                merged[key] = value = bool(value)             # 0 and 1 have always meant off and on
+            fine = isinstance(value, bool)
+        elif isinstance(default, int):
+            if isinstance(value, float) and value == value and abs(value) < 1e15 and value == int(value):
+                value, merged[key] = int(value), int(value)
+            fine = isinstance(value, int) and not isinstance(value, bool)
+        else:
+            fine = isinstance(value, type(default))
+        if not fine:
+            merged[key] = json.loads(json.dumps(default))
+    for key in ("plugin_trust",):
+        if not isinstance(merged.get(key), dict):
+            merged[key] = {}
+    # Collections of records: keep the well-formed entries, drop the rest.
+    for key in ("providers", "mcp_servers"):
+        merged[key] = {str(name): entry for name, entry in merged[key].items() if isinstance(entry, dict)}
+    merged["trusted_workspaces"] = [item for item in merged["trusted_workspaces"] if isinstance(item, str)]
+
+
 def _migrate(data: dict[str, Any]) -> dict[str, Any]:
     """Return a migrated copy; old config files are never mutated in place."""
     migrated = dict(data)
@@ -357,6 +524,10 @@ def _migrate(data: dict[str, Any]) -> dict[str, Any]:
         # Earlier builds enabled the companion implicitly. Require a fresh opt-in.
         migrated["companion"] = False
         version = 5
+    if version < 6:
+        # Version 6 is the sectioned layout. Nothing changes in the settings themselves: the
+        # file is regrouped when it is saved, and loading reads either form.
+        version = 6
     migrated["version"] = min(max(version, 1), CONFIG_VERSION)
     return migrated
 
