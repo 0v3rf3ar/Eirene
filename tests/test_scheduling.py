@@ -196,7 +196,7 @@ def test_runner_command_keeps_the_venv_interpreter(monkeypatch, tmp_path):
 def test_backend_matches_the_platform():
     from eirene.scheduling import backend
     engine = backend()
-    assert engine.name in ("systemd", "launchd", "schtasks", "none")
+    assert engine.name in ("systemd", "cron", "launchd", "schtasks", "none")
 
 
 def test_new_ids_are_unique():

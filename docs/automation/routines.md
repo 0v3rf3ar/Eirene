@@ -125,11 +125,25 @@ Retries can repeat actions from a partly completed run, so use them only for wor
 
 | System | Scheduler |
 | --- | --- |
-| Linux | User systemd services and timers. |
+| Linux with systemd | User systemd services and timers. |
+| Linux without systemd (Alpine, Void, Devuan, Gentoo with OpenRC) | A tagged line in your crontab. |
 | macOS | launchd. |
 | Windows | Task Scheduler, through `schtasks`. |
 
 Whether a run happens while you are logged out, and how missed runs catch up, depends on the scheduler. On Linux, user timers need a user service manager, and Eirene warns you during creation if runs might not happen while you are logged out.
+
+### Linux without systemd
+
+Eirene checks which init system is running, the same way systemd's own tools do, and picks the scheduler to match. systemd systems use user timers. Everything else (OpenRC, runit, s6, dinit, sysvinit, containers) uses cron, so a cron daemon must be installed and running. If `crontab` is missing, `/schedule` says so and shows the install command for your distribution, such as `apk add dcron` or `apt install cron`.
+
+Each routine is one crontab line ending in `#eirene:ID`, plus a small launcher script in `task-scripts/` in the data directory. The launcher sets the environment, the PATH the routine was created with and the project folder, because cron provides none of these. Other crontab lines are never touched. Pausing a routine comments its line out, and removing it deletes the line and the launcher.
+
+- **Intervals** that fit cron (`every 15m`, `every 2h`) use a native entry. Others, such as `every 45m`, fire every minute and let the launcher decide whether the interval has passed.
+- **Missed runs** are not caught up: cron does not run jobs that were due while the machine was off.
+- **Time zones** other than `local` are not supported, because cron runs in the system time zone.
+- **At startup** uses `@reboot`, waiting two minutes for the network. BusyBox cron, which Alpine uses by default, has no `@reboot`, so as root Eirene installs an OpenRC `local` script in `/etc/local.d/` instead (enable it with `rc-update add local default`). Without root on BusyBox, choose another schedule or install `cronie` or `dcron`.
+- **Alpine and users other than root:** BusyBox `crontab` only works for root. Run Eirene as root, or install `cronie` or `dcron` for per-user crontabs.
+- **Cron not running** is reported by `/routines` and when you create a routine, with the command that starts it, such as `rc-service crond start && rc-update add crond default`.
 
 ### Windows
 

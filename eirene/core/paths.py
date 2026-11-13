@@ -91,6 +91,16 @@ def task_worktrees_dir() -> Path:
     return home() / "task-worktrees"
 
 
+def background_dir() -> Path:
+    """One record per session that is, or recently was, working without a terminal."""
+    return home() / "background"
+
+
+def task_scripts_dir() -> Path:
+    """Launcher scripts for schedulers that cannot carry environment or a folder (cron)."""
+    return home() / "task-scripts"
+
+
 def ensure_tree() -> None:
     """Create data dirs if missing."""
     root = home()

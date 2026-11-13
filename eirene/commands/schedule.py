@@ -30,7 +30,7 @@ EXAMPLES = [("every 30m", "every 30m", "twice an hour"),
 async def run(app, args: str) -> None:
     engine = backend()
     if not engine.available:
-        raise CommandError("this platform has no scheduler backend")
+        raise CommandError(engine.unavailable_reason or "this platform has no scheduler backend")
     try:
         built = await _build(app, engine, args.strip())
     except _Cancelled:
