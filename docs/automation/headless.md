@@ -53,8 +53,6 @@ eirene -p "Fix the failing test" --tools "edit, commands"
 
 The groups are explained under [Tool groups](routines.md#tool-groups). Tools outside the list are not offered to the model. Granting `web` also approves network access for the web tools during that run.
 
-Providers that run their own tools, Claude Code and Codex, cannot honor a narrower list, so a restricted `--tools` fails with a configuration error on them instead of running unrestricted.
-
 `--access sandboxed|full-access` sets the sandbox level for one run and is never saved. See [Full access](../guides/modes-and-permissions.md#full-access) before using it unattended.
 
 ### MCP servers and skills
@@ -101,7 +99,7 @@ eirene -p "Explain this project" --json
 | --- | --- |
 | `session` | The saved session's ID. |
 | `input_tokens`, `output_tokens` | Totals for the whole turn, including tool rounds and subagents. Zero if no turn completed. |
-| `cost_usd` | An estimate from [`model_costs`](../guides/context-and-usage.md#estimate-cost), or `null` if a model used has no rate. |
+| `cost_usd` | An estimate from [`costs`](../guides/context-and-usage.md#estimate-cost), or `null` if a model used has no rate. |
 | `duration_seconds` | Wall-clock time. |
 | `status` | `completed`, `failed`, `incomplete`, `timeout` or `interrupted`. |
 | `error_kind` | `null`, or the first failure's class: `config`, `auth`, `network`, `provider`, `tool`, `incomplete`, `timeout`, `interrupted` or `failed`. |

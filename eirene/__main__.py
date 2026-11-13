@@ -40,19 +40,35 @@ def _tool_list(text: str) -> list[str]:
         raise argparse.ArgumentTypeError(exc.user_message()) from None
 
 
+class _Directory(argparse.Action):
+    """-C, remembering that it was given: --resume otherwise uses the session's own folder."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace.directory = values
+        namespace.directory_given = True
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="eirene",
         description="Terminal AI agent for coding, automation and deployment.")
+    parser.add_argument("command", nargs="?", choices=("ls",), metavar="ls",
+                        help="ls: list the sessions that are running, in a terminal or in the background")
+    parser.add_argument("--background", action="store_true",
+                        help="with ls, show only the sessions running without a terminal (see /bg)")
+    parser.add_argument("--bg-worker", metavar="ID", help=argparse.SUPPRESS)
     parser.add_argument("-p", "--prompt", metavar="TEXT",
                         help="run one prompt without the interface and exit")
     parser.add_argument("--task", metavar="ID",
                         help="run a scheduled task by id (used by the scheduler)")
-    parser.add_argument("-C", "--directory", metavar="DIR", default=".",
-                        help="sandbox directory (default: the current one)")
+    parser.add_argument("-C", "--directory", metavar="DIR", default=".", action=_Directory,
+                        help="sandbox directory (default: the current one, or the session's own "
+                             "folder with --resume)")
+    parser.set_defaults(directory_given=False)
     sessions = parser.add_mutually_exclusive_group()
     sessions.add_argument("--resume", metavar="UUID", nargs="?", const="", default=None,
-                        help="continue a saved session; omit the id to list them")
+                        help="continue a saved session (or take one back from the background, "
+                             "see ls); omit the id to list them")
     sessions.add_argument("--continue", dest="continue_session", action="store_true",
                           help="continue the most recent session for this workspace without a picker")
     parser.add_argument("--provider", metavar="NAME", help="override the provider")
@@ -102,10 +118,6 @@ def build_parser() -> argparse.ArgumentParser:
                         help="disable animated terminal title indicators")
     parser.add_argument("--debug", action="store_true",
                         help="log at debug level and show where unexpected errors happen")
-    parser.add_argument("--permission-proxy", metavar="PORT:TOKEN",
-                        help=argparse.SUPPRESS)
-    parser.add_argument("--attachment-reader", metavar="SESSION", help=argparse.SUPPRESS)
-    parser.add_argument("--mcp-proxy", metavar="NAME", help=argparse.SUPPRESS)
     parser.add_argument("-v", "--version", action="version",
                         version=f"eirene {__version__}")
     return parser
@@ -144,8 +156,10 @@ def pick_session(sandbox: Path) -> int:
 
 def open_session(sandbox: Path, resume: str) -> int:
     """Start the interface on one session."""
+    from . import detach
     from .app import run
     from .core.errors import SessionError
+    detach.supervise()          # once, before any thread: lets /bg release the shell later
     try:
         return run(sandbox, resume)
     except SessionError as exc:
@@ -228,17 +242,6 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(errors="replace")
     args = build_parser().parse_args(argv)
 
-    if args.mcp_proxy:
-        from .core.mcp_proxy import proxy_main
-        return proxy_main(args.mcp_proxy)
-    if args.permission_proxy:
-        from .providers.permission_proxy import proxy_main
-        port, _, token = args.permission_proxy.partition(":")
-        return proxy_main(int(port), token)
-    if args.attachment_reader:
-        from .providers.attachment_reader import reader_main
-        return reader_main(args.attachment_reader)
-
     if args.no_color:
         os.environ["NO_COLOR"] = "1"
     if args.reduce_motion:
@@ -263,9 +266,18 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("use either --json or --stream-json, not both\n")
         return 2
 
+    if args.bg_worker:
+        from .background_worker import main as run_worker
+        return run_worker(args.bg_worker)
+
+    if args.command == "ls":
+        from .background_cli import list_sessions
+        return list_sessions(background_only=args.background, json_output=args.json)
+
     if args.task:
         from .headless import run_task
         return run_task(args.task, json_output=args.json)
+
 
     try:
         sandbox = Path(args.directory).expanduser().resolve(strict=True)
@@ -278,6 +290,20 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.resume == "":
         return pick_session(sandbox)
+
+    if args.resume:
+        from .background_cli import attach_if_running, resolve_id, session_workspace
+        resolved = resolve_id(args.resume)
+        if resolved is None:
+            return 2
+        args.resume = resolved
+        attached = attach_if_running(args.resume)
+        if attached is not None:
+            return attached
+        # A session belongs to the folder it was started in, wherever this is run from.
+        home = None if args.directory_given else session_workspace(args.resume)
+        if home is not None:
+            sandbox = home
 
     if args.continue_session:
         from .core.session import list_sessions

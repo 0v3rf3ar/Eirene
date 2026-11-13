@@ -32,6 +32,8 @@ from .core import skills as skills_mod
 from .core.attachments import (MAX_DROPPED_FILES, attachment_manifest, store_attachment,
                                store_attachment_bytes)
 from .core.config import Config
+from .core import user_shell
+from . import detach
 from .core.errors import EireneError, ProviderError
 from .core.modes import Mode, next_mode
 from .core.session import Session, clean_title, name_from
@@ -50,7 +52,7 @@ from .ui.format import display_path
 from .ui.aside import AsidePanel
 from .ui.chat import (AnswerBlock, ArtBlock, BackToBottom, ChangeBlock, CommandBlock,
                       DiffBlock, FLUSH_INTERVAL, NoticeBlock, PromptNavigator, RecapBlock,
-                      ToolBlock, Transcript, UserBlock)
+                      ToolBlock, Transcript, UserBlock, ShellBlock)
 from .ui.complete import SlashMenu
 from .ui.diff_panel import DiffPanel, DiffToggle
 from .ui.composer import Composer, ModeLine, Prompt
@@ -159,6 +161,9 @@ class Eirene(App):
         self._tab_timer = None
         self._flusher = None
         self._idle_escape_at = 0.0
+        self._shell_task = None
+        # What the agent is doing right now, for `eirene ls` while the window is detached.
+        self._activity = ""
         self._suggestion_generation = 0
         self._suggestion_task = None
         self._suggestion_status = "Waiting for a completed reply"
@@ -263,6 +268,10 @@ class Eirene(App):
         self._attempt("startup: export plugin skills", export_installed_skills)
         self._attempt("startup: load skills", self.agent.reload_skills)
         self._attempt("startup: restore provider", self._restore_provider)
+        self._attempt("startup: list this session for eirene ls", lambda: detach.register(self))
+        if self.config.upgraded_from:
+            self.call_after_refresh(self.say, "your settings file was regrouped into sections (the old one is kept as "
+                                    f"{self.config.upgraded_from}); see the configuration reference for the new names")
         self.refresh_mode_line()
         self._attempt("startup: load plan", self.refresh_plan)
         self._flusher = self.set_interval(FLUSH_INTERVAL, self._flush_live)
@@ -503,7 +512,12 @@ class Eirene(App):
         for message in history:
             role = message.get("role")
             body = str(message.get("content") or "")
-            if role == "user":
+            if role == "user" and (record := user_shell.parse_record(body)) is not None:
+                await self.push(ShellBlock(record.command, output=record.output,
+                                           exit_code=record.exit_code, seconds=record.seconds,
+                                           finished=True))
+                shown += 1
+            elif role == "user":
                 if not message.get("attachments"):
                     attachment_cards.clear()
                 await self.push(UserBlock(body, file_tokens=[item["token"]
@@ -564,8 +578,11 @@ class Eirene(App):
                     card.finish(body, failed,
                                 card.seconds + float(message.get("seconds") or 0.0))
                     card.flush()
-        self.prompt.recall_from([m.get("content", "") for m in history
-                                 if m.get("role") == "user"])
+        def typed(message: dict) -> str:
+            body = str(message.get("content", ""))
+            record = user_shell.parse_record(body)
+            return "!" + record.command if record else body
+        self.prompt.recall_from([typed(m) for m in history if m.get("role") == "user"])
         if shown:
             await self.push(NoticeBlock(
                 f"resumed {shown} earlier messages - the model has them in context"))
@@ -650,6 +667,8 @@ class Eirene(App):
 
     def say(self, text: str, kind: str = "info", *, markdown: bool = False) -> None:
         """Queue a one-line notice."""
+        self._web_mirror({"t": "notice", "text": text, "transient": False,
+                          "kind": kind if kind in ("warn", "fail") else "", "markdown": markdown})
         self.call_later(self.push, NoticeBlock(text, kind, markdown=markdown))
 
     def refresh_mode_line(self) -> None:
@@ -662,12 +681,15 @@ class Eirene(App):
             elif fast == "cooling":
                 detail += " · fast (cooling down)"
         self.mode_line.show(self.agent.mode, detail)
+        hub = self._web_hub()
+        if hub is not None and hub.bridge() is not None:
+            hub.status_soon(hub.bridge())
         self._learn_fast_support()
 
     def _learn_fast_support(self) -> None:
         """Load the catalog that says whether this model has a fast tier.
 
-        Codex and ChatGPT only know once their model list is read; /fast is
+        ChatGPT only knows once its model list is read; /fast is
         listed as soon as it is.
         """
         provider, model = self.agent.provider, self.agent.model
@@ -695,6 +717,12 @@ class Eirene(App):
         self.companion.wake()
         if message.text:
             self.clear_prompt_suggestion()
+        if message.shell:
+            # Shell text is a command line, never a slash command.
+            self.prompt.mark_command(0)
+            self.slash.close()
+            self.prompt.menu_open = False
+            return
         # Bold the command name once it is completely written.
         available = commands.commands(self) if message.text.startswith("/") else []
         name = message.text[1:].split(maxsplit=1)[0].lower() if message.text[1:2].strip() else ""
@@ -736,6 +764,10 @@ class Eirene(App):
         event.stop()
         event.prevent_default()
         self.prompt.focus()
+        if event.character == "!" and not self.prompt.text:
+            self.prompt.set_shell(True)
+            self.prompt._announce(suggest=False)
+            return
         self.prompt.insert(event.character)
 
     async def on_paste(self, event: events.Paste) -> None:
@@ -767,6 +799,34 @@ class Eirene(App):
             self.say(str(exc), "warn")
         return True
 
+    # the web interface shares this conversation
+
+    def _web_hub(self):
+        """The web interface's hub while /webui is on, else None."""
+        web = getattr(self, "_webui", None)
+        return web.hub if web is not None and web.running else None
+
+    def _web_mirror(self, event: dict) -> None:
+        hub = self._web_hub()
+        if hub is not None:
+            hub.mirror(event)
+
+    def busy_for_web(self) -> bool:
+        return any(task is not None and not task.done()
+                   for task in (self.turn, self._shell_task, self.command))
+
+    def web_submit(self, text: str, items: list[dict]) -> None:
+        """Text typed in the browser goes in through the same door as the keyboard."""
+        files = [{**item, "token": item.get("token") or f"[{item.get('name', 'file')}]"} for item in items]
+        self.post_message(Prompt.Sent(text, files))
+
+    def web_stop(self) -> bool:
+        for task in (self._shell_task, self.turn, self.command):
+            if task is not None and not task.done():
+                task.cancel()
+                return True
+        return False
+
     async def on_prompt_sent(self, message: Prompt.Sent) -> None:
         self._idle_escape_at = 0.0
         self.clear_prompt_suggestion()
@@ -776,15 +836,23 @@ class Eirene(App):
         if self._text_future and not self._text_future.done():
             self._text_future.set_result(text)
             return
+        if text.startswith("!"):
+            if not self.busy_for_web():
+                self._web_mirror({"t": "user", "text": text, "files": []})
+            self._start_shell(text)
+            return
         if text.startswith("/"):
             self._start_command(text)
             return
         if message.files and not self.agent.ready:
             self.say("no provider selected; run /connect", "warn")
-            self.prompt.value = text
-            self.prompt._files = {item["token"]: item for item in message.files}
-            self.prompt._line_cache.clear()
-            self.prompt.refresh()
+            self._restore_draft(text, message.files)
+            return
+        if self._shell_task and not self._shell_task.done():
+            # Its result is written into the session when it ends; a response running
+            # beside it would have that record land in the middle of its own messages.
+            self.say("a shell command is still running; press esc to stop it, or wait for it", "warn")
+            self._restore_draft(text, message.files)
             return
         sent_text = attachment_manifest(text, message.files)
         if self.turn and not self.turn.done():
@@ -801,8 +869,84 @@ class Eirene(App):
             self.session.name = name_from(text)
             self.name_the_tab()
         await self.push(UserBlock(text, file_tokens=[item["token"] for item in message.files]))
-        self.turn = self.spawn(self._run_turn(sent_text, files=message.files),
+        self.turn = self.spawn(self._run_turn(sent_text, files=message.files, shown=text),
                                name="turn", background=False)
+
+    @staticmethod
+    def _describe_activity(event, current: str) -> str:
+        """A few words on what the agent is doing, for `eirene ls`."""
+        if isinstance(event, agent_mod.ToolStarted) and event.name != "read_output":
+            return f"{event.name} {event.label}".strip()[:120]
+        if isinstance(event, agent_mod.Answer):
+            return "writing a reply"
+        if isinstance(event, agent_mod.Thought):
+            return "thinking"
+        if isinstance(event, (agent_mod.TurnDone, agent_mod.Failed)):
+            return ""
+        return current
+
+    def _restore_draft(self, text: str, files: list[dict]) -> None:
+        """Put back what was typed, with its attachments, so nothing is lost."""
+        self.prompt.value = text
+        self.prompt._files = {item["token"]: item for item in files}
+        self.prompt._line_cache.clear()
+        self.prompt.refresh()
+
+    def _start_shell(self, text: str) -> None:
+        """Run what the user typed after "!" in their shell, like a terminal."""
+        command = user_shell.command_of(text)
+        if not command:
+            return
+        busy = ("a shell command is still running; press esc to stop it"
+                if self._shell_task and not self._shell_task.done() else
+                "finish or stop the current response before running a shell command"
+                if self.turn and not self.turn.done() else "")
+        if busy:
+            # Keep what was typed so nothing is lost.
+            self.say(busy, "warn")
+            self.prompt.set_shell(True)
+            self.prompt.value = command
+            return
+        self._shell_task = self.spawn(self._run_user_shell(command), name="shell", background=False)
+
+    async def _run_user_shell(self, command: str) -> None:
+        """Run one command as the user, show it live, and put the result in the conversation."""
+        block = ShellBlock(command)
+        await self.push(block, live=True)
+        self._web_mirror({"t": "shell_start", "command": command})
+
+        def feed(chunk: str) -> None:
+            block.feed(chunk)
+            self._web_mirror({"t": "shell_output", "chunk": chunk[-2000:]})
+
+        try:
+            code, output, seconds, artifact = await user_shell.execute(
+                command, self.sandbox.root, owner=self.session.id, on_output=feed)
+        except asyncio.CancelledError:
+            self._web_mirror({"t": "shell_end", "command": command, "exit": "killed", "output": "", "seconds": 0})
+            self._web_mirror({"t": "idle"})
+            block.finish("killed", block.output, 0.0)
+            self._record_shell(command, None, block.output, 0.0, "")
+            self.say("shell command stopped", "warn")
+            raise
+        finally:
+            try:
+                self.transcript._live.remove(block)
+            except ValueError:
+                pass
+            self.prompt.focus()
+        block.finish(code if code is not None else "killed", output, seconds)
+        self._record_shell(command, code, output, seconds, artifact)
+        self._web_mirror({"t": "shell_end", "command": command, "exit": "killed" if code is None else code,
+                          "output": output[:20000], "seconds": round(seconds, 2)})
+        self._web_mirror({"t": "idle"})
+
+    def _record_shell(self, command: str, code, output: str, seconds: float, artifact_id: str) -> None:
+        """Write the command and its result into the session, so the model sees them."""
+        if not self.session.name:
+            self.session.name = name_from(command)
+            self.name_the_tab()
+        self.session.add_user(user_shell.format_record(command, code, output, seconds, artifact_id))
 
     def _start_command(self, text: str) -> None:
         """Run a slash command in its own task."""
@@ -816,12 +960,19 @@ class Eirene(App):
 
     async def _run_command(self, text: str) -> None:
         """Run a slash command off the message pump."""
+        self._web_mirror({"t": "user", "text": text, "files": []})
         try:
             await commands.dispatch(self, text)
         except asyncio.CancelledError:
             await self.push(NoticeBlock("cancelled", "warn"))
             raise
         finally:
+            # The page shows "working" from the echoed command until told the command is over.
+            hub = self._web_hub()
+            if hub is not None and hub.bridge() is not None:
+                if not (self.turn and not self.turn.done()):
+                    hub.mirror({"t": "idle"})
+                hub.status_soon(hub.bridge())
             try:
                 self._close_prompts()
                 self.prompt.focus()
@@ -896,7 +1047,16 @@ class Eirene(App):
             self.prompt.focus()
 
     async def _choose(self, question: str, options: list) -> str | None:
-        """The model asked something; offer the answers."""
+        """The model asked something; offer the answers here and in the browser."""
+        hub = self._web_hub()
+        if hub is None:
+            return await self._choose_here(question, options)
+        answer = await hub.ask_both({"t": "choice", "question": question,
+                                     "options": [str(option) for option in options]},
+                                    self._choose_here(question, options))
+        return answer or None
+
+    async def _choose_here(self, question: str, options: list) -> str | None:
         rows = [(str(option), str(option), "") for option in options]
         rows.append((tool_registry.CHAT_OPTION, "chat about this",
                      "type an answer instead"))
@@ -910,13 +1070,15 @@ class Eirene(App):
 
     async def _approve(self, name: str, label: str, preview: str,
                        reason: str) -> str:
-        """Agent permission callback."""
-        native_change = name.startswith("native_")
-        if native_change:
-            name = name.removeprefix("native_")
-        if native_change and preview:
-            if not any(card.diff_text == preview for card in self.transcript.query(ChangeBlock)):
-                await self.push(ChangeBlock(label, preview, self._change_action(label)))
+        """Agent permission callback: asked here and in the browser, the first answer wins."""
+        hub = self._web_hub()
+        if hub is None:
+            return await self._approve_here(name, label, preview, reason)
+        return await hub.ask_both(hub.approval_event(name, label, preview, reason),
+                                  self._approve_here(name, label, preview, reason))
+
+    async def _approve_here(self, name: str, label: str, preview: str,
+                            reason: str) -> str:
         repeated_name = (label == name or (name.startswith("mcp__") and
             label.replace("__", "_").casefold() == name.replace("__", "_").casefold()))
         title = name if not label or repeated_name else f"{name} {label}"
@@ -925,8 +1087,7 @@ class Eirene(App):
         elif name == "request_full_access":
             title = "allow full host access for this response"
         if preview and name not in ("run_command",) + agent_mod.CHANGE_TOOLS:
-            if not native_change:
-                await self.push(DiffBlock(title, preview))
+            await self.push(DiffBlock(title, preview))
         companion = self.companion
         companion.begin_question()
         try:
@@ -940,8 +1101,11 @@ class Eirene(App):
 
     async def _run_turn(self, text: str, *, record_text: str | None = None,
                         attachments: list[dict] | None = None,
-                        files: list[dict] | None = None) -> None:
+                        files: list[dict] | None = None, shown: str | None = None) -> None:
         self.clear_prompt_suggestion()
+        web = self._web_hub()
+        if web is not None:
+            web.mirror_begin(shown or record_text or text, [item.get("name", "") for item in files or []])
         if self._recap_task is not None and not self._recap_task.done():
             # Don't compete with the new turn for the provider (local models).
             self._recap_task.cancel()
@@ -951,6 +1115,7 @@ class Eirene(App):
         answer: AnswerBlock | None = None
         reply_text = ""
         turn_completed = False
+        cancelled = False
         cards: dict[str, ToolBlock] = {}
         attachment_cards: dict[str, ToolBlock] = {}
         compaction: CompactionProgress | None = None
@@ -959,6 +1124,10 @@ class Eirene(App):
             if files:
                 options["files"] = files
             async for event in self.agent.run(text, record_text=record_text, **options):
+                web = self._web_hub()
+                if web is not None:
+                    web.mirror_event(event)
+                self._activity = self._describe_activity(event, self._activity)
                 if isinstance(event, (agent_mod.ToolStarted, agent_mod.ToolPreview,
                                       agent_mod.ToolFinished)) and event.name in HIDDEN_TOOLS:
                     continue
@@ -1065,6 +1234,7 @@ class Eirene(App):
                         self._offer_prompt_suggestion(record_text or text, reply_text)
                         self._offer_recap()
         except asyncio.CancelledError:
+            cancelled = True
             try:
                 self.transcript.settle()
                 self.status.stop("stopped")
@@ -1074,6 +1244,9 @@ class Eirene(App):
                 pass
             raise
         finally:
+            web = self._web_hub()
+            if web is not None:
+                web.mirror_end(cancelled=cancelled)
             if compaction is not None:
                 await compaction.remove()
             if not turn_completed:
@@ -1373,6 +1546,13 @@ class Eirene(App):
             self._text_future.set_result(None)
             self.prompt.focus()
             return
+        if self._shell_task and not self._shell_task.done():
+            self._shell_task.cancel()
+            return
+        if self.prompt.shell_mode:
+            self.prompt.set_shell(False)
+            self.prompt._announce(suggest=False)
+            return
         if self.turn and not self.turn.done():
             self.turn.cancel()
             return
@@ -1512,6 +1692,7 @@ class Eirene(App):
             self.say("still working - press esc first", "warn")
             return
         self.session.clear()
+        self._web_mirror({"t": "cleared"})
         self.agent.always.clear()
         self._titled = False
         self._recaps.pop(self.session.id, None)
@@ -1519,9 +1700,6 @@ class Eirene(App):
         self.agent.usage = UsageTotals()
         plan_mod.clear(self.sandbox.root, self.session.id)
         self.refresh_plan()
-        reset_provider = getattr(self.agent.provider, "reset_thread", None)
-        if reset_provider:
-            reset_provider()
         self.transcript.reset()
         self.call_later(self.push, ArtBlock(
             self._banner_text(), reflow=self._banner_text))
@@ -1534,6 +1712,13 @@ class Eirene(App):
             return
         if self.turn and not self.turn.done():
             self.say("still working - press esc first", "warn")
+            return
+        from .core import background
+        holder = background.active(session_id)
+        if holder is not None and holder.pid != os.getpid():
+            where = ("open in another terminal" if holder.attached else
+                     f"running in the background; bring it back from a shell with {invocation()} --resume {session_id}")
+            self.say(f"that session is {where}", "warn")
             return
         previous = self.session
         splash = self.query_one(StartupSplash)
@@ -1551,15 +1736,15 @@ class Eirene(App):
             splash.finish()
             raise
         try:
+            hub = self._web_hub()
+            if hub is not None and not initial:
+                hub.mirror({"t": "navigate", "session": resumed.id})
             previous.close()
             self.session = resumed
             self.agent.session = resumed
             paths.use_session_temp(self.sandbox.root, resumed.id)
             self.agent.always.clear()
             self.agent.usage = UsageTotals()
-            reset_provider = getattr(self.agent.provider, "reset_thread", None)
-            if reset_provider:
-                reset_provider()
             self._titled = bool(resumed.name)
             self.refresh_plan()
             self.transcript.reset()
@@ -1774,6 +1959,13 @@ class Eirene(App):
         # Teardown steps are independent: a failure in one must not skip the rest,
         # or managed processes and provider subprocesses outlive the app.
         self._attempt("shutdown: save session", self.shutdown)
+        web = getattr(self, "_webui", None)
+        if web is not None:
+            try:
+                await web.stop()
+            except Exception as error:  # noqa: BLE001
+                crash.record(error, where="shutdown: web interface")
+        self._attempt("shutdown: leave eirene ls", lambda: detach.unregister(self))
         for where, step in (("shutdown: stop processes", processes.stop_all),
                             ("shutdown: close agent", self.agent.close)):
             try:
@@ -1805,6 +1997,9 @@ def relaunch(argv: list[str]) -> int:
     # A one-file build must unpack itself afresh instead of reusing this
     # process's extraction, or the restart would still run the old code.
     os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    from . import detach
+    if detach.request_restart(argv):
+        return 0        # the supervisor, or the terminal attached to this program, starts it afterwards
     if os.name == "nt":
         # execv on Windows starts a child and exits, handing the console back
         # to the shell while the new Eirene is still drawing on it.
@@ -1830,4 +2025,9 @@ def run(sandbox: Path, resume: str = "") -> int:
     if app.session.saved:
         sys.stdout.write(
             f"{art.BANNERS[0]}\n{invocation()} --resume {app.session.id}\n")
+        sys.stdout.flush()
+    from . import detach
+    program = detach.active_host()
+    if program is not None:
+        program.finish(app.return_code or 0)      # then an attached terminal is told how it ended
     return app.return_code or 0

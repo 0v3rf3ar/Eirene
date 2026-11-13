@@ -19,7 +19,7 @@ from eirene.ui.chat import Block, NoticeBlock
 EXPECTED = {"mcp", "help", "connect", "model", "schedule", "routines", "exit", "usage", "plan", "plugins", "sessions",
             "skills", "compact", "agents", "btw", "clear", "notification", "theme",
             "review", "security-review", "sandbox", "permissions", "prompt-suggest", "keybindings", "search-api", "update", "subagents",
-            "config", "diff", "pwd", "restart", "recap"}
+            "config", "diff", "pwd", "restart", "recap", "webui", "bg"}
 
 
 class Script:
@@ -548,7 +548,6 @@ async def test_connect_rejects_an_unknown_provider(workdir):
 
 @pytest.mark.parametrize("key,label,compact", [
     ("chatgpt-plan", "ChatGPT", "ChatGPT"),
-    ("claude-code", "Claude Code (headless)", "Claude Code"),
     ("chatgpt", "OpenAI (API)", "OpenAI"),
     ("ollama", "Ollama", "Ollama"), ("ollama-local", "Ollama", "Ollama"),
     ("gemini", "Google (aistudio)", "Google"),
