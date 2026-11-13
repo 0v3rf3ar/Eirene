@@ -4080,6 +4080,7 @@ async def test_automatic_compaction_stays_out_of_the_chat(workdir):
     try:
         initial_notices = list(blocks(app, NoticeBlock))
         app.config.set("context_warning", 12000)
+        app.config.set("model_context_limits", {"test-model": 200_000})
         app.session.messages = [Message.user("old context " * 500) for _ in range(20)]
         await type_line(pilot, "continue")
         for _ in range(40):
@@ -4232,7 +4233,7 @@ async def test_approval_title_does_not_repeat_tool_name(workdir, name, label, ex
         await context.__aexit__(None, None, None)
 
 
-@pytest.mark.parametrize("tool", ["write_file", "native_write_file"])
+@pytest.mark.parametrize("tool", ["write_file"])
 async def test_empty_file_approval_offers_session_edits(workdir, tool):
     app, pilot, context = await start(workdir)
     pending = None

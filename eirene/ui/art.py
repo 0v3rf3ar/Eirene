@@ -86,6 +86,7 @@ TOOL_ICONS = {
     "read_image": ICONS["file"],
     "write_file": ICONS["write"],
     "edit_file": ICONS["edit"],
+    "edit_files": ICONS["edit"],
     "list_dir": ICONS["dir"],
     "glob": ICONS["search"],
     "web_search": "ᯤ",
@@ -93,14 +94,6 @@ TOOL_ICONS = {
     "web_fetch": "ᯤ",
     "WebFetch": "ᯤ",
     "run_command": ICONS["shell"],
-}
-
-# Claude Code and Codex name their own tools; show them with Eirene's icons.
-NATIVE_TOOLS = {
-    "Read": "read_file", "NotebookRead": "read_file", "Write": "write_file",
-    "Edit": "edit_file", "MultiEdit": "edit_file", "NotebookEdit": "edit_file",
-    "Bash": "run_command", "BashOutput": "run_command", "KillShell": "run_command",
-    "Glob": "glob", "Grep": "glob", "LS": "list_dir",
 }
 
 # Box-drawing pieces used by the intro panel, tinted by themes with an accent.
@@ -177,14 +170,13 @@ def icon(name: str) -> str:
 
 def permission_icon(name: str) -> str:
     """Identify the action in an approval without treating every tool as a warning."""
-    name = name.removeprefix("native_")
     if name == "MCP" or name.startswith("mcp__"):
         return icon("mcp")
     if name == "request_full_access":
         return icon("access")
     if name in {"run_command", "start_process", "stop_process", "execution", "Bash"}:
         return icon("shell")
-    if name in {"write_file", "edit_file", "Write", "Edit", "MultiEdit", "NotebookEdit"}:
+    if name in {"write_file", "edit_file", "edit_files"}:
         return icon("edit")
     if name in {"web_fetch", "web_search", "WebFetch", "WebSearch", "http_request",
                 "browser_inspect", "browser_interact", "browser_screenshot"}:
@@ -198,9 +190,9 @@ def set_accessible(enabled: bool) -> None:
 
 
 def tool_icon(name: str) -> str:
-    canonical = NATIVE_TOOLS.get(name, name)
+    canonical = name
     if ACCESSIBLE:
-        return {"read_file": "R", "write_file": "W", "edit_file": "E",
+        return {"read_file": "R", "write_file": "W", "edit_file": "E", "edit_files": "E",
                 "list_dir": "D", "glob": "S", "run_command": "$"}.get(canonical, "i")
     glyph = TOOL_ICONS.get(canonical, ICONS["info"])
     return terminal_icon(glyph)

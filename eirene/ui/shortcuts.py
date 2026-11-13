@@ -26,7 +26,8 @@ SHORTCUTS = (
 
 EDITING_KEYS = (
     ("shift + tab", "Cycle auto / manual / plan"),
-    ("esc", "Close a popup or stop work"),
+    ("esc", "Close a popup, leave shell mode or stop work"),
+    ("! first", "Run a shell command; the model sees it"),
     ("ctrl + e", "Jump to the latest output"),
     (COPY_LABEL, "Copy selected text"),
     ("ctrl + v / alt + v", "Paste a picture from the clipboard as a file"),

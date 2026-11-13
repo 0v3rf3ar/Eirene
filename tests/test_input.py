@@ -370,14 +370,18 @@ async def test_enter_on_a_partial_name_runs_the_highlighted_one(workdir):
         await context.__aexit__(None, None, None)
 
 
-async def test_enter_completes_commands_that_need_arguments(workdir):
+async def test_enter_does_nothing_on_a_command_that_needs_an_argument(workdir):
     app, pilot, context = await start(workdir)
     try:
         await pilot.press("slash", "b", "t", "w")
         await settle(pilot)
         await pilot.press("enter")
         await settle(pilot)
-        assert app.prompt.text == "/btw ", "leave room for the question"
+        assert app.prompt.text == "/btw", "enter waits for the question"
+        assert app.command is None
+        await pilot.press("tab")
+        await settle(pilot)
+        assert app.prompt.text == "/btw ", "tab still leaves room for the question"
         assert not app.slash.open
     finally:
         await context.__aexit__(None, None, None)

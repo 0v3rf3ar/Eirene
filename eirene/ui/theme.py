@@ -231,12 +231,39 @@ def _with_surfaces(key: str, accent: Accents) -> Accents:
 
 ACCENTS = {key: _with_surfaces(key, value) for key, value in ACCENTS.items()}
 
+# Shell mode (a prompt that starts with "!") repaints the input in red, a shade picked
+# from each theme, so it is never mistaken for a chat message.
+# Each is picked from the theme's own family and keeps at least 3:1 against its
+# background; tests hold every theme to that.
+SHELL_COLOURS = {
+    "matrix": "#ff3b30", "hacker-red": "#ff8a80", "gruvbox": "#fb4934",
+    "catppuccin": "#f38ba8", "dracula": "#ff5555", "nord": "#bf616a",
+    "tokyo-night": "#f7768e", "solarized-dark": "#dc322f", "monokai": "#ff4d4d",
+    "one-dark": "#e06c75", "rose-pine": "#e5484d", "ayu-dark": "#f07178",
+    "everforest": "#e5484d", "kanagawa": "#e82424", "night-owl": "#ef5350",
+    "solarized-light": "#dc322f", "gruvbox-light": "#9d0006", "latte": "#d20f39",
+}
+# The default theme owns no colours of its own, but an ANSI name such as "bright_red"
+# is dropped by its terminal-default rendering, so it takes a fixed red that reads on
+# both dark and light terminal backgrounds.
+DEFAULT_SHELL = "#ff4d4d"
+
+_SHELL_BY_THEME_NAME = {THEMES[key].name: colour for key, colour in SHELL_COLOURS.items()}
+
 _BY_THEME_NAME = {THEMES[key].name: value for key, value in ACCENTS.items()}
 
 
 def accents(theme_name: str) -> Accents | None:
     """The extra colours of a theme, or None when it only has two."""
     return _BY_THEME_NAME.get(theme_name or "")
+
+
+def shell_colour(widget) -> str:
+    """The shell-mode colour of the theme a running widget is shown in."""
+    try:
+        return _SHELL_BY_THEME_NAME.get(widget.app.theme, DEFAULT_SHELL)
+    except (RuntimeError, AttributeError):  # no active app, as in unit tests
+        return DEFAULT_SHELL
 
 
 def for_widget(widget) -> Accents | None:

@@ -26,6 +26,19 @@ MASK = "•"
 DROP_CHECK_SECONDS = 2.0
 
 
+def in_shell_mode(widget) -> bool:
+    """Whether the prompt is in shell mode, for the parts of the dock that follow it."""
+    try:
+        return bool(widget.app.query_one(Prompt).shell_mode)
+    except Exception:  # noqa: BLE001 - no app or no prompt yet, as in unit tests
+        return False
+
+
+SHELL_HINT = "shell mode - enter runs the command, esc or backspace leaves"
+# Commands that need an argument show a dim placeholder until one is typed.
+ARGUMENT_HINTS = {"/btw": "[Ask your question]"}
+
+
 class Rule(Static):
     """Full-width horizontal separator."""
 
@@ -51,6 +64,8 @@ class Rule(Static):
         width = max(self.size.width, 1)
         accent = theme.for_widget(self)
         style = accent.rule if accent else "dim"
+        if in_shell_mode(self):
+            style = f"bold {theme.shell_colour(self)}"
         self.update(Text("─" * width, style=style))
 
 
@@ -74,8 +89,21 @@ class ModeLine(Static):
     def show(self, mode: Mode, detail: str = "") -> None:
         self.mode = mode
         self.detail = detail
+        self._draw()
+
+    def restyle(self) -> None:
+        self._draw()
+
+    def _draw(self) -> None:
+        if in_shell_mode(self):
+            colour = theme.shell_colour(self)
+            body = Text()
+            body.append(f"  {SHELL_MARK} shell mode", style=f"bold {colour}")
+            body.append("  | enter runs · esc or backspace leaves", style=colour)
+            self.update(body)
+            return
         body = Text()
-        body.append(f"  {mode.icon} {mode.label}", style="dim")
+        body.append(f"  {self.mode.icon} {self.mode.label}", style="dim")
         if self.detail:
             body.append(f"  | {self.detail}", style="dim")
         self.update(body)
@@ -83,6 +111,7 @@ class ModeLine(Static):
 
 # The diamond turns while subagents work: outline, half, solid, half.
 DIAMOND_FRAMES = ("◇", "◈", "◆", "◈")
+SHELL_MARK = "!"
 
 
 def describe_subagents(subagents: dict[str, dict], tick: int | None = None) -> Text:
@@ -154,6 +183,9 @@ class Marker(Static):
 
     def restyle(self) -> None:
         """The caret takes the theme's accent colour, when it has one."""
+        if in_shell_mode(self):
+            self.update(Text(SHELL_MARK, style=f"bold {theme.shell_colour(self)}"))
+            return
         accent = theme.for_widget(self)
         style = f"bold {accent.marker}" if accent else "bold"
         self.update(Text(art.icon("prompt"), style=style))
@@ -212,10 +244,18 @@ class Prompt(TextArea):
     class Draft(Message):
         """The pending text changed."""
 
-        def __init__(self, text: str, suggest: bool = True):
+        def __init__(self, text: str, suggest: bool = True, shell: bool = False):
             super().__init__()
             self.text = text
             self.suggest = suggest
+            self.shell = shell
+
+    class ShellMode(Message):
+        """The prompt entered or left shell mode."""
+
+        def __init__(self, active: bool):
+            super().__init__()
+            self.active = active
 
     class Navigate(Message):
         """Up or down while a menu is open."""
@@ -251,6 +291,7 @@ class Prompt(TextArea):
         self._pastes: list[tuple[str, str]] = []
         self._files: dict[str, dict] = {}
         self._command_length = 0
+        self._shell = False
 
     # value
 
@@ -261,7 +302,10 @@ class Prompt(TextArea):
     @prompt_suggestion.setter
     def prompt_suggestion(self, value: str) -> None:
         self._prompt_suggestion = value
-        self.placeholder = "" if getattr(self, "_secret", False) else value
+        if getattr(self, "_secret", False):
+            self.placeholder = ""
+        else:
+            self.placeholder = SHELL_HINT if getattr(self, "_shell", False) else value
         self.refresh(layout=True)
 
     def get_content_height(self, container, viewport, width: int) -> int:
@@ -277,9 +321,50 @@ class Prompt(TextArea):
     @secret.setter
     def secret(self, hide: bool) -> None:
         self._secret = bool(hide)
-        self.placeholder = "" if hide else self.prompt_suggestion
+        if hide and self._shell:
+            self.set_shell(False)
+        self.placeholder = "" if hide else (SHELL_HINT if self._shell else self.prompt_suggestion)
         self._line_cache.clear()
         self.refresh()
+
+    # shell mode
+
+    @property
+    def shell_mode(self) -> bool:
+        return self._shell
+
+    def _can_shell(self) -> bool:
+        return not self._secret and not getattr(self.app, "_text_future", None)
+
+    def set_shell(self, active: bool) -> None:
+        """Enter or leave shell mode; the text typed so far stays."""
+        active = bool(active) and self._can_shell()
+        if active == self._shell:
+            return
+        self._shell = active
+        if active:
+            self.menu_open = False
+        self._apply_placeholder()
+        self._line_cache.clear()
+        self.refresh(layout=True)
+        self.post_message(self.ShellMode(active))
+
+    def _apply_placeholder(self) -> None:
+        if self._secret:
+            self.placeholder = ""
+        else:
+            self.placeholder = SHELL_HINT if self._shell else self.prompt_suggestion
+
+    def _show(self, text: str) -> None:
+        """Load recalled history, where a leading "!" means it was a shell command."""
+        if text.startswith("!") and self._can_shell():
+            self.set_shell(True)
+            text = text[1:]
+        else:
+            self.set_shell(False)
+        self._load(text)
+        self.move_cursor(self.document.end)
+        self._announce(suggest=False)
 
     def mark_command(self, length: int) -> None:
         """Bold the first `length` characters: a complete slash command name."""
@@ -288,13 +373,28 @@ class Prompt(TextArea):
             self._line_cache.clear()
             self.refresh()
 
+    def _argument_hint(self, line_index: int) -> str:
+        """Dim placeholder after a command typed with no argument yet, such as /btw."""
+        if line_index != 0 or self._shell or self.document.line_count != 1:
+            return ""
+        text = self.text
+        hint = ARGUMENT_HINTS.get(text.strip().lower())
+        if not hint or text != text.rstrip() and not text.endswith(" "):
+            return ""
+        return hint if text.endswith(" ") else " " + hint
+
     def get_line(self, line_index: int):
         """Mask the text while a secret is wanted."""
         line = super().get_line(line_index)
         if not self._secret:
             line = line.copy()
+            if self._shell:
+                line.stylize(theme.shell_colour(self))
             if line_index == 0 and self._command_length:
                 line.stylize("bold", 0, self._command_length)
+            hint = self._argument_hint(line_index)
+            if hint:
+                line.append(hint, style="dim")
             for token in self._files:
                 column = line.plain.find(token)
                 while column >= 0:
@@ -337,6 +437,7 @@ class Prompt(TextArea):
         return text
 
     def clear_draft(self) -> None:
+        self.set_shell(False)
         self._load("")
         self._pastes.clear()
         self._files.clear()
@@ -358,7 +459,8 @@ class Prompt(TextArea):
         self._announce(suggest=False)
 
     def _announce(self, suggest: bool = True) -> None:
-        self.post_message(self.Draft(self.text, suggest and not self._secret))
+        self.post_message(self.Draft(self.text, suggest and not self._secret and not self._shell,
+                                     self._shell))
 
     # events
 
@@ -406,6 +508,11 @@ class Prompt(TextArea):
         text = safe_text(event.text.replace("\r\n", "\n").replace("\r", "\n"))
         if not text:
             return
+        if not self._shell and not self.text and text.startswith("!") and self._can_shell():
+            self.set_shell(True)
+            text = text[1:]
+            if not text:
+                return
         if not self._secret and not getattr(self.app, "_text_future", None):
             paths = await self._dropped_paths(text)
             if paths:
@@ -459,6 +566,20 @@ class Prompt(TextArea):
             event.prevent_default()
             self.post_message(self.SuggestionAccepted())
             return
+        if (event.character == "!" and not self._shell and not self.text
+                and not self.menu_open and self._can_shell()):
+            # "!" as the first character is the switch, not text.
+            event.stop()
+            event.prevent_default()
+            self.set_shell(True)
+            self._announce(suggest=False)
+            return
+        if self._shell and key == "backspace" and not self.text:
+            event.stop()
+            event.prevent_default()
+            self.set_shell(False)
+            self._announce(suggest=False)
+            return
         if key == "enter":
             event.stop()
             event.prevent_default()
@@ -480,6 +601,9 @@ class Prompt(TextArea):
             self._announce()
 
     def _submit_or_newline(self) -> None:
+        if not self._shell and not self._secret and self.text.strip().lower() in ARGUMENT_HINTS:
+            # A command that needs an argument does nothing until one is written.
+            return
         if self.menu_open:
             self.post_message(self.Accept(run=True))
             return
@@ -490,14 +614,17 @@ class Prompt(TextArea):
         raw = self.text.strip()
         if not raw:
             return
-        self.remember(raw)
+        shell = self._shell
+        self.remember("!" + raw if shell else raw)
         text = self.unfold(raw)
         files = [item for token, item in self._files.items() if token in raw]
         self._load("")
         self._pastes.clear()
         self._files.clear()
+        # A command runs once and the prompt goes back to chat, as in a terminal agent.
+        self.set_shell(False)
         self._announce(suggest=False)
-        self.post_message(self.Sent(text, files))
+        self.post_message(self.Sent("!" + text if shell else text, [] if shell else files))
 
     def _continues(self) -> bool:
         """A trailing backslash means a new line."""
@@ -532,15 +659,13 @@ class Prompt(TextArea):
         if not self.recent:
             return
         if self._position >= len(self.recent) and delta < 0:
-            self._pending = self.text
+            self._pending = ("!" if self._shell else "") + self.text
         position = self._position + delta
         if position < 0 or position > len(self.recent):
             return
         self._position = position
         text = self._pending if position >= len(self.recent) else self.recent[position]
-        self._load(text)
-        self.move_cursor(self.document.end)
-        self._announce(suggest=False)
+        self._show(text)
 
 
 class PromptRow(Horizontal):
@@ -585,6 +710,12 @@ class Composer(Container):
         yield SubagentLine()
         from .processes import ProcessBar
         yield ProcessBar()
+
+    def on_prompt_shell_mode(self, message: "Prompt.ShellMode") -> None:
+        """Repaint every part of the dock that follows the mode."""
+        for widget in self.query("Rule, Marker, ModeLine"):
+            widget.restyle()
+        self.prompt.refresh()
 
     def on_resize(self):
         from .companion import Companion

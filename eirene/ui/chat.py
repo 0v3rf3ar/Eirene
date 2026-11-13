@@ -476,7 +476,7 @@ TOOL_VERBS = {
     "browser_screenshot": "Screenshot", "http_request": "Request",
     "stop_process": "Stop", "delegate_tasks": "Delegate",
     "request_full_access": "Access", "ask_user": "Ask",
-    "write_file": "Write", "edit_file": "Edit", "Write": "Write",
+    "write_file": "Write", "edit_file": "Edit", "edit_files": "Edit", "Write": "Write",
     "Edit": "Edit", "MultiEdit": "Edit", "NotebookEdit": "Edit",
 }
 # How a group counts its steps, by kind: (singular, plural).
@@ -814,6 +814,86 @@ class CommandBlock(ToolBlock):
             body.append("\n")
             body.append(f"  {art.icon('corner')} " if index == 0 else "    ", style="dim")
             body.append(line, style=style)
+        self.update(body)
+
+
+class ShellBlock(Block):
+    """A command the user ran themselves with "!", in the shell-mode colour."""
+
+    auto_links = False
+    PREVIEW_LINES = 12
+
+    DEFAULT_CSS = """
+    ShellBlock {
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, command: str, *, output: str = "", exit_code: str | int | None = None,
+                 seconds: float = 0.0, finished: bool = False):
+        self.command = strip_escapes(command)
+        self.output = strip_escapes(output)
+        self.exit_code = exit_code
+        self.seconds = seconds
+        self.finished = finished
+        self.expanded = False
+        super().__init__(Text(""))
+        self.flush()
+
+    def on_mount(self) -> None:
+        self.restyle()
+
+    def restyle(self) -> None:
+        self.flush()
+
+    def on_click(self, event) -> None:
+        event.stop()
+        self.expanded = not self.expanded
+        self.flush()
+
+    def feed(self, chunk: str) -> None:
+        self.output = (self.output + strip_escapes(chunk))[-200_000:]
+
+    def finish(self, exit_code: str | int | None, output: str, seconds: float) -> None:
+        self.exit_code = exit_code
+        self.output = strip_escapes(output)
+        self.seconds = seconds
+        self.finished = True
+        self.flush()
+
+    @property
+    def failed(self) -> bool:
+        return self.finished and str(self.exit_code).strip() != "0"
+
+    def flush(self) -> None:
+        colour = theme.shell_colour(self)
+        body = Text()
+        body.append("! ", style=f"bold {colour}")
+        body.append(self.command or "(empty)", style=colour)
+        if not self.finished:
+            body.append("  …", style="dim")
+        else:
+            if self.seconds >= 1:
+                body.append(f"  {self.seconds:.0f}s", style="dim")
+            if self.failed:
+                code = "killed" if self.exit_code in (None, "killed") else f"exit {self.exit_code}"
+                body.append(f"  {code}", style=f"bold {palette.RED}")
+        lines = [line.rstrip() for line in self.output.splitlines()]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        hidden = 0
+        if not self.expanded and len(lines) > self.PREVIEW_LINES + 1:
+            hidden = len(lines) - self.PREVIEW_LINES
+            lines = lines[-self.PREVIEW_LINES:]
+        if hidden:
+            body.append(f"\n  … +{hidden} lines (click to expand)", style="dim italic")
+        for line in lines:
+            body.append("\n  ")
+            body.append(line)
+        if self.expanded and len(lines) > self.PREVIEW_LINES + 1:
+            body.append("\n  (click to collapse)", style="dim italic")
+        if self.finished and not lines:
+            body.append("\n  (no output)", style="dim")
         self.update(body)
 
 
