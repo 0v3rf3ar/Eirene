@@ -23,12 +23,10 @@ do. `/fast off` always works. A saved choice sends nothing on a model without a 
 | Provider | Models | What Eirene sends |
 | --- | --- | --- |
 | Anthropic | Claude Opus 5.5, Opus 5 and Opus 4.8 on `api.anthropic.com` | `speed: "fast"`, plus the `fast-mode-2026-02-01` beta header for Opus 5 and 4.8 |
-| Claude Code | `opus` | Claude Code's `fastMode` setting. Billed to usage credits, not plan limits. |
 | OpenAI API | GPT-5 and GPT-6 models, GPT-4.1, GPT-4o, o3, o4-mini | `service_tier: "priority"` |
 | ChatGPT plan | Models the plan's catalog lists with a Fast tier | `service_tier: "priority"` |
-| Codex | Models the Codex app server lists with a Fast tier | That tier, on each turn |
 
-For ChatGPT and Codex, the tier comes from the model catalog, so `/fast` appears once the catalog has been read after you connect or change model.
+For the ChatGPT plan, the tier comes from the model catalog, so `/fast` appears once the catalog has been read after you connect or change model.
 
 Custom endpoints, Gemini, Ollama, DeepSeek and the other providers have no fast tier.
 

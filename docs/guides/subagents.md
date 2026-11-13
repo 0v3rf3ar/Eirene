@@ -39,11 +39,6 @@ prompt across the session.
 **Cost.** Every subagent uses tokens or plan allowance, added to the parent's totals. Results can be partial or fail, and getting
 several opinions does not make any finding correct.
 
-## External CLI connections
-
-Codex and Claude Code use their own delegation when it is available. If it is not, specialist passes run one after another, and Eirene
-says so. Their subagents appear in `/subagents` only if the CLI exposes them as separate sessions.
-
 ## Specialist profiles
 
 Some plugins include profiles for particular jobs, such as exploring code or analyzing tests. List the ones from your enabled plugins:

@@ -87,8 +87,7 @@ Ask in ordinary language, or use a plugin's command:
 /playwright Check the local app's navigation and report broken links.
 ```
 
-Eirene discovers whatever tools the running server offers. On API connections, tools are exposed as `mcp__SERVER__TOOL`, and the model must support tool calling. Codex and Claude Code receive local server declarations directly. Remote servers reach them through a bundled proxy, which shares Eirene's
-saved login without exporting tokens.
+Eirene discovers whatever tools the running server offers. On API connections, tools are exposed as `mcp__SERVER__TOOL`, and the model must support tool calling.
 
 A server that starts may still need more setup: a browser binary, a language toolchain, a project selection or an authorized account.
 
@@ -135,10 +134,6 @@ For local servers added through `/mcp`, Eirene grants the read access a launcher
 
 Eirene never grants these automatically: a filesystem or drive root; shared folders such as `/home`, `/opt` or `C:\Program Files`; your home folder or anything above it; the system temp folder; credential stores such as `~/.ssh`, `~/.aws` or `~/.kube`; or its own data, other than plugin and MCP runtime
 folders. A grant narrows to the script's folder, then the single file, instead of widening. A file withheld this way is listed during setup, and you can add it to `read_paths` deliberately.
-
-### On Codex and Claude Code
-
-These connections receive `command`, `args`, `env` and `cwd`. They run the server under their own sandbox, so Eirene's `network`, `read_paths`, `write_paths` and timeouts do not apply.
 
 ## Troubleshoot a server
 

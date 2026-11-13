@@ -47,7 +47,8 @@ Eirene.
 | Ctrl+T | Choose a theme. |
 | Ctrl+P | Turn [prompt suggestions](prompt-suggestions.md) on or off. |
 | Shift+Tab | Cycle through Manual, Accept, Auto and Plan. |
-| Escape | Close a popup, or stop the current work. |
+| Escape | Close a popup, leave shell mode, or stop the current work. |
+| `!` at the start of the prompt | Enter [shell mode](running-commands.md#run-a-command-yourself). |
 | Ctrl+E | Jump to the latest output. |
 | PageUp, PageDown | Scroll the transcript while typing. |
 | Ctrl+C, Ctrl+Shift+C | Copy the selected text. Cmd+C also works on macOS. |
@@ -167,8 +168,6 @@ set -g set-clipboard on
 
 ### Signing in to ChatGPT from a server
 
-- `chatgpt-subscription` preselects device-code sign-in. Open the URL on any device and
-  enter the code.
 - `chatgpt-plan` shows the sign-in link in full. After you sign in, your browser tries to
   return to `http://127.0.0.1:PORT/...` on your own computer and shows an error page. Copy
   that page's full address and paste it into Eirene. Alternatively, connect with

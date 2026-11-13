@@ -100,8 +100,6 @@ file, with the same format as a [plugin command](writing-plugins.md#commands). T
 ## Size limits
 
 - A loaded skill can be up to 60,000 characters.
-- On connections where the model cannot load skills on demand, such as text-only connections and external CLIs, enabled skills are sent inline up to a total of 24,000 characters. The rest are
-  listed by path.
 - The size shown in `/skills` is the file size divided by four, which is only an estimate.
 
 Skill settings are saved in the [`skills` map](../reference/configuration.md#skills-and-plugins). For rules specific to one project, use [project instructions](../guides/project-instructions.md).

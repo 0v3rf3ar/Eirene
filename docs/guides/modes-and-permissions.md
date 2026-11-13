@@ -69,6 +69,8 @@ Inside the sandbox:
 - Commands have no network access until you approve it.
 - Commands run under your operating system's isolation:
   [Bubblewrap on Linux, Seatbelt on macOS and AppContainer on Windows](../platforms/platform-support.md).
+- Commands get a private home folder. Git still commits as you: your global `user.name` and
+  `user.email` are passed in, and nothing else from your Git configuration.
 
 If the isolation cannot start, Eirene reports the failure and refuses to run the command. It
 never falls back to running without isolation. `/sandbox` only reports status and has no
@@ -115,7 +117,6 @@ There is no single switch behind these rules; each type of tool enforces them se
 | File tools | Eirene resolves each path, following symlinks, and checks that it stays inside the workspace. |
 | Commands, hooks, MCP stdio servers | The operating system sandbox. |
 | Browser and HTTP tools | Eirene runs them itself and requests network approval. |
-| Codex and Claude Code connections | The external CLI runs its own tools. Eirene forwards approvals and requests the CLI's sandbox controls. |
 
 ## Plugins and MCP servers
 

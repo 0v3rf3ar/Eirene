@@ -44,7 +44,7 @@ depends on the routed model. Audio, image generation, embeddings and other gatew
 /plugins trust omniroute
 ```
 
-Once trusted, Eirene launches `omniroute --mcp` on your next normal turn. Plan mode does not start it. Codex and Claude Code receive its definition through their own configuration.
+Once trusted, Eirene launches `omniroute --mcp` on your next normal turn. Plan mode does not start it.
 
 You can use it even while another provider supplies the conversation model. `/omniroute` is the management command; connecting to chat is `/connect omniroute`.
 

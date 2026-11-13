@@ -21,7 +21,7 @@ uses execution results to guide subsequent actions, correct errors, and verify
 changes, allowing you to delegate multi-step tasks while retaining control over
 permissions and execution.
 
-Connect local models, API providers, or installed Codex and Claude Code CLIs.
+Connect local models, API providers, or a ChatGPT subscription.
 Use `/connect chatgpt-plan` for direct ChatGPT subscription sign-in with Eirene's
 own agent loop; account eligibility and plan limits apply.
 For local Ollama and llama.cpp models, [dynamic context shifting](docs/guides/context-shifting.md)

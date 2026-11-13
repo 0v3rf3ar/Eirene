@@ -13,7 +13,7 @@ Ponytail supplies guidance for keeping implementations small, along with review 
 /plugins trust ponytail
 ```
 
-Install Node.js separately and make sure `node` is on `PATH`, because Ponytail's controls are driven by hooks. Plan mode does not run them.
+Install Node.js separately and make sure `node` is on `PATH`, because Ponytail's controls are driven by hooks. Plan mode does not run them. Version managers such as nvm, nvm-windows, fnm, volta and asdf work, and on Windows a Node.js installed after Eirene started is found without restarting it.
 
 ## Commands
 

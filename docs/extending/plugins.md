@@ -165,8 +165,7 @@ because Eirene plugins are always installed for your user.
 
 ## What works with which provider
 
-Written guidance is adapted to your selected provider. On API connections, specialist passes use your selected model, even if a plugin's text names another. Codex and Claude Code receive guidance and enabled stdio MCP
-servers through their own interfaces. A text-only provider cannot run tools, and vision needs a suitable model.
+Written guidance is adapted to your selected provider. On API connections, specialist passes use your selected model, even if a plugin's text names another. A text-only provider cannot run tools, and vision needs a suitable model.
 
 Dependencies such as Node.js, Git, browsers and language servers must be installed separately.
 

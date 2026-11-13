@@ -19,6 +19,34 @@ in the [sandbox](modes-and-permissions.md#the-sandbox), without network access u
 it. They start without your shell profile, so aliases and `PATH` changes from `.bashrc` are not
 available.
 
+## Run a command yourself
+
+Type `!` as the first character of the prompt to enter shell mode. The `❯` becomes `!`, the rules and
+your text change to a colour reserved for this mode, and the mode line says **shell mode**, so you can
+always tell the next Enter runs a command and does not message the model. Backspace on an empty prompt or
+Escape leaves it. Pasting text that starts with `!` enters it too.
+
+```text
+!git status
+```
+
+The command runs in your workspace with your own permissions, like a terminal: it is not sandboxed and
+asks for no approval, in every mode. Output appears live and Escape stops it. There is no interactive
+terminal, so programs that need a keyboard, such as editors and pagers, will not work, and a `cd` does not
+carry over to the next command.
+
+Eirene sees all of it. The command, its exit code and its output are added to the conversation as your
+message, so you can ask about it on the next turn:
+
+```text
+!pytest -q
+Why did that fail?
+```
+
+A long output is cut for the model, with the full copy saved so it can read the rest. Resuming the session
+shows the commands again, and the up arrow brings a past `!` command back in shell mode. A command cannot
+start while a response is running; what you typed stays in the prompt until you can run it.
+
 ## Read the output
 
 Each command block shows a short preview, and selecting it expands it to about 200 KB. The full
@@ -28,8 +56,6 @@ log does not fill its context. You can ask for any part of the saved copy:
 ```text
 Read the saved build output around the first compiler error and explain the cause.
 ```
-
-Codex and Claude Code connections can show only the output their CLI exposes.
 
 ## Background work
 

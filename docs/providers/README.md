@@ -12,10 +12,8 @@ flowchart TD
     A[What do you have?] --> B{A local machine that can run models?}
     B -->|Yes| C["ollama-local: simplest<br/>llamacpp: most control"]
     B -->|No| D{A ChatGPT subscription?}
-    D -->|Yes| E["chatgpt-plan: Eirene's agent<br/>chatgpt-subscription: Codex's agent"]
-    D -->|No| F{A Claude Code login?}
-    F -->|Yes| G["claude-code"]
-    F -->|No| H{An API key?}
+    D -->|Yes| E["chatgpt-plan"]
+    D -->|No| H{An API key?}
     H -->|"From a listed service"| I["That service's connection"]
     H -->|"From another compatible service"| J["custom-openai or custom-anthropic"]
     H -->|"From a gateway"| K["omniroute"]
@@ -34,15 +32,12 @@ flowchart TD
 | `ollama-cloud` | Ollama Cloud | Ollama API key. |
 | `ollama-local` | Ollama on your machine | A running Ollama service and a downloaded model. |
 | `llamacpp` | [llama.cpp](#llamacpp) on your machine or another | A running `llama-server`. |
-| `chatgpt-plan` | ChatGPT subscription | Browser sign-in, and a plan eligible for this integration. Eirene runs the tools. |
-| `chatgpt-subscription` | Codex CLI | `codex` on `PATH`, and a ChatGPT login. Codex runs the tools. |
-| `claude-code` | Claude Code CLI | `claude` on `PATH`, already signed in. Claude Code runs the tools. |
+| `chatgpt-plan` | ChatGPT subscription | Browser sign-in, and a plan eligible for this integration. |
 | `custom-openai` | Any OpenAI-compatible endpoint | A base URL and key. |
 | `custom-anthropic` | Any Anthropic-compatible endpoint | A base URL and key. |
 | `omniroute` | [OmniRoute gateway](omniroute.md) | The Eirene adapter and a running gateway. |
 
-Shorter aliases also work: `openai` or `gpt` for `chatgpt`, `claude` for `anthropic`, `codex` for `chatgpt-subscription`, `claude-cli` for
-`claude-code`, `google` for `gemini`, `moonshot` for `kimi`, `pplx` for `perplexity`, `llama.cpp` or `llama` for `llamacpp`, and `custom` for `custom-openai`.
+Shorter aliases also work: `openai` or `gpt` for `chatgpt`, `claude` for `anthropic`, `google` for `gemini`, `moonshot` for `kimi`, `pplx` for `perplexity`, `llama.cpp` or `llama` for `llamacpp`, and `custom` for `custom-openai`.
 
 ## Connect and switch
 
@@ -64,30 +59,26 @@ Enter keys only in the hidden prompt, never in the chat. Saved keys are reused w
 
 F2 also opens the model picker. The mode line shows the active connection as `provider(model)`, for example `Google(gemini-2.5-flash)`.
 
-## Who runs the tools
+## How the tools run
 
-The main difference between connections is who runs the agent loop.
+Every connection uses Eirene's own tools, approvals, sandbox, compaction and session handling. The model must support tool calling to touch files or
+run commands. A text-only model can only answer questions, and vision needs a model and endpoint that support images. Sharing a protocol does not
+guarantee tools, images or every parameter.
 
-```mermaid
-flowchart LR
-    subgraph eirene [API and local connections]
-        A1[Eirene] -->|"messages and tool definitions"| A2[Model]
-        A2 -->|"tool calls"| A1
-        A1 --> A3[Eirene's tools and sandbox]
-    end
-    subgraph cli [Codex and Claude Code connections]
-        B1[Eirene] -->|"task and policy"| B2[External CLI]
-        B2 --> B3[The CLI's own tools and sandbox]
-    end
-```
+## Model-specific behavior
 
-**API and local connections** use Eirene's own tools, approvals, sandbox, compaction and session handling. The model must support tool calling to
-touch files or run commands. A text-only model can only answer questions, and vision needs a model and endpoint that support images. Sharing a
-protocol does not guarantee tools, images or every parameter.
+Models fail in different ways in an agent loop, so Eirene appends a short block of operating notes to its prompt for the model family in use. The family comes from
+the model name first, because gateways and local servers serve any model, and from the connection when the name says nothing:
 
-**CLI connections** use the external program's tools, context handling and subscription limits. Eirene forwards approvals, plugin guidance and enabled
-MCP servers. What you see depends on what the installed CLI exposes, and Eirene's limits do not all carry over. For example, a restricted
-[`--tools`](../automation/headless.md#tools-and-access) list cannot be enforced, so that run fails with an error instead.
+| Family | Matched by | What the notes push |
+| --- | --- | --- |
+| Claude | `claude-*`, Opus, Sonnet, Haiku | Carry the work through, add nothing unrequested, call independent tools together, and keep progress updates brief. |
+| GPT | `gpt-*`, `o3`, `o4-mini`, Codex | Persist until resolved, gather context in one batch then act, brief plan and updates. |
+| Gemini | `gemini-*` | Caution on changes versus lookups, bounded retries, ground answers in the repository. |
+| DeepSeek, Kimi and open-weight models | `deepseek-*`, `kimi-*`, Qwen, Llama, GPT-OSS, GLM and similar | Complete valid tool arguments, no stopping after a plan, read before edit, no rereading, verify before finishing. |
+
+Other models get the standard prompt only. Small local models keep their own short prompt. The notes depend only on the connection and model, so they do not
+change between turns and prompt caching keeps working.
 
 ## Local models with Ollama
 
@@ -161,7 +152,34 @@ Eirene reads the context size from the running server and budgets for it. The si
 | 8,192 to 32,767 tokens | Balanced |
 | 32,768 tokens or more | Full |
 
-On your own machine, your hardware and the model's size can lower the profile further. A server on another machine is judged by its context alone. It is rechecked at each turn, so restarting the server with a different `-c` is picked up by itself. To budget for less than the server has, set [`model_context_limits`](../guides/context-and-usage.md#set-context-limits).
+The profile is the smallest of three limits:
+
+1. **What the model can follow.** Models of about 4.5 billion parameters or fewer get Compact, up to about 10 billion Balanced, and anything larger or of unknown size can reach Full.
+2. **What the machine affords.** Eirene measures this. Ollama and llama.cpp report how long they took to read the prompt and to write the reply, and Eirene keeps those speeds per model in `local-speed.json` in the [data directory](../reference/data-directory.md). The richest profile is chosen whose instructions and tools can be read in about 20 seconds (Full needs roughly 350 tokens per second of prompt reading, Balanced 170) and whose replies come at a usable rate (Full needs about 8 tokens per second of writing, Balanced 3). Until a speed has been measured, a guess from your RAM, CPU threads and GPU memory is used, and Apple Silicon counts half its memory. A big machine that is slow ends up Compact, and a small one that is fast can reach Full.
+3. **What the server's context holds** (see the table above).
+
+When the measured speed moves the profile, Eirene says so once, for example `local model profile: compact -> full (measured on this machine; reads 640 tok/s, writes 38 tok/s)`. A server on another machine is judged by its context and its measured speed, not by your hardware. The context is rechecked at each turn, so restarting the server with a different `-c` is picked up by itself.
+
+#### Choose a profile yourself
+
+Set `local_profile` to `compact`, `balanced` or `full` to skip the measuring. `auto` is the default. It applies to every local connection, or to one connection under its own settings:
+
+```json
+{
+  "context": {
+    "local_profile": "auto"
+  },
+  "connection": {
+    "providers": {
+      "ollama-local": {"local_profile": "balanced"}
+    }
+  }
+}
+```
+
+A tier you set always wins over the model's size and the measured speed, but never over the context the server really has: Eirene will not send a prompt larger than the window.
+
+With Ollama, the window Eirene asks for follows the profile (4,096 tokens for Compact, 8,192 for Balanced, and 32,768 to 131,072 for Full as the machine's memory grows), never above what the model supports. To ask for a specific window, set [`window_limits`](../guides/context-and-usage.md#set-context-limits); that value is used as given, up to the model's own limit.
 
 ### Tools, thinking and images
 
@@ -185,14 +203,6 @@ Enter the base URL, ending in `/v1`, and the key your service expects. Use `cust
 actually implement the requests and behavior Eirene sends. If it cannot list models, connect anyway and run `/model MODEL_NAME` with a name it accepts.
 
 ## ChatGPT subscription
-
-There are two ways to use a ChatGPT subscription:
-
-| | `chatgpt-plan` | `chatgpt-subscription` |
-| --- | --- | --- |
-| Agent loop | Eirene | Codex |
-| Requires Codex CLI | No | Yes |
-| Tools, approvals and sandbox | Eirene's | Codex's |
 
 ### `chatgpt-plan`
 
@@ -218,25 +228,6 @@ Good to know:
 - This route does not accept an output limit, so `max_tokens` has no effect on it.
 - Credentials are kept in `chatgpt/auth.json` in the [data directory](../reference/data-directory.md), not in `config.json`, and renew automatically.
 - Requests of 1 KiB or more are compressed when that makes them smaller. The server decompresses them, so the model sees the same content.
-
-### `chatgpt-subscription`
-
-```text
-/connect codex
-```
-
-Eirene uses an existing Codex login, or offers browser and device-code sign-in with a link and any code to enter.
-
-## Claude Code
-
-Sign in with the `claude` CLI first, then:
-
-```text
-/connect claude-code
-```
-
-Eirene checks the CLI and offers its models. On native Windows, each turn needs your approval, because Claude Code runs there without kernel isolation.
-See [Platform support](../platforms/platform-support.md#windows).
 
 ## DeepSeek
 

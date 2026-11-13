@@ -70,7 +70,7 @@ Visual checks need a model that can read images, and creating files needs a prov
 - **Description tuning** runs each trigger query in a private data directory with your configuration and the candidate skill, and counts a trigger when the model loads it.
 - **MCP evaluations** run each question with only the server under test granted.
 
-They use your active provider unless you pass `--provider` and `--model`. Use an API provider, because Claude Code and Codex cannot honor the restricted tool lists these tests need.
+They use your active provider unless you pass `--provider` and `--model`. Use an API provider.
 
 ## Updating
 
