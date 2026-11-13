@@ -136,6 +136,15 @@ def test_indirect_and_multiline_shell_requires_approval(box):
         "run_command", {"command": "echo one\necho two"}, box)
 
 
+def test_isolated_commands_may_use_expansion_and_several_lines(box):
+    """The kernel confines them; asking would offer full host access for ordinary PowerShell."""
+    for command in ('"Files: $($files.Count)"', 'Write-Output "a`tb"', "$files = Get-ChildItem\n$files.Count",
+                    "echo $(whoami)"):
+        assert registry.sandbox_escape("run_command", {"command": command}, box, isolated=True) == ""
+    assert registry.sandbox_escape("run_command", {"command": "rm -rf /"}, box, isolated=True)
+    assert registry.sandbox_escape("run_command", {"command": "rm /etc/hosts"}, box, isolated=True)
+
+
 def test_ordinary_command_not_flagged(box):
     assert not registry.sandbox_escape("run_command", {"command": "ls -la"}, box)
     assert not registry.sandbox_escape("run_command", {"command": "python3 app.py"}, box)
@@ -498,3 +507,115 @@ def test_null_and_stream_redirects_are_not_an_escape(box):
         "run_command", {"command": "git show > /etc/passwd"}, box)
     assert "touches /dev/sda1" in sandbox_escape(
         "run_command", {"command": "cp x /dev/sda1"}, box)
+
+
+def test_windows_switches_are_not_paths_outside_the_workspace(box, monkeypatch):
+    """"rmdir /s /q build" once asked to leave the sandbox, as if /s were C:\\s."""
+    monkeypatch.setattr(registry.shell, "IS_WINDOWS", True)
+    for command in ("rmdir /s /q build", "mkdir /p out", "cmd /c rmdir /s /q build", "robocopy src dst /MIR"):
+        assert registry.sandbox_escape("run_command", {"command": command}, box, isolated=True) == "", command
+    assert registry.sandbox_escape("run_command", {"command": "mv a.txt /archive/a.txt"}, box, isolated=True)
+
+
+def test_quoted_text_is_not_a_path(box):
+    assert registry.sandbox_escape("run_command", {"command": 'git commit -m "fix /api route"'}, box) == ""
+    assert registry.sandbox_escape("run_command", {"command": 'rm "/etc/hosts"'}, box)
+
+
+def test_only_wiping_the_root_counts_as_rm_rf_slash(box):
+    inside = str(box.root / "build")
+    assert registry.sandbox_escape("run_command", {"command": f"rm -rf {inside}"}, box) == ""
+    for command in ("rm -rf /", "rm -rf /*", "rm -fr / --no-preserve-root"):
+        assert "rm -rf /" in registry.sandbox_escape("run_command", {"command": command}, box), command
+    assert registry.sandbox_escape("run_command", {"command": "rm -rf /tmp/elsewhere"}, box)
+
+
+def test_edit_files_applies_every_edit_across_files(box, workdir):
+    (workdir / "a.py").write_text("alpha\nbeta\n")
+    (workdir / "b.py").write_text("one\ntwo\n")
+    result = files.edit_files(box, [
+        {"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+        {"path": "b.py", "old_string": "two", "new_string": "2"},
+        {"path": "a.py", "old_string": "ALPHA\nbeta", "new_string": "ALPHA\nBETA"},
+    ])
+    assert (workdir / "a.py").read_text() == "ALPHA\nBETA\n"
+    assert (workdir / "b.py").read_text() == "one\n2\n"
+    assert result.startswith("edited 2 files (3 replacements)")
+
+
+def test_edit_files_writes_nothing_when_any_edit_fails(box, workdir):
+    (workdir / "a.py").write_text("alpha\n")
+    (workdir / "b.py").write_text("one\n")
+    with pytest.raises(ToolError, match=r"edit 2 \(b\.py\).*no match.*nothing was written"):
+        files.edit_files(box, [
+            {"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+            {"path": "b.py", "old_string": "missing", "new_string": "x"},
+        ])
+    assert (workdir / "a.py").read_text() == "alpha\n"
+    assert (workdir / "b.py").read_text() == "one\n"
+
+
+def test_edit_files_rolls_back_when_a_write_fails(box, workdir, monkeypatch):
+    (workdir / "a.py").write_text("alpha\n")
+    (workdir / "b.py").write_text("one\n")
+    real = files._atomic_write
+    calls = []
+
+    def flaky(box_, path, version, encoded):
+        calls.append(path)
+        if len(calls) == 2:
+            raise ToolError("disk full")
+        return real(box_, path, version, encoded)
+
+    monkeypatch.setattr(files, "_atomic_write", flaky)
+    with pytest.raises(ToolError, match="rolled back"):
+        files.edit_files(box, [
+            {"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+            {"path": "b.py", "old_string": "one", "new_string": "1"},
+        ])
+    monkeypatch.setattr(files, "_atomic_write", real)
+    assert (workdir / "a.py").read_text() == "alpha\n"
+    assert (workdir / "b.py").read_text() == "one\n"
+
+
+def test_edit_files_rejects_outside_paths_and_bad_shapes(box, workdir, outside):
+    (outside / "x.txt").write_text("x")
+    with pytest.raises(ToolError, match="outside"):
+        files.edit_files(box, [{"path": str(outside / "x.txt"), "old_string": "x", "new_string": "y"}])
+    assert (outside / "x.txt").read_text() == "x"
+    for bad in ([], "nope", [{"path": "a.py"}], [{"old_string": "a", "new_string": "b"}]):
+        with pytest.raises(ToolError):
+            files.edit_files(box, bad)
+
+
+def test_edit_files_preview_and_tool_plumbing(box, workdir):
+    (workdir / "a.py").write_text("alpha\n")
+    (workdir / "b.py").write_text("one\n")
+    args = {"edits": [{"path": "a.py", "old_string": "alpha", "new_string": "ALPHA"},
+                      {"path": "b.py", "old_string": "one", "new_string": "1"}]}
+    registry.validate_arguments("edit_files", args)
+    assert registry.escape_paths("edit_files", args) == ["a.py", "b.py"]
+    assert registry.describe("edit_files", args, box) == "a.py, b.py"
+    assert registry.sandbox_escape("edit_files", args, box) == ""
+    outside_args = {"edits": [{"path": "/etc/hosts", "old_string": "a", "new_string": "b"}]}
+    assert "outside" in registry.sandbox_escape("edit_files", outside_args, box)
+    body, versions = registry.prepare_change("edit_files", args, box)
+    assert "+ALPHA" in body and "+1" in body and len(versions) == 2
+    # A file edited between preview and execution is refused, not overwritten.
+    (workdir / "b.py").write_text("changed\n")
+    with pytest.raises(ToolError, match="changed since the preview"):
+        files.edit_files(box, args["edits"], expected=versions)
+    assert (workdir / "a.py").read_text() == "alpha\n"
+
+
+@pytest.mark.parametrize("command", [
+    'bash -c "rm -rf /etc/x"', "sh -c 'echo hi > /etc/passwd'",
+    'sudo bash -lc "mv /etc/a /etc/b"', 'eval "rm -rf /etc/x"'])
+def test_a_script_handed_to_a_shell_is_read_like_the_rest_of_the_command(box, command):
+    assert "outside" in registry.sandbox_escape("run_command", {"command": command}, box)
+
+
+@pytest.mark.parametrize("command", [
+    'git commit -m "fix /etc handling"', 'bash -c "echo hi"', 'bash -c "ls /etc"'])
+def test_quoted_text_and_harmless_scripts_do_not_ask(box, command):
+    assert not registry.sandbox_escape("run_command", {"command": command}, box)

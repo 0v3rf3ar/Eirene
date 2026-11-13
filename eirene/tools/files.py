@@ -10,7 +10,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from ..core.errors import ToolError
+from ..core.errors import EireneError, ToolError
 from .sandbox import Sandbox
 
 MAX_READ_BYTES = 400_000
@@ -203,6 +203,114 @@ def edit_file(box: Sandbox, path: str, old: str, new: str, replace_all: bool = F
     except OSError as exc:
         raise _edit_error(name, exc) from exc
     return f"edited {name} ({replaced} replacement{'s' if replaced != 1 else ''})"
+
+
+MAX_BATCH_EDITS = 50
+
+
+def _batch_items(edits) -> list[tuple[str, str, str, bool]]:
+    """Validate the shape of a batch before touching any file."""
+    if not isinstance(edits, list) or not edits:
+        raise ToolError("edits must be a non-empty array of {path, old_string, new_string}")
+    if len(edits) > MAX_BATCH_EDITS:
+        raise ToolError(f"at most {MAX_BATCH_EDITS} edits per call; split the change")
+    items = []
+    for index, item in enumerate(edits, 1):
+        if not isinstance(item, dict):
+            raise ToolError(f"edit {index}: must be an object with path, old_string and new_string")
+        path = item.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError(f"edit {index}: path is required")
+        if not isinstance(item.get("old_string"), str) or not isinstance(item.get("new_string"), str):
+            raise ToolError(f"edit {index} ({path}): old_string and new_string must be strings; "
+                            "use an empty new_string to delete text")
+        replace_all = item.get("replace_all", False)
+        if not isinstance(replace_all, bool):
+            raise ToolError(f"edit {index} ({path}): replace_all must be a boolean")
+        items.append((path, item["old_string"], item["new_string"], replace_all))
+    return items
+
+
+def _plan_batch(box: Sandbox, edits, expected: dict | None = None):
+    """Apply every edit in memory. Returns [(version, original text, new text, count)].
+
+    Edits to one file run in the order given, each on the result of the last.
+    Nothing is written; any failure names the edit that caused it.
+    """
+    items = _batch_items(edits)
+    order: list[Path] = []
+    versions: dict[Path, FileVersion] = {}
+    texts: dict[Path, str] = {}
+    original: dict[Path, str] = {}
+    counts: dict[Path, int] = {}
+    for index, (path, old, new, replace_all) in enumerate(items, 1):
+        try:
+            resolved = box.check_write_target(path)
+            if resolved not in versions:
+                wanted = (expected or {}).get(resolved)
+                version = _checked_version(box, path, wanted)
+                name = box.relative(version.path)
+                if version.info is None:
+                    raise ToolError(f"cannot edit {name}: file missing; reread the target path")
+                if b"\0" in version.data:
+                    raise ToolError(f"cannot edit {name}: binary file; select a text file")
+                try:
+                    text = version.data.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ToolError(f"cannot edit {name}: invalid UTF-8; use a tool for its encoding") from exc
+                versions[resolved], texts[resolved], original[resolved] = version, text, text
+                counts[resolved] = 0
+                order.append(resolved)
+            name = box.relative(resolved)
+            texts[resolved], replaced = _edit_text(texts[resolved], old, new, replace_all, name)
+            counts[resolved] += replaced
+        except EireneError as exc:
+            raise ToolError(f"edit {index} ({path}): {exc.user_message()}; nothing was written") from exc
+        except OSError as exc:
+            raise ToolError(f"edit {index} ({path}): {_edit_error(path, exc)}; nothing was written") from exc
+    return [(versions[p], original[p], texts[p], counts[p]) for p in order]
+
+
+def edit_files(box: Sandbox, edits, *, expected: dict | None = None) -> str:
+    """Apply a batch of exact-text edits across files: every one lands or none does."""
+    plan = _plan_batch(box, edits, expected)
+    for version, _, updated, _ in plan:
+        try:
+            updated.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ToolError(f"cannot edit {box.relative(version.path)}: replacement contains "
+                            "invalid Unicode; nothing was written") from exc
+    committed: list[tuple[FileVersion, str]] = []
+    try:
+        for version, before, updated, _ in plan:
+            _atomic_write(box, str(version.path), version, updated.encode("utf-8"))
+            committed.append((version, before))
+    except (EireneError, OSError) as exc:
+        failed = []
+        for version, before in reversed(committed):
+            try:
+                _atomic_write(box, str(version.path), file_version(box, str(version.path)),
+                              before.encode("utf-8"))
+            except (EireneError, OSError):
+                failed.append(box.relative(version.path))
+        reason = exc.user_message() if isinstance(exc, EireneError) else str(exc)
+        if failed:
+            raise ToolError(f"{reason}; rollback failed for {', '.join(failed)}; check those files") from exc
+        raise ToolError(f"{reason}; every earlier edit in this call was rolled back") from exc
+    total = sum(count for *_, count in plan)
+    detail = ", ".join(f"{box.relative(v.path)} ({count})" for v, _, _, count in plan)
+    return (f"edited {len(plan)} file{'s' if len(plan) != 1 else ''} "
+            f"({total} replacement{'s' if total != 1 else ''}): {detail}")
+
+
+def edit_files_preview(box: Sandbox, edits, *, expected: dict | None = None) -> str:
+    """Unified diffs of a pending batch, or the reason it would fail."""
+    try:
+        plan = _plan_batch(box, edits, expected)
+    except ToolError as exc:
+        return str(exc)
+    diffs = [_unified(box.relative(v.path), before, after) for v, before, after, _ in plan]
+    return "\n".join(diffs)
 
 
 def list_dir(box: Sandbox, path: str = ".") -> str:

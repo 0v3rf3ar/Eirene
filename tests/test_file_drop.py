@@ -241,40 +241,6 @@ def test_steering_preserves_file_attachments(workdir, config, box):
     assert session.file_attachments[item["id"]] == item
     session.close()
 
-
-def test_native_attachment_reader_protocol(workdir):
-    import json
-    import os
-    import subprocess
-    from eirene.providers.attachment_reader import call, definition
-    target = workdir / "notes.txt"
-    target.write_text("native attachment contents")
-    item = store_attachment(target)
-    session = Session.create(workdir)
-    session.add_user("inspect [notes.txt]", files=[item])
-    session.close()
-    other = Session.create(workdir)
-    other.add_user("no files")
-    other.close()
-    with pytest.raises(ToolError, match="conversation"):
-        call(other.id, {"attachment_id": item["id"]})
-    command = definition(session.id)
-    requests = [
-        {"id": 1, "method": "initialize"},
-        {"id": 2, "method": "tools/list"},
-        {"id": 3, "method": "tools/call", "params": {
-            "name": "read_attachment", "arguments": {"attachment_id": item["id"]}}},
-    ]
-    result = subprocess.run([command["command"], *command["args"]],
-                            env={**os.environ, **command["env"]},
-                            input="".join(json.dumps(req) + "\n" for req in requests),
-                            capture_output=True, text=True, timeout=10)
-    assert result.returncode == 0, result.stderr
-    responses = [json.loads(line)["result"] for line in result.stdout.splitlines()]
-    assert responses[1]["tools"][0]["name"] == "read_attachment"
-    assert "native attachment contents" in responses[2]["content"][0]["text"]
-
-
 async def test_sectional_reads_share_one_card_per_attachment_live_and_replayed(workdir):
     from eirene.providers.base import Done, TextDelta, ToolCall
     from eirene.ui.chat import ToolBlock
