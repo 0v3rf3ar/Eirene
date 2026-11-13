@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from . import paths
+from . import safe_json
 
 MANIFEST_VERSION = 1
 
@@ -44,7 +45,7 @@ def discover() -> list[Plugin]:
         manifests.append(manifest if manifest.is_file() else root / "plugin.json")
     for manifest in manifests:
         try:
-            body = json.loads(manifest.read_text(encoding="utf-8"))
+            body = safe_json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(body, dict) or int(body.get("version", 1)) != MANIFEST_VERSION:
                 continue
             name = str(body.get("name") or manifest.parent.name).strip()

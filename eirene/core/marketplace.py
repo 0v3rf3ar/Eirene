@@ -16,6 +16,7 @@ import tempfile
 
 from . import paths
 from .plugin_manifest import read_object
+from . import safe_json
 
 MANIFESTS = (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json",
              ".codex-plugin/marketplace.json", ".github/plugin/marketplace.json", "marketplace.json")
@@ -45,7 +46,7 @@ def _registry() -> Path:
 
 def _read_registry() -> dict[str, dict]:
     try:
-        value = json.loads(_registry().read_text(encoding="utf-8"))
+        value = safe_json.loads(_registry().read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
     return {name: entry for name, entry in value.items() if isinstance(entry, dict)} if isinstance(value, dict) else {}

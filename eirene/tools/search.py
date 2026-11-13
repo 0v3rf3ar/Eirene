@@ -14,6 +14,7 @@ import httpx
 
 from ..core.errors import ConfigError, ToolError
 from . import browser
+from ..core import safe_json
 
 API = "https://api.tavily.com"
 MAX_OUTPUT = 12_000
@@ -77,7 +78,7 @@ async def _api(key: str, path: str, payload: dict | None = None) -> dict:
     if response.headers.get("x-eirene-body-clipped"):
         raise SearchAPIError("Search API response exceeded the download limit")
     try:
-        data = response.json()
+        data = safe_json.response(response)
     except ValueError:
         raise SearchAPIError("Search API returned an unreadable response") from None
     if not isinstance(data, dict) or data.get("error"):

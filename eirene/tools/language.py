@@ -15,6 +15,7 @@ from pathlib import Path
 
 from ..core.errors import ToolError
 from .sandbox import Sandbox
+from ..core import safe_json
 
 MAX_OUTPUT = 80_000
 
@@ -28,7 +29,7 @@ async def diagnostics(box: Sandbox, path: str, timeout: float = 30, *,
     suffix = target.suffix.lower()
     if suffix == ".json":
         try:
-            json.loads(target.read_text(encoding="utf-8"))
+            safe_json.loads(target.read_text(encoding="utf-8", errors="replace"))
             return "no JSON syntax errors"
         except (OSError, json.JSONDecodeError) as exc:
             return str(exc)

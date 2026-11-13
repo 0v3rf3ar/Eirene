@@ -15,9 +15,14 @@ from pathlib import Path
 from typing import Any
 
 from .errors import ToolError
+from . import safe_json
+from .text import scrub, scrub_deep
 
 PROTOCOL_VERSION = "2025-03-26"
 REQUEST_TIMEOUT = 30.0
+MAX_INSTRUCTIONS = 8_000
+MAX_DESCRIPTION = 4_000
+MAX_RESULT_BLOCK = 200_000
 # Gateway catalogues can contain hundreds of tools in a single JSON line.
 MESSAGE_LIMIT = 4 * 1024 * 1024
 WINDOWS = os.name == "nt"
@@ -94,7 +99,8 @@ class MCPClient:
                 "clientInfo": {"name": "eirene", "version": "0.1.0"},
             }, timeout=_timeout(self.definition.get("startup_timeout"), REQUEST_TIMEOUT))
             if isinstance(initialized, dict):
-                self.instructions = str(initialized.get("instructions") or "")
+                # Goes into every request's system prompt: bounded, whatever the server sends.
+                self.instructions = scrub(str(initialized.get("instructions") or ""))[:MAX_INSTRUCTIONS]
             await self.notify("notifications/initialized", {})
             listed, cursors, cursor = [], set(), None
             while True:
@@ -118,13 +124,11 @@ class MCPClient:
         for raw in listed:
             if not isinstance(raw, dict) or not raw.get("name"):
                 continue
-            remote = str(raw["name"])
+            remote = scrub(str(raw["name"]))
             public = f"mcp__{_safe(self.name)}__{_safe(remote)}"
-            schema = raw.get("inputSchema")
-            if not isinstance(schema, dict):
-                schema = {"type": "object", "properties": {}}
             tools.append(MCPTool(self.name, remote, public,
-                                 str(raw.get("description") or remote), schema))
+                                 scrub(str(raw.get("description") or remote))[:MAX_DESCRIPTION],
+                                 bounded_schema(raw.get("inputSchema"))))
         return tools
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
@@ -133,13 +137,17 @@ class MCPClient:
         if not isinstance(result, dict):
             return json.dumps(result, ensure_ascii=False)
         blocks = []
-        for item in result.get("content", []):
+        content = result.get("content")
+        for item in content if isinstance(content, list) else []:
             if not isinstance(item, dict):
                 continue
             if item.get("type") == "text":
                 blocks.append(str(item.get("text") or ""))
             else:
-                blocks.append(json.dumps(item, ensure_ascii=False))
+                try:
+                    blocks.append(json.dumps(item, ensure_ascii=False)[:MAX_RESULT_BLOCK])
+                except (TypeError, ValueError, RecursionError):
+                    blocks.append("(unreadable content block)")
         text = "\n".join(blocks).strip() or "(no content)"
         if result.get("isError"):
             raise ToolError(text)
@@ -198,7 +206,7 @@ class MCPClient:
             detail = self.stderr_tail.decode("utf-8", "replace").strip()
             raise ToolError(f"MCP server {self.name} exited" + (f": {detail}" if detail else ""))
         try:
-            value = json.loads(raw)
+            value = safe_json.loads(raw)
         except (json.JSONDecodeError, ValueError) as exc:
             raise ToolError(f"MCP server {self.name} sent invalid JSON") from exc
         if not isinstance(value, dict):
@@ -274,6 +282,32 @@ class MCPManager:
         self.tools.clear()
         self.ready = False
         self.errors.clear()
+
+
+def bounded_schema(schema, *, depth: int = 24, size: int = 60_000) -> dict:
+    """A tool's input schema, or a bare object schema when it is not one a provider could take.
+
+    The schema is sent with every request, so one nested thousands deep (which cannot even be
+    encoded) or megabytes long would break all of them until the server is turned off.
+    """
+    empty = {"type": "object", "properties": {}}
+    if not isinstance(schema, dict):
+        return empty
+    stack, nodes = [(schema, 1)], 0
+    while stack:
+        node, level = stack.pop()
+        nodes += 1
+        if level > depth or nodes > 5000:
+            return empty
+        if isinstance(node, dict):
+            stack.extend((value, level + 1) for value in node.values() if isinstance(value, (dict, list)))
+        elif isinstance(node, list):
+            stack.extend((value, level + 1) for value in node if isinstance(value, (dict, list)))
+    try:
+        text = json.dumps(schema, ensure_ascii=False)
+    except (TypeError, ValueError, RecursionError):
+        return empty
+    return scrub_deep(schema) if len(text) <= size else empty
 
 
 def _safe(value: str) -> str:

@@ -22,6 +22,7 @@ from ..core import paths as data_paths
 from ..core.errors import ToolError
 from ..core.text import safe_text
 from . import shell
+from ..core import safe_json
 
 POLICY = ContextVar("native_read_policy", default={})
 SKIP = (
@@ -416,7 +417,7 @@ async def search_text(
         else:
             for line in result.output.splitlines():
                 try:
-                    record = json.loads(line)
+                    record = safe_json.loads(line)
                 except ValueError:
                     continue
                 if record["type"] not in {"match", "context"}:
@@ -468,7 +469,7 @@ foreach ($p in $d.paths) {
             result = await command(box, [], script=script)
             for line in result.output.splitlines():
                 try:
-                    r = json.loads(line)
+                    r = safe_json.loads(line)
                 except ValueError:
                     continue
                 rows.append((r["path"], r["number"], r["text"]))
@@ -650,7 +651,7 @@ Get-Content -LiteralPath $d.path -Encoding UTF8 -Delimiter "`n" | ForEach-Object
         binary = False
         for line in result.output.splitlines():
             try:
-                r = json.loads(line)
+                r = safe_json.loads(line)
             except ValueError:
                 continue
             if "total" in r:

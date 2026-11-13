@@ -8,6 +8,7 @@ from pathlib import Path
 
 from . import paths
 from .errors import SessionError
+from . import safe_json
 
 
 def _scan(path, stat):
@@ -32,7 +33,7 @@ def _scan(path, stat):
             info['status'] = record.get('status', 'saved')
         elif kind == 'tool_result' and record.get('name') == 'delegate_tasks':
             try:
-                reports = json.loads(record.get('content', ''))
+                reports = safe_json.loads(record.get('content', ''))
             except (ValueError, TypeError):
                 continue
             if isinstance(reports, list):
@@ -58,7 +59,7 @@ def _read(files, connection=None):
         signature = f'{stat.st_mtime_ns}:{stat.st_ctime_ns}:{stat.st_size}'
         cached = connection.execute('SELECT signature, info FROM sessions WHERE path=?', (str(path),)).fetchone() if connection else None
         if cached and cached[0] == signature:
-            info = json.loads(cached[1])
+            info = safe_json.loads(cached[1])
         else:
             try:
                 info = _scan(path, stat)

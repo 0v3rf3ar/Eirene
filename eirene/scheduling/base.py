@@ -16,6 +16,7 @@ from typing import Any
 
 from ..core import paths
 from ..core.errors import SchedulerError
+from ..core import safe_json
 
 WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 TASK_SCHEMA = 3
@@ -242,7 +243,7 @@ def _task_env(raw) -> dict[str, str]:
     blocked = {"EIRENE_HOME", "PYTHONPATH", "PYTHONHOME", "LD_PRELOAD"}
     return {str(key): str(value) for key, value in raw.items()
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(key))
-            and str(key) not in blocked and len(str(value)) <= 10_000}
+            and str(key) not in blocked and len(str(value)) <= 10_000 and "\0" not in str(value)}
 
 
 class Backend:
@@ -250,6 +251,8 @@ class Backend:
 
     name = ""
     available = True
+    # Why the scheduler is unavailable, for the person who has to fix it.
+    unavailable_reason = ""
     # Whether install() can honour Task.run_signed_out.
     supports_signed_out = False
 
@@ -295,11 +298,14 @@ class UnsupportedBackend(Backend):
     name = "none"
     available = False
 
+    def __init__(self, reason: str = "") -> None:
+        self.unavailable_reason = reason or f"scheduling is not supported on {sys.platform}"
+
     def install(self, task: Task, password: str | None = None) -> str:
-        raise SchedulerError(f"scheduling is not supported on {sys.platform}")
+        raise SchedulerError(self.unavailable_reason)
 
     def remove(self, task: Task) -> str:
-        raise SchedulerError(f"scheduling is not supported on {sys.platform}")
+        raise SchedulerError(self.unavailable_reason)
 
 
 def new_id() -> str:
@@ -381,7 +387,7 @@ def load_tasks() -> list[Task]:
     if not path.exists():
         return []
     try:
-        body = json.loads(path.read_text(encoding="utf-8"))
+        body = safe_json.loads(path.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError, ValueError):
         return []
     if isinstance(body, dict):

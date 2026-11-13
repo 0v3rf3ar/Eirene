@@ -23,6 +23,31 @@ def terminal_icon(glyph: str) -> str:
     return "".join(_TEXT_ICONS.get(char, char) for char in glyph)
 
 
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def scrub(text):
+    """Replace lone surrogates, which cannot be written as UTF-8 or sent in a request.
+
+    They come from a model's invalid JSON escapes and from file names that are not valid
+    UTF-8 (Python decodes those bytes to surrogates). Other values pass through.
+    """
+    return _SURROGATES.sub("\ufffd", text) if isinstance(text, str) else text
+
+
+def scrub_deep(value):
+    """scrub() for every string inside nested lists and dicts, keys included."""
+    if isinstance(value, str):
+        return _SURROGATES.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {scrub(key): scrub_deep(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub_deep(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(scrub_deep(item) for item in value)
+    return value
+
+
 def safe_text(text: str, *, tabs: bool = True) -> str:
     """Strip terminal commands, binary controls, surrogates and bidi controls."""
     text = _SEQUENCES.sub("", str(text or ""))

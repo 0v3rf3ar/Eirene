@@ -11,6 +11,7 @@ from typing import Any
 
 from ..core import paths
 from ..core.errors import SchedulerError
+from ..core import safe_json
 
 
 @dataclass
@@ -55,7 +56,7 @@ def _owner_gone(path: Path) -> bool:
         # os.kill on Windows terminates rather than probes.
         return False
     try:
-        pid = int(json.loads(path.read_text(encoding="utf-8")).get("pid", 0))
+        pid = int(safe_json.loads(path.read_text(encoding="utf-8", errors="replace")).get("pid", 0))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
     if pid <= 0:
@@ -95,7 +96,7 @@ def runs(task_id: str, limit: int = 20) -> list[dict[str, Any]]:
         with open(path, "r", encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 try:
-                    item = json.loads(line)
+                    item = safe_json.loads(line)
                     if isinstance(item, dict):
                         found.append(item)
                 except (json.JSONDecodeError, ValueError):
@@ -139,8 +140,8 @@ def load_output(task_id: str, run_id: str) -> dict[str, Any] | None:
     if not run_id or "/" in run_id or "\\" in run_id or ".." in run_id:
         return None
     try:
-        body = json.loads((paths.task_outputs_dir() / task_id / f"{run_id}.json")
-                          .read_text(encoding="utf-8"))
+        body = safe_json.loads((paths.task_outputs_dir() / task_id / f"{run_id}.json")
+                          .read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return None
     return body if isinstance(body, dict) else None

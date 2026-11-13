@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import paths
+from . import safe_json
 
 
 def transport(definition: dict) -> str:
@@ -112,7 +113,7 @@ def _json_text(value: str) -> str:
 
 
 def import_json(value: str, *, name: str = '') -> dict[str, dict]:
-    body = json.loads(_json_text(value))
+    body = safe_json.loads(_json_text(value))
     if not isinstance(body, dict):
         raise ValueError('paste a JSON object containing mcpServers or mcp_servers')
     container = body.get('mcp', body)

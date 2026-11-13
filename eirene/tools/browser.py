@@ -25,6 +25,7 @@ except ImportError:  # pragma: no cover - dependency is installed in builds
 from ..core.errors import ToolError
 from ..core.subprocesses import executable_argv, external_environment
 from .sandbox import Sandbox
+from ..core import safe_json
 
 MAX_DOM = 120_000
 MAX_RESPONSE = 120_000
@@ -88,7 +89,10 @@ def _installed_browsers() -> list[Path]:
 
 def _url(raw: str) -> str:
     value = str(raw or "").strip()
-    parsed = urlparse(value)
+    try:
+        parsed = urlparse(value)
+    except ValueError as exc:                              # "http://[::1", odd ports
+        raise ToolError("that is not a valid web address") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ToolError("URL must be an absolute http:// or https:// address")
     if parsed.username or parsed.password:
@@ -189,7 +193,7 @@ class _CDP:
             message["sessionId"] = session
         await self.socket.send(json.dumps(message))
         while True:
-            reply = json.loads(await self.socket.recv())
+            reply = safe_json.loads(await self.socket.recv())
             if reply.get("id") != wanted:
                 continue
             if reply.get("error"):
@@ -205,7 +209,7 @@ async def _devtools_endpoint(profile: Path, process, timeout: float) -> str:
             detail = (await process.stderr.read()).decode("utf-8", "replace")[-1000:]
             raise ToolError(f"Chromium exited {process.returncode}: {detail.strip()}")
         try:
-            lines = marker.read_text(encoding="utf-8").splitlines()
+            lines = marker.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) >= 2:
                 return f"ws://127.0.0.1:{int(lines[0])}{lines[1]}"
         except (OSError, ValueError):
@@ -452,14 +456,20 @@ def _clean(value: str) -> str:
 
 
 def _result_url(raw: str) -> str:
-    value = urljoin("https://duckduckgo.com", raw)
-    query = parse_qs(urlparse(value).query)
+    try:
+        value = urljoin("https://duckduckgo.com", raw)
+        query = parse_qs(urlparse(value).query)
+    except ValueError:
+        return ""                                           # a malformed result link is not a result
     return unquote(query.get("uddg", [value])[0])
 
 
 def _public_url(raw: str) -> str:
     value = _url(raw)
-    host = (urlparse(value).hostname or "").lower().rstrip(".")
+    try:
+        host = (urlparse(value).hostname or "").lower().rstrip(".")
+    except ValueError as exc:
+        raise ToolError("that is not a valid web address") from exc
     if host == "localhost" or host.endswith(".localhost"):
         raise ToolError("local network addresses are not allowed")
     try:

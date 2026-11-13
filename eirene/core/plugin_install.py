@@ -21,6 +21,7 @@ from . import paths
 from .plugin_manifest import inside, normalize
 from .plugin_catalog import BUNDLES, SHIPPED_REPOSITORY_FOLDER, source_for
 from .updates import REPOSITORY
+from . import safe_json
 
 
 def bundled_skills(name: str = "eirene-skills") -> Path:
@@ -302,7 +303,7 @@ _DECLARED = ("description", "skills", "commands", "agents", "lifecycle", "mcp_se
 
 def _read_index(root: Path) -> dict:
     try:
-        index = json.loads((root / ".eirene-plugin.json").read_text(encoding="utf-8"))
+        index = safe_json.loads((root / ".eirene-plugin.json").read_text(encoding="utf-8", errors="replace"))
     except (OSError, ValueError):
         return {}
     return index if isinstance(index, dict) else {}
@@ -424,7 +425,7 @@ def export_installed_skills() -> list[str]:
     moved = []
     for root in sorted(paths.plugins_dir().glob("*/.eirene-plugin.json")):
         try:
-            manifest = json.loads(root.read_text(encoding="utf-8"))
+            manifest = safe_json.loads(root.read_text(encoding="utf-8", errors="replace"))
             if manifest.get("skills_exported") or not manifest.get("skills"):
                 continue
             name = str(manifest.get("name") or root.parent.name)

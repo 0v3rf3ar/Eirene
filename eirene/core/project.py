@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import paths
+from . import safe_json
 
 INSTRUCTION_FILES = ("EIRENE.md", "AGENT.md", "AGENTS.md", ".eirene.md", "CLAUDE.md",
                      ".github/copilot-instructions.md")
@@ -102,7 +103,7 @@ def _scan(root: Path) -> ProjectProfile:
             commands.extend(suggested)
     if (root / "package.json").is_file():
         try:
-            scripts = json.loads((root / "package.json").read_text()).get("scripts", {})
+            scripts = safe_json.loads((root / "package.json").read_text(encoding="utf-8", errors="replace")).get("scripts", {})
             if not isinstance(scripts, dict):
                 scripts = {}
             commands = [c for c in commands if c not in MANIFESTS["package.json"][1]]
@@ -149,7 +150,7 @@ def _key(root: Path) -> str:
 
 def _load(cache: Path, signature: str) -> ProjectProfile | None:
     try:
-        body = json.loads(cache.read_text(encoding="utf-8"))
+        body = safe_json.loads(cache.read_text(encoding="utf-8", errors="replace"))
         if body.get("signature") != signature:
             return None
         return ProjectProfile(**body["profile"])

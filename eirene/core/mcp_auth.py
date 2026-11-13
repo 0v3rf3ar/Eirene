@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from . import paths
 from .errors import ToolError
+from . import safe_json
 
 
 class MCPSecrets:
@@ -22,7 +23,7 @@ class MCPSecrets:
 
     def read(self) -> dict:
         try:
-            return json.loads(self.path.read_text(encoding='utf-8'))
+            return safe_json.loads(self.path.read_text(encoding='utf-8', errors="replace"))
         except FileNotFoundError:
             return {}
 

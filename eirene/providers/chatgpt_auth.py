@@ -16,7 +16,7 @@ import uuid
 
 import httpx
 
-from ..core import paths
+from ..core import paths, safe_json
 from ..core.config import _atomic_write
 from ..core.errors import AuthError, ConfigError, ProviderError
 from .base import Provider, wrap_transport_error
@@ -40,7 +40,7 @@ class ChatGPTAuth(Provider):
 
     def _read(self):
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
+            data = safe_json.loads(self.path.read_text(encoding="utf-8", errors="replace"))
         except FileNotFoundError:
             return {"accounts": {}, "active": ""}
         except (OSError, ValueError) as exc:
@@ -226,7 +226,7 @@ class ChatGPTAuth(Provider):
                 header = jwt.get_unverified_header(token)
                 if header.get("alg") != "RS256":
                     raise AuthError("ChatGPT returned an unsupported ID-token signature")
-                keys = response.json()["keys"]
+                keys = safe_json.response(response)["keys"]
                 key = next(k for k in keys if k.get("kid") == header.get("kid"))
                 identity = jwt.decode(token, jwt.PyJWK.from_dict(key).key, algorithms=["RS256"],
                                       audience=client_id, issuer=ISSUER, leeway=5,
@@ -249,7 +249,7 @@ class ChatGPTAuth(Provider):
                     if response.status_code < 500:
                         raise AuthError("ChatGPT authorization expired or was rejected; reconnect with /connect chatgpt-plan")
                     raise ProviderError("ChatGPT sign-in service is temporarily unavailable", retryable=True)
-                value = response.json()
+                value = safe_json.response(response)
                 if not isinstance(value, dict):
                     raise ValueError()
                 return value
@@ -304,7 +304,7 @@ class ChatGPTAuth(Provider):
                     async with self._client() as client:
                         discovery = await client.get(ISSUER + "/.well-known/openid-configuration")
                         discovery.raise_for_status()
-                        endpoint = discovery.json()["revocation_endpoint"]
+                        endpoint = safe_json.response(discovery)["revocation_endpoint"]
                         if not endpoint.startswith(ISSUER + "/"):
                             raise ValueError()
                         response = await client.post(endpoint, data={"token": record["refresh_token"],

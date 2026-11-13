@@ -11,7 +11,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .errors import SessionError
+from .text import scrub, scrub_deep
 from . import paths
+from . import safe_json
 
 SCHEMA = 2
 NAME_LIMIT = 60
@@ -215,7 +217,14 @@ class Session:
             return
         record.setdefault("ts", time.time())
         try:
-            self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            line = json.dumps(record, ensure_ascii=False)
+            try:
+                line.encode("utf-8")
+            except UnicodeEncodeError:
+                # A lone surrogate (invalid JSON escape, undecodable file name): keep the
+                # record, minus the characters that cannot be stored.
+                line = json.dumps(scrub_deep(record), ensure_ascii=False)
+            self._handle.write(line + "\n")
             self._handle.flush()
             if record.get("t") in {"assistant", "tool_state", "tool_result", "compact", "provider_tool"}:
                 os.fsync(self._handle.fileno())
@@ -224,6 +233,7 @@ class Session:
 
     def add_user(self, text: str, attachments: list[dict] | None = None,
                  files: list[dict] | None = None) -> Message:
+        text = scrub(text)
         if not self.name:
             self.name = name_from(text)
         self.start()
@@ -244,6 +254,10 @@ class Session:
                       reasoning_content: str | None = None,
                       anthropic_blocks: list[dict] | None = None,
                       host_generated: bool = False) -> Message:
+        text, thinking, reasoning_content = scrub(text), scrub(thinking), scrub(reasoning_content)
+        tool_calls = scrub_deep(tool_calls)
+        response_items, gemini_parts, anthropic_blocks = (
+            scrub_deep(response_items), scrub_deep(gemini_parts), scrub_deep(anthropic_blocks))
         msg = Message.assistant(text, tool_calls)
         self.messages.append(msg)
         record: dict[str, Any] = {"t": "assistant", "content": text}
@@ -269,6 +283,7 @@ class Session:
     def add_tool_result(self, call_id: str, name: str, content: str,
                         is_error: bool = False, seconds: float = 0.0,
                         artifact_id: str = "") -> Message:
+        call_id, name, content = scrub(call_id), scrub(name), scrub(content)
         msg = Message.tool(call_id, name, content, is_error, seconds)
         if artifact_id:
             msg["artifact_id"] = artifact_id
@@ -291,7 +306,7 @@ class Session:
 
     def rename(self, name: str) -> None:
         """Give the session a better title."""
-        title = (name or "").strip()
+        title = scrub(name or "").strip()
         if not title or title == self.name:
             return
         self.name = title
@@ -317,7 +332,7 @@ def read_records(path: Path) -> Iterator[dict[str, Any]]:
                 if not line:
                     continue
                 try:
-                    record = json.loads(line)
+                    record = safe_json.loads(line)
                 except (json.JSONDecodeError, ValueError):
                     continue
                 if isinstance(record, dict):
@@ -326,45 +341,115 @@ def read_records(path: Path) -> Iterator[dict[str, Any]]:
         raise SessionError(f"cannot read session: {exc}") from exc
 
 
+def _str(value: Any) -> str:
+    """Text for a field that should be a string, whatever a damaged or hand-edited log holds."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return scrub(value)
+    try:
+        return scrub(json.dumps(value, ensure_ascii=False))
+    except (TypeError, ValueError):
+        return scrub(str(value))
+
+
+def _dicts(value: Any) -> list[dict]:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def _calls(value: Any) -> list[dict] | None:
+    """Tool calls with the shape the rest of Eirene reads: a dict each, with text id and name."""
+    if not isinstance(value, list):
+        return None
+    calls = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        arguments = item.get("arguments")
+        calls.append({**scrub_deep(item), "id": _str(item.get("id")), "name": _str(item.get("name")),
+                      "arguments": scrub_deep(arguments) if isinstance(arguments, dict) else {}})
+    return calls
+
+
+def _seconds(value: Any) -> float:
+    try:
+        number = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if number == number and abs(number) < 1e12 else 0.0
+
+
+def _message(raw: Any) -> Message | None:
+    """One stored message, repaired; None when it is not a message at all."""
+    if not isinstance(raw, dict):
+        return None
+    message = Message(scrub_deep(raw))
+    message["role"] = _str(raw.get("role")) or "user"
+    message["content"] = _str(raw.get("content"))
+    if "tool_calls" in message:
+        message["tool_calls"] = _calls(raw.get("tool_calls")) or []
+    for key in ("attachments", "files"):
+        if key in message:
+            message[key] = _dicts(raw.get(key))
+    if message["role"] == "tool":
+        message["tool_call_id"] = _str(raw.get("tool_call_id"))
+        message["name"] = _str(raw.get("name"))
+        message["seconds"] = _seconds(raw.get("seconds"))
+    return message
+
+
 def replay(records: list[dict[str, Any]], *, apply_compaction: bool = True) -> list[Message]:
-    """Rebuild message history from records."""
+    """Rebuild message history from records.
+
+    A record that is damaged or edited by hand is repaired or skipped; it never stops
+    a conversation from opening.
+    """
     messages: list[Message] = []
     for record in records:
-        kind = record.get("t")
-        if kind == "user":
-            messages.append(Message.user(record.get("content", ""),
-                                         record.get("attachments"), record.get("files")))
-        elif kind == "assistant":
-            messages.append(Message.assistant(record.get("content", ""),
-                                              record.get("tool_calls")))
-            if record.get("response_items") is not None:
-                messages[-1]["response_items"] = record["response_items"]
-            if record.get("gemini_parts") is not None:
-                messages[-1]["gemini_parts"] = record["gemini_parts"]
-            for key in ("reasoning_content", "anthropic_blocks", "host_generated"):
-                if record.get(key) is not None:
-                    messages[-1][key] = record[key]
-        elif kind == "tool_result":
-            messages.append(Message.tool(record.get("tool_call_id", ""),
-                                         record.get("name", ""),
-                                         record.get("content", ""),
-                                         record.get("is_error", False),
-                                         float(record.get("seconds") or 0.0)))
-            if record.get("artifact_id"):
-                messages[-1]["artifact_id"] = record["artifact_id"]
-        elif kind == "compact" and apply_compaction:
-            messages = [Message(m) for m in record.get("messages", [])]
-        elif kind == "provider_tool" and not apply_compaction:
-            if record.get("finished"):
-                msg = Message.tool(record["id"], record["name"], record.get("result", ""),
-                                   bool(record.get("is_error")))
-                msg["artifact_id"] = record.get("artifact_id", "")
-                messages.append(msg)
-            else:
-                messages.append(Message.assistant("", [{"id": record["id"],
-                    "name": record["name"], "arguments": {}, "label": record.get("label", ""),
-                    "attachment_id": record.get("attachment_id", "")}]))
+        try:
+            _apply(messages, record, apply_compaction)
+        except (TypeError, ValueError, KeyError, AttributeError, OverflowError):
+            continue
     return messages
+
+
+def _apply(messages: list[Message], record: dict[str, Any], apply_compaction: bool) -> None:
+    kind = record.get("t")
+    if kind == "user":
+        messages.append(Message.user(_str(record.get("content")), _dicts(record.get("attachments")) or None,
+                                     _dicts(record.get("files")) or None))
+    elif kind == "assistant":
+        messages.append(Message.assistant(_str(record.get("content")), _calls(record.get("tool_calls"))))
+        if record.get("response_items") is not None:
+            messages[-1]["response_items"] = scrub_deep(record["response_items"])
+        if record.get("gemini_parts") is not None:
+            messages[-1]["gemini_parts"] = scrub_deep(record["gemini_parts"])
+        for key in ("reasoning_content", "anthropic_blocks", "host_generated"):
+            if record.get(key) is not None:
+                messages[-1][key] = scrub_deep(record[key])
+    elif kind == "tool_result":
+        messages.append(Message.tool(_str(record.get("tool_call_id")), _str(record.get("name")),
+                                     _str(record.get("content")), bool(record.get("is_error", False)),
+                                     _seconds(record.get("seconds"))))
+        if record.get("artifact_id"):
+            messages[-1]["artifact_id"] = _str(record["artifact_id"])
+    elif kind == "compact" and apply_compaction:
+        raw = record.get("messages")
+        rebuilt = [m for m in (_message(item) for item in (raw if isinstance(raw, list) else [])) if m]
+        messages[:] = rebuilt
+    elif kind == "provider_tool" and not apply_compaction:
+        identity = _str(record.get("id"))
+        if not identity:
+            return
+        if record.get("finished"):
+            msg = Message.tool(identity, _str(record.get("name")), _str(record.get("result")),
+                               bool(record.get("is_error")))
+            msg["artifact_id"] = _str(record.get("artifact_id"))
+            messages.append(msg)
+        else:
+            messages.append(Message.assistant("", [{"id": identity, "name": _str(record.get("name")),
+                "arguments": {}, "label": _str(record.get("label")),
+                "attachment_id": _str(record.get("attachment_id"))}]))
 
 
 def list_sessions(limit: int = 50, sandbox: Path | str | None = None) -> list[dict[str, Any]]:
@@ -434,7 +519,7 @@ def export_session(session_id: str, destination: Path, format: str = "markdown")
 def import_session(source: Path, sandbox: Path) -> "Session":
     """Import a JSON export into a new append-only local session."""
     try:
-        body = json.loads(source.read_text(encoding="utf-8"))
+        body = safe_json.loads(source.read_text(encoding="utf-8", errors="replace"))
     except (OSError, json.JSONDecodeError, ValueError) as exc:
         raise SessionError(f"cannot import session: {exc}") from exc
     if not isinstance(body, dict) or not isinstance(body.get("messages"), list):

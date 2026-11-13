@@ -25,6 +25,7 @@ from packaging.version import InvalidVersion, Version
 
 from .. import __version__
 from . import paths
+from . import safe_json
 
 REPOSITORY = "0v3rf3ar/Eirene"
 WINDOWS_INSTALLER_URL = f"https://raw.githubusercontent.com/{REPOSITORY}/master/install.ps1"
@@ -68,7 +69,7 @@ async def check(client: httpx.AsyncClient | None = None, *, current: str = __ver
                 response = await client.get(RELEASES_URL, headers=headers,
                                             params={"per_page": 100, "page": page})
                 response.raise_for_status()
-                releases = response.json()
+                releases = safe_json.response(response)
                 if not isinstance(releases, list):
                     raise UpdateError("invalid release metadata")
                 for candidate in releases:
@@ -93,7 +94,7 @@ async def check(client: httpx.AsyncClient | None = None, *, current: str = __ver
             if response.status_code == 404:
                 return None
             response.raise_for_status()
-            body = response.json()
+            body = safe_json.response(response)
         if not isinstance(body, dict):
             raise UpdateError("invalid release metadata")
         tag = body.get("tag_name", "")

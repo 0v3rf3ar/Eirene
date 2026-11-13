@@ -13,6 +13,7 @@ from typing import Any
 
 from . import paths
 from .errors import ToolError
+from . import safe_json
 
 STATUSES = {"pending", "in_progress", "completed", "blocked"}
 MAX_STEPS = 100
@@ -57,7 +58,7 @@ def load(root: Path, session_id: str | None = None) -> Plan:
     root = root.resolve()
     path = _path(root, session_id)
     try:
-        body = json.loads(path.read_text(encoding="utf-8"))
+        body = safe_json.loads(path.read_text(encoding="utf-8", errors="replace"))
         return Plan(str(root), str(body.get("objective") or ""),
                     [_step(item) for item in body.get("steps", [])],
                     str(body.get("notes") or ""), float(body.get("updated") or 0))

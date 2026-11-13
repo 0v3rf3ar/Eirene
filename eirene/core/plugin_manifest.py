@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from . import safe_json
 
 SUPPORTED_EVENTS = {"SessionStart", "UserPromptSubmit"}
 
@@ -16,7 +17,7 @@ def inside(root: Path, value: str) -> Path:
 
 
 def read_object(path: Path) -> dict:
-    value = json.loads(path.read_text(encoding="utf-8"))
+    value = safe_json.loads(path.read_text(encoding="utf-8", errors="replace"))
     if not isinstance(value, dict):
         raise ValueError(f"expected a JSON object in {path.name}")
     return value
@@ -71,7 +72,7 @@ def normalize(root: Path, fallback: str, entry: dict | None = None) -> dict:
         for item in (root / skill).parent.glob("commands/*.md") if item.is_file())})
     agents = markdown("agents", ["agents"])
     if agents:
-        warnings.append("agent profiles use the selected provider/model through delegate_tasks; native CLIs use their own delegation tools")
+        warnings.append("agent profiles use the selected provider/model through delegate_tasks")
     raw_hooks = body.get("hooks", "hooks/hooks.json")
     # Manifests may declare one hook file, several, or the hooks inline.
     hooks = {}
