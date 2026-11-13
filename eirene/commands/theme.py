@@ -53,3 +53,6 @@ async def run(app, args: str) -> None:
     app.config.set("theme", chosen)
     app._save_config()
     app.refresh(layout=True)
+    web = getattr(app, "_web_hub", lambda: None)()
+    if web is not None:
+        web.theme_changed(chosen)
