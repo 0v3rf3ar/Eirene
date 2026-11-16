@@ -7,19 +7,21 @@ slowly when asked, so that a reply can be in flight at the moment of /bg.
 from __future__ import annotations
 
 import asyncio
-import fcntl
 import json
 import os
-import pty
 import re
 import select
 import signal
 import struct
 import sys
-import termios
 import time
 
 import pytest
+
+# These exist only on POSIX; importing them at the top would stop collection on Windows.
+fcntl = pytest.importorskip("fcntl")
+pty = pytest.importorskip("pty")
+termios = pytest.importorskip("termios")
 
 from eirene.core import paths
 

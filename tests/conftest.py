@@ -17,6 +17,26 @@ from eirene.core.config import Config  # noqa: E402
 from eirene.tools.sandbox import Sandbox  # noqa: E402
 
 
+def _known_failures(platform: str) -> set[str]:
+    listing = Path(__file__).parent / "known-failures" / f"{platform}.txt"
+    try:
+        lines = listing.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    return {line.strip() for line in lines if line.strip() and not line.startswith("#")}
+
+
+def pytest_collection_modifyitems(config, items):
+    """Hold each platform to "no new failures": its recorded ones run as expected failures."""
+    known = _known_failures(sys.platform)
+    for item in items:
+        nodeid = item.nodeid.replace("\\", "/")
+        # An entry without [parameters] covers every case of that test: for cases whose
+        # outcome varies from run to run, or whose id is too long to write down.
+        if nodeid in known or nodeid.split("[", 1)[0] in known:
+            item.add_marker(pytest.mark.xfail(reason=f"known failure on {sys.platform}", strict=False))
+
+
 @pytest.fixture(autouse=True)
 def eirene_home(tmp_path, monkeypatch):
     """Redirect all app data to a temp dir."""

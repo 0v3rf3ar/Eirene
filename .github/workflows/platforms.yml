@@ -66,6 +66,41 @@ jobs:
       - name: Verify Eirene default execution uses kernel isolation
         run: uv run --no-sync pytest -q tests/test_windows_default_sandbox.py tests/test_windows_appcontainer.py
 
+  test-platforms:
+    # The whole suite on the other two systems. Failures recorded in tests/known-failures/
+    # run as expected failures, so only a new failure turns this red.
+    name: Tests (${{ matrix.runner }}, full suite)
+    # Not required yet: the first runs establish each platform's known-failure list.
+    continue-on-error: true
+    env:
+      UV_PYTHON: '3.14'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@v10.3.2
+        with:
+          version: '0.13.1'
+          enable-cache: true
+      - name: Install locked development dependencies
+        run: uv sync --locked
+      - name: Run tests
+        run: uv run --no-sync pytest -q -rf --junitxml=test-results.xml
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: test-results-${{ matrix.runner }}
+          path: test-results.xml
+          if-no-files-found: warn
+          retention-days: 14
+
   build:
     name: Build ${{ matrix.target }} (Python 3.14)
     needs: [test, windows-sandbox]

@@ -27,43 +27,9 @@ datas += [(str(path), str(path.parent.relative_to(ROOT)).replace("\\", "/"))
           for path in sorted(_bundle.rglob("*"))
           if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc"]
 
-hiddenimports += [
-    "eirene.commands.agents",
-    "eirene.commands.bg",
-    "eirene.detach",
-    "eirene.background_cli",
-    "eirene.commands.btw",
-    "eirene.commands.clear",
-    "eirene.commands.compact",
-    "eirene.commands.connect",
-    "eirene.commands.exit",
-    "eirene.commands.help",
-    "eirene.commands.keybindings",
-    "eirene.commands.mcp",
-    "eirene.commands.model",
-    "eirene.commands.notification",
-    "eirene.commands.review",
-    "eirene.commands.schedule",
-    "eirene.commands.skills",
-    "eirene.commands.routines",
-    "eirene.commands.routine_options",
-    "eirene.commands.usage",
-    "eirene.commands.webui",
-    "eirene.commands.theme",
-    "eirene.scheduling.linux_systemd",
-    "eirene.scheduling.linux_cron",
-    "eirene.scheduling.linux_init",
-    "eirene.scheduling.macos_launchd",
-    "eirene.scheduling.windows_schtasks",
-    "eirene.scheduling.worktree",
-    "eirene.scheduling.windows_rights",
-    "eirene.providers.anthropic_compat",
-    "eirene.providers.gemini",
-    "eirene.providers.ollama",
-    "eirene.providers.openai_compat",
-]
-
-hiddenimports += collect_submodules("eirene.commands")
+# Everything first-party, so a module reached only through a lazy or per-platform import
+# (scheduler backends, providers, commands) cannot be missed. The bundled plugins are data.
+hiddenimports += collect_submodules("eirene", filter=lambda name: not name.startswith("eirene.plugins"))
 hiddenimports += collect_submodules("keyring.backends")
 hiddenimports += collect_submodules("mcp.client")
 hiddenimports += collect_submodules("mcp.shared")

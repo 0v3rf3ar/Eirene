@@ -6,13 +6,12 @@ readme = "README.md"
 authors = [{ name = "s3p" }]
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 dependencies = [
     "textual>=1.0",
     "textual-image>=0.8,<0.15",
     "rich>=14.3.3",
     "httpx>=0.27",
-    "zstandard>=0.23; python_version < '3.14'",
     "mcp>=1.30,<2",
     "keyring>=25.0",
     "packaging>=24.0",
@@ -65,21 +64,81 @@ filterwarnings = ["ignore::DeprecationWarning"]
 "eirene" = ["**/__pycache__/*", "**/*.pyc"]
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py314"
 extend-exclude = ["build", "dist", "release", ".venv-build-linux-x86_64", "eirene/plugins/arena"]
 
 [tool.ruff.lint]
-select = ["E9", "F63", "F7", "F82"]
+# BLE001/S110: a broad or silent except needs its reason written next to it.
+select = ["E9", "F401", "F63", "F7", "F811", "F82", "BLE001", "S110"]
+
+[tool.ruff.lint.per-file-ignores]
+# The command modules register themselves when imported.
+"eirene/commands/__init__.py" = ["F401"]
+# Bundled plugin skills are kept byte-identical to their upstream.
+"eirene/plugins/**" = ["F401", "F811", "BLE001", "S110"]
+"tests/**" = ["BLE001", "S110"]
+"scripts/**" = ["BLE001", "S110"]
+"build/**" = ["BLE001", "S110"]
+"build.py" = ["BLE001", "S110"]
+# A pytest fixture imported from another test module is used by parameter name.
+"tests/test_sandbox_probe.py" = ["F811"]
 
 [tool.mypy]
-python_version = "3.11"
-files = ["eirene/core/paths.py", "eirene/core/subprocesses.py", "eirene/core/updates.py"]
+python_version = "3.14"
+files = ["eirene/core", "eirene/providers", "eirene/tools"]
 follow_imports = "silent"
 check_untyped_defs = true
-disallow_untyped_defs = true
 warn_unused_ignores = true
 warn_redundant_casts = true
+
+# Fully annotated modules are held to that.
+[[tool.mypy.overrides]]
+module = ["eirene.core.paths", "eirene.core.subprocesses", "eirene.core.updates",
+          "eirene.core.memory", "eirene.core.checkpoints"]
+disallow_untyped_defs = true
 warn_return_any = true
+
+# Not clean yet. Take a module off this list when its findings are fixed; never add one.
+[[tool.mypy.overrides]]
+module = [
+    "eirene.core.agent",
+    "eirene.core.compact",
+    "eirene.core.config",
+    "eirene.core.crash",
+    "eirene.core.marketplace",
+    "eirene.core.mcp",
+    "eirene.core.mcp_auth",
+    "eirene.core.mcp_remote",
+    "eirene.core.notify",
+    "eirene.core.platforms",
+    "eirene.core.plugin_install",
+    "eirene.core.plugin_runtime",
+    "eirene.core.plugins",
+    "eirene.core.private_dirs",
+    "eirene.core.project",
+    "eirene.core.session",
+    "eirene.providers.anthropic_compat",
+    "eirene.providers.base",
+    "eirene.providers.chatgpt_auth",
+    "eirene.providers.deepseek",
+    "eirene.providers.gemini",
+    "eirene.providers.local_profile",
+    "eirene.providers.ollama",
+    "eirene.providers.request_gate",
+    "eirene.tools.browser",
+    "eirene.tools.files",
+    "eirene.tools.isolation",
+    "eirene.tools.language",
+    "eirene.tools.native",
+    "eirene.tools.processes",
+    "eirene.tools.registry",
+    "eirene.tools.search",
+    "eirene.tools.shell",
+    "eirene.tools.windows_appcontainer",
+    "eirene.tools.windows_jobs",
+    "eirene.tools.windows_runtime",
+]
+ignore_errors = true
 
 [tool.coverage.run]
 source = ["eirene"]

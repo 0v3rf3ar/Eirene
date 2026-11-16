@@ -1,0 +1,3 @@
+# Tests known to fail on macOS, one pytest node id per line.
+# They still run, marked as expected failures; a new failure elsewhere fails the job.
+# This list may only shrink. Fill it from the first "Tests (macos-15, full suite)" run.
