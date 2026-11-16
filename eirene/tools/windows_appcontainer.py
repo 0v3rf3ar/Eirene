@@ -98,6 +98,13 @@ def _environment(system_root: str, home: Path, local_appdata: str, extra=None, t
     return "\0".join(f"{key}={values[key]}" for key in sorted(values, key=str.upper)) + "\0\0"
 
 
+def bind(dll, name, result, *args):
+    function = getattr(dll, name)
+    function.restype = result
+    function.argtypes = list(args)
+    return function
+
+
 class _Win32:
     """Bindings are lazy: importing Eirene on other platforms stays safe."""
 
@@ -109,12 +116,6 @@ class _Win32:
         self.security = C.WinDLL("advapi32", use_last_error=True, winmode=0x800)
         self.userenv = C.WinDLL("userenv", use_last_error=True, winmode=0x800)
         self.ole = C.WinDLL("ole32", use_last_error=True, winmode=0x800)
-
-        def bind(dll, name, result, *args):
-            function = getattr(dll, name)
-            function.restype = result
-            function.argtypes = list(args)
-            return function
 
         self.create_profile = bind(self.userenv, "CreateAppContainerProfile", C.c_int32,
                                    WSTR, WSTR, WSTR, PTR, DWORD, C.POINTER(PTR))

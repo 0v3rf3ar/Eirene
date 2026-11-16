@@ -21,7 +21,6 @@ from . import activity, shell
 
 MAX_PROCESSES = 8
 MAX_CAPTURE = 400_000
-DEFAULT_LIFETIME = 0  # Explicit services belong to the application lifetime.
 _history: OrderedDict[tuple, list[float]] = OrderedDict()
 
 
@@ -232,7 +231,7 @@ async def _supervise(item: ManagedProcess, input_text, stall):
     except asyncio.CancelledError:
         item.stop_reason = item.stop_reason or "cancelled"
         item.state = "cancelled" if item.state != "timed_out" else item.state
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - the supervisor must always leave the process in a final state
         item.stop_reason = f"output failed: {exc}"
         item.state = "failed"
     finally:
@@ -408,7 +407,9 @@ def reap():
 
 
 async def stop_all():
-    await asyncio.gather(*(stop(p.id) for p in list(_processes.values()) if p.running))
+    from . import lsp
+    await asyncio.gather(*([lsp.stop_all()] if lsp.started() else []),
+                         *(stop(p.id) for p in list(_processes.values()) if p.running))
 
 
 async def stop_owned(owner: str, *, since: float) -> None:

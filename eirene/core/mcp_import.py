@@ -81,7 +81,8 @@ async def resolve_definition(definition, workspace, ask_text, ask_choice, *, val
         return value
 
     async def replace_matches(text, pattern, resolver):
-        parts, start = [], 0
+        parts: list[str] = []
+        start = 0
         for match in pattern.finditer(text):
             parts.extend((text[start:match.start()], str(await resolver(match))))
             start = match.end()

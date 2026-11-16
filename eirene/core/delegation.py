@@ -88,6 +88,8 @@ async def run_tasks(parent, raw, on_output=None):
                 tools=0, started=time.time(), seconds=0.0)
             child = Agent(session, config, Sandbox(parent.sandbox.root))
             child._delegation_depth = parent._delegation_depth + 1
+            # What a specialist changes belongs to the turn that sent it, for /undo.
+            child.checkpoint_scope = parent.checkpoint_scope
             child.tool_groups = parent.tool_groups
             child.mcp_servers, child.skill_names = parent.mcp_servers, parent.skill_names
             # "Don't ask again" answers hold for the whole session, subagents included.
@@ -127,12 +129,13 @@ async def run_tasks(parent, raw, on_output=None):
                             status = event.status
                             parent._delegated_usage.input_tokens += event.usage.input_tokens
                             parent._delegated_usage.output_tokens += event.usage.output_tokens
+                            parent._delegated_usage.cached_input_tokens += event.usage.cached_input_tokens
             except TimeoutError:
                 failures.append("task timed out after 600 seconds; inspect any partial work before retrying")
             except asyncio.CancelledError:
                 status = "interrupted"
                 raise
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a specialist's failure is a report for the caller, not a crash
                 failures.append(str(exc))
             finally:
                 if failures:

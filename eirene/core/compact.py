@@ -108,6 +108,9 @@ async def compact(session: Session, provider, model: str, *,
     memory_message["execution_memory"] = memory
     rebuilt = [summary_message, memory_message]
     rebuilt.extend(tail)
+    for message in rebuilt:
+        message.pop("context_state", None)
+        message.pop("state_text", None)
     if target_tokens is not None:
         if target_tokens <= 0:
             raise ProviderError("no room for conversation memory in the model context")
@@ -204,7 +207,8 @@ def _safe_tail(messages: list[dict]) -> list[Message]:
     start = max(0, len(messages) - KEEP_TAIL)
     while start > 0 and messages[start].get("role") == "tool":
         start -= 1
-    tail = [m for m in messages[start:] if not m.get("compaction_summary") and "execution_memory" not in m]
+    tail = [m for m in messages[start:] if not m.get("compaction_summary") and "execution_memory" not in m
+            and not m.get("context_state")]
     while tail and tail[0].get("role") == "tool":
         tail = tail[1:]
     while tail and tail[-1].get("role") == "assistant" and tail[-1].get("tool_calls"):

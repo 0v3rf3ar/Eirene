@@ -1,7 +1,6 @@
 """Normalize portable Claude/Codex plugin bundles without executing them."""
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from . import safe_json
@@ -75,7 +74,7 @@ def normalize(root: Path, fallback: str, entry: dict | None = None) -> dict:
         warnings.append("agent profiles use the selected provider/model through delegate_tasks")
     raw_hooks = body.get("hooks", "hooks/hooks.json")
     # Manifests may declare one hook file, several, or the hooks inline.
-    hooks = {}
+    hooks: dict = {}
     for entry in raw_hooks if isinstance(raw_hooks, list) else [raw_hooks]:
         if isinstance(entry, str):
             hook_path = inside(root, entry)

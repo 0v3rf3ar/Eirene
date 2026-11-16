@@ -20,10 +20,10 @@ import httpx
 try:  # Optional at import time so source checkouts can still show diagnostics.
     import websockets
 except ImportError:  # pragma: no cover - dependency is installed in builds
-    websockets = None
+    websockets = None  # type: ignore[assignment]
 
 from ..core.errors import ToolError
-from ..core.subprocesses import executable_argv, external_environment
+from ..core.subprocesses import external_environment, spawn
 from .sandbox import Sandbox
 from ..core import safe_json
 
@@ -152,8 +152,8 @@ async def interact(url: str, actions: list[dict], *, timeout: float = 30) -> str
         # A zero port lets Chromium choose a free loopback port and publish it in
         # DevToolsActivePort, avoiding races and platform-specific socket passing.
         argv += ["--remote-debugging-port=0", "about:blank"]
-        process = await asyncio.create_subprocess_exec(
-            *executable_argv(argv[0], *argv[1:]), stdin=asyncio.subprocess.DEVNULL,
+        process = await spawn(
+            *argv, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE, env=external_environment())
         try:
@@ -495,8 +495,8 @@ async def _run(argv: list[str], timeout: float) -> tuple[bytes, bytes, int]:
     from . import shell
     process = None
     try:
-        process = await asyncio.create_subprocess_exec(
-            *executable_argv(argv[0], *argv[1:]), stdin=asyncio.subprocess.DEVNULL,
+        process = await spawn(
+            *argv, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, env=external_environment(), **shell._spawn_kwargs())
         stdout, stderr = shell._Capture(MAX_DOM), shell._Capture(8000)

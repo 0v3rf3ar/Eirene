@@ -41,7 +41,7 @@ def guidance(config, *, delegation=True):
     mapping = (
         "Skill -> load_skill(name); Read/Glob/Grep -> read_file/glob/search_text; "
         "Bash -> run_command; WebFetch/WebSearch -> web_fetch/web_search; "
-        "AskUserQuestion -> ask_user; TodoWrite -> plan_update/plan_set_status; Task/Agent -> delegate_tasks. "
+        "AskUserQuestion -> ask_user; TodoWrite -> plan (action=set, then action=status); Task/Agent -> delegate_tasks. "
         "delegate_tasks runs fresh agents on the selected provider and model; it does not "
         "require Claude, Haiku, Sonnet, or Opus. Use namespaced profiles from the list below, "
         "or omit agent for a general task and include specialist instructions in prompt. "

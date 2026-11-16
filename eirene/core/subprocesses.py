@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 IS_WINDOWS = os.name == "nt"
 
@@ -23,18 +25,37 @@ def external_environment() -> dict[str, str]:
     return env
 
 
-def executable_argv(executable: str, *args: str) -> list[str]:
-    """Return argv that can launch native executables and Windows batch shims.
+def _batch(executable: str) -> bool:
+    return IS_WINDOWS and Path(executable).suffix.lower() in (".bat", ".cmd")
 
-    npm-installed CLIs are commonly exposed as ``.cmd`` files on Windows.
-    CreateProcess (and therefore asyncio's exec API) cannot execute those files
-    directly, so route only batch shims through the system command processor.
+
+def executable_argv(executable: str, *args: str) -> list[str]:
+    """Argv for the sandboxed Windows launcher, which can also start batch shims.
+
+    npm-installed CLIs are ``.cmd`` files on Windows, and CreateProcess cannot execute those
+    directly, so a shim goes through the command processor. The last element is the command
+    line as cmd must read it: the sandbox launcher passes it on verbatim. To start a program
+    without the sandbox, use spawn(), which gets the same line to cmd unescaped.
     """
     argv = [executable, *args]
-    if not IS_WINDOWS or Path(executable).suffix.lower() not in (".bat", ".cmd"):
+    if not _batch(executable):
         return argv
     command_processor = os.environ.get("COMSPEC", "cmd.exe")
-    return [command_processor, "/d", "/s", "/c", '"' + subprocess.list2cmdline(argv) + '"']
+    return [command_processor, "/d", "/s", "/c", subprocess.list2cmdline(argv)]
+
+
+async def spawn(executable: str, *args: str, **kwargs: Any) -> asyncio.subprocess.Process:
+    """asyncio.create_subprocess_exec that can also start a Windows batch shim.
+
+    Exec-style quoting escapes the quotes cmd needs to see, so a shim is started through the
+    shell form, which hands cmd the line as written.
+    """
+    if IS_WINDOWS and not os.path.dirname(executable):
+        # A bare name such as npx: CreateProcess would only ever try npx.exe.
+        executable = which(executable) or executable
+    if _batch(executable):
+        return await asyncio.create_subprocess_shell(subprocess.list2cmdline([executable, *args]), **kwargs)
+    return await asyncio.create_subprocess_exec(executable, *args, **kwargs)
 
 
 def which(name: str) -> str | None:
@@ -59,6 +80,8 @@ def which(name: str) -> str | None:
 
 def _saved_path() -> list[str]:
     """The machine and user PATH from the registry, as a new logon would see them."""
+    if sys.platform != "win32":
+        return []
     import winreg
     entries = []
     for root, key in ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),

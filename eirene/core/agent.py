@@ -18,7 +18,7 @@ from . import prompt as prompts
 from . import questions
 from . import skills as skills_mod
 from .text import scrub, scrub_deep
-from .errors import (AuthError, Cancelled, EireneError, ProviderError, RateLimitError, SandboxError,
+from .errors import (AuthError, EireneError, ProviderError, RateLimitError, SandboxError,
                      ToolError, error_kind)
 from .modes import ALLOW, ASK, BLOCK, Mode, decide
 from .session import Message, Session
@@ -28,6 +28,8 @@ from . import hooks as hook_mod
 from .mcp import MCPManager
 from .plugins import merged_hooks, merged_mcp_servers
 from . import plans as plan_mod
+from . import checkpoints
+from . import retry
 from . import artifacts
 from . import context_window as context_window_mod
 from .tool_memory import compact_output, fingerprint
@@ -172,6 +174,27 @@ ApprovalFn = Callable[[str, str, str, str], Awaitable[str]]
 ChoiceFn = Callable[[str, list], Awaitable[str | None]]
 
 
+# In-process tools that reach the network themselves; command isolation does not cover them.
+NETWORK_TOOLS = frozenset({"web_search", "web_fetch", "http_request", "browser_inspect", "browser_interact", "browser_screenshot"})
+
+@dataclass
+class _Round:
+    """What one model reply contained, as the turn loop needs it."""
+
+    reply: str = ""
+    thinking: str = ""
+    finish: str = ""
+    calls: list[ToolCall] = field(default_factory=list)
+    usage_in: int = 0
+    usage_out: int = 0
+    usage_cached: int = 0
+    first_text: float = 0.0             # monotonic time the first text arrived, 0 if none did
+    response_items: Any = None
+    gemini_parts: Any = None
+    reasoning_content: Any = None
+    anthropic_blocks: Any = None
+
+
 class Agent:
     """Drives one session against one provider."""
 
@@ -214,6 +237,9 @@ class Agent:
         self._tool_cache: dict[str, tuple[str, bool, str, int]] = {}
         self._work_revision = 0
         self._delegation_depth = 0
+        self._checkpoint_scope = ""
+        self._notes: tuple[tuple[str, str], str] | None = None
+        self._servers: tuple[tuple[str, str], list[str]] | None = None
         # Capability groups a scheduled run was given; None means no limit.
         self.tool_groups: frozenset[str] | None = None
         # Per-run caps from a headless launch; None defers to the config.
@@ -441,19 +467,104 @@ class Agent:
         if self.plugin_runtime.ponytail_mode == "off":
             active_skills = [s for s in self.skills if s.name != "ponytail:ponytail"]
         self.project = project_mod.discover(self.sandbox.root)
-        text = prompts.build(sandbox=str(self.sandbox.root), mode=self.mode.value,
+        text = prompts.build(sandbox=str(self.sandbox.root),
                              os_name={"Darwin": "macOS"}.get(self.host.system, self.host.system),
-                             shell=self.host.shell, date=date.today().isoformat(), host=self.host)
+                             shell=self.host.shell, host=self.host)
         block = skills_mod.catalog_block(active_skills)
         if block:
             text = f"{text}\n{block}"
         project = self.project.prompt_block()
         if project:
             text = f"{text}\n\n{project}"
+        notes = self._project_notes()
+        if notes:
+            text = f"{text}\n\n{notes}"
+        if not self._state_inline():
+            return text
+        # A small local profile rebuilds its own short prompt from these lines.
         plan = plan_mod.load(self.sandbox.root, self.session.id)
         if plan.active:
             text = f"{text}\n\nDurable session plan:\n{plan.render()}"
-        return text + "\n\n" + self._permission_guidance()
+        return f"{text}\n\nMode is {self.mode.value}.\n\n{self._permission_guidance()}"
+
+    def _project_notes(self) -> str:
+        """Project memory as it stood when this session first asked: a note kept mid-session
+        must not rewrite the prompt the provider has cached."""
+        key = (self.session.id, str(self.sandbox.root))
+        if self._notes is None or self._notes[0] != key:
+            from . import memory
+            self._notes = (key, memory.prompt_block(self.sandbox.root))
+        return self._notes[1]
+
+    def _language_servers(self) -> list[str]:
+        """Installed language servers for this project, looked up once per session so the
+        tool list a provider has cached does not change under it."""
+        key = (self.session.id, str(self.sandbox.root))
+        if self._servers is None or self._servers[0] != key:
+            from ..tools import lsp
+            self._servers = (key, lsp.relevant(self.sandbox.root))
+        return self._servers[1]
+
+    @property
+    def checkpoint_scope(self) -> str:
+        """Whose /undo covers this agent's file changes: its own session, or the one that sent it."""
+        return self._checkpoint_scope or self.session.id
+
+    @checkpoint_scope.setter
+    def checkpoint_scope(self, value: str) -> None:
+        self._checkpoint_scope = value
+
+    def _checkpoint_targets(self, call) -> list:
+        """The files a change tool is about to write, for /undo; a command is only noted."""
+        scope = self.checkpoint_scope
+        if not scope:
+            return []
+        if call.name in {"run_command", "start_process"}:
+            if tools.may_change_files(call.name, call.arguments):
+                checkpoints.note_command(scope, str(call.arguments.get("command", "")))
+            return []
+        if call.name not in CHANGE_TOOLS:
+            return []
+        names = (tools.batch_paths(call.arguments) if call.name == "edit_files"
+                 else [tools.touched_path(call.name, call.arguments)])
+        found = []
+        for name in names:
+            try:
+                found.append(self.sandbox.resolve(str(name), write=True))
+            except EireneError:
+                continue  # the tool will refuse this path itself
+        return found
+
+    def _state_inline(self) -> bool:
+        profile = getattr(self.provider, "profile", None)
+        return profile is not None and getattr(profile, "tier", "full") != "full"
+
+    def _sync_session_state(self) -> None:
+        """Record the date, mode, permissions and plan in the conversation when they change.
+
+        They used to sit in the system prompt, which comes before every message: one plan
+        step or mode switch then made the provider reread the whole conversation uncached.
+        A message is only ever added, never edited, so everything before it stays cached.
+        """
+        if self._state_inline():
+            return
+        today = date.today().isoformat()
+        permissions = self._permission_guidance()
+        key = f"{self.mode.value}|{today}|{permissions}"
+        for message in reversed(self.session.messages):
+            if message.get("context_state"):
+                if message["context_state"] == key:
+                    return
+                break
+        plan = plan_mod.load(self.sandbox.root, self.session.id)
+        text = prompts.session_state(self.mode.value, today, permissions, plan.render() if plan.active else "")
+        last = self.session.messages[-1] if self.session.messages else None
+        if (last is not None and last.get("role") == "user" and not last.get("context_state")
+                and not last.get("compaction_summary")):
+            # The usual case: it travels with the request that is about to be sent.
+            self.session.attach_state(key, text)
+        else:
+            self.session.add_assistant(text, host_generated=True, context_state=key)
 
     def _permission_guidance(self) -> str:
         from .permissions import full_access
@@ -484,6 +595,8 @@ class Agent:
             specs = [spec for spec in specs if spec["name"] != "load_skill"]
         if self._delegation_depth:
             specs = [spec for spec in specs if spec["name"] != "delegate_tasks"]
+        if not self._language_servers():
+            specs = [spec for spec in specs if spec["name"] != "symbol_info"]
         if self.mode is Mode.PLAN:
             specs.extend(spec for spec in tools.specs() if spec["name"] == "run_command")
         if self.mode is not Mode.PLAN:
@@ -576,36 +689,13 @@ class Agent:
             yield Failed("no provider selected; run /connect", "config")
             yield TurnDone(0.0, 0.0, Usage())
             return
-        definitions = merged_mcp_servers(self.config)
-        if self.mcp_servers is not None:
-            for name in sorted(self.mcp_servers - set(definitions)):
-                yield Notice(f"MCP server '{name}' is not enabled in /mcp; its tools are unavailable")
-            definitions = {name: definition for name, definition in definitions.items()
-                           if name in self.mcp_servers}
-        permissions = self.config.get("permissions", "sandboxed")
-        if definitions != self._mcp_definitions or permissions != self._mcp_permissions:
-            from .permissions import isolation, isolate_network
-            await self.mcp.close()
-            self._mcp_definitions = definitions
-            self._mcp_permissions = permissions
-            self.mcp = MCPManager({name: {**definition,
-                "_isolation": isolation(self.config),
-                "_isolate_network": isolate_network(self.config) and definition.get("network") is not True}
-                for name, definition in definitions.items()}, self.sandbox.root)
-        if (self.mode is Mode.PLAN
-                or self.tool_groups is not None and "mcp" not in self.tool_groups
-                or self.mcp_servers is not None and not definitions):
-            await self.mcp.close()
-        else:
-            fresh = not getattr(self.mcp, "ready", False)
-            await self.mcp.ensure()
-            if fresh and self.mcp_servers is not None:
-                # Unattended: say why a granted server's tools are missing.
-                for error in getattr(self.mcp, "errors", []):
-                    yield Notice(f"MCP: {error}")
+        async for event in self._prepare_mcp():
+            yield event
         self.session.repair_pending()
         self._consume_input()
         self._turn_instructions = text if record_text is not None and record_text != text else ""
+        if not self._delegation_depth:
+            checkpoints.begin(self.checkpoint_scope)
         self._delegated_usage = Usage()
         self.session.add_user(record_text if record_text is not None else text, attachments, files)
         self._tool_cache.clear()
@@ -666,46 +756,19 @@ class Agent:
                     break
                 iteration += 1
                 yield Phase(THINKING)
-                reply, calls, seen_text, usage_in, usage_out = "", [], False, 0, 0
-                thinking = ""
-                finish = ""
-                response_items = None
-                gemini_parts = None
-                reasoning_content = None
-                anthropic_blocks = None
-
                 async for event in self._budget_context():
                     yield event
-
-                async for event in self._stream():
-                    if isinstance(event, (Notice, Phase)):
-                        yield event
-                    elif isinstance(event, ThinkingDelta):
-                        thinking += event.text
-                        yield Thought(event.text)
-                    elif isinstance(event, TextDelta):
-                        if not seen_text:
-                            seen_text = True
-                            if not first_token:
-                                first_token = time.monotonic() - started
-                            yield Phase(ANSWERING)
-                        reply += event.text
-                        yield Answer(event.text)
-                    elif isinstance(event, ToolCall):
-                        calls.append(event)
-                    elif isinstance(event, pbase.Usage):
-                        usage_in = max(usage_in, event.input_tokens)
-                        usage_out = max(usage_out, event.output_tokens)
-                        yield Tokens(usage_in, usage_out)
-                    elif isinstance(event, Done):
-                        finish = event.reason
-                        response_items = event.response_items
-                        gemini_parts = event.gemini_parts
-                        reasoning_content = event.reasoning_content
-                        anthropic_blocks = event.anthropic_blocks
+                heard = _Round()
+                async for event in self._stream_round(heard):
+                    yield event
+                if heard.first_text and not first_token:
+                    first_token = heard.first_text - started
+                reply, calls, finish = heard.reply, heard.calls, heard.finish
+                usage_in, usage_out, usage_cached = heard.usage_in, heard.usage_out, heard.usage_cached
 
                 turn_usage.input_tokens += usage_in
                 turn_usage.output_tokens += usage_out
+                turn_usage.cached_input_tokens += usage_cached
                 if not first_token:
                     first_token = time.monotonic() - started
                 spent = (turn_usage.input_tokens + turn_usage.output_tokens
@@ -713,9 +776,10 @@ class Agent:
                 over_budget = self.token_limit is not None and spent >= self.token_limit
 
                 serialised = [self._serialise_call(c) for c in calls]
-                self.session.add_assistant(reply, serialised, thinking,
-                                           response_items=response_items, gemini_parts=gemini_parts,
-                                           reasoning_content=reasoning_content, anthropic_blocks=anthropic_blocks)
+                self.session.add_assistant(reply, serialised, heard.thinking,
+                                           response_items=heard.response_items, gemini_parts=heard.gemini_parts,
+                                           reasoning_content=heard.reasoning_content,
+                                           anthropic_blocks=heard.anthropic_blocks)
 
                 if finish in TRUNCATED:
                     note = ("the model ran out of room and was cut off; "
@@ -832,11 +896,76 @@ class Agent:
             yield Failed(f"unexpected failure: {exc}", "failed")
             self.logger.exception("turn.crashed", extra={"session_id": self.session.id})
 
+        yield self._finish_turn(started, first_token, turn_usage, status)
+
+    async def _prepare_mcp(self) -> AsyncIterator[AgentEvent]:
+        """Bring the MCP servers in line with the config, mode and grants before a turn."""
+        definitions = merged_mcp_servers(self.config)
+        if self.mcp_servers is not None:
+            for name in sorted(self.mcp_servers - set(definitions)):
+                yield Notice(f"MCP server '{name}' is not enabled in /mcp; its tools are unavailable")
+            definitions = {name: definition for name, definition in definitions.items()
+                           if name in self.mcp_servers}
+        permissions = self.config.get("permissions", "sandboxed")
+        if definitions != self._mcp_definitions or permissions != self._mcp_permissions:
+            from .permissions import isolation, isolate_network
+            await self.mcp.close()
+            self._mcp_definitions = definitions
+            self._mcp_permissions = permissions
+            self.mcp = MCPManager({name: {**definition,
+                "_isolation": isolation(self.config),
+                "_isolate_network": isolate_network(self.config) and definition.get("network") is not True}
+                for name, definition in definitions.items()}, self.sandbox.root)
+        if (self.mode is Mode.PLAN
+                or self.tool_groups is not None and "mcp" not in self.tool_groups
+                or self.mcp_servers is not None and not definitions):
+            await self.mcp.close()
+        else:
+            fresh = not getattr(self.mcp, "ready", False)
+            await self.mcp.ensure()
+            if fresh and self.mcp_servers is not None:
+                # Unattended: say why a granted server's tools are missing.
+                for error in getattr(self.mcp, "errors", []):
+                    yield Notice(f"MCP: {error}")
+
+    async def _stream_round(self, heard: "_Round") -> AsyncIterator[AgentEvent]:
+        """One model reply: pass its events on and collect what the turn loop decides from."""
+        seen_text = False
+        async for event in self._stream():
+            if isinstance(event, (Notice, Phase)):
+                yield event
+            elif isinstance(event, ThinkingDelta):
+                heard.thinking += event.text
+                yield Thought(event.text)
+            elif isinstance(event, TextDelta):
+                if not seen_text:
+                    seen_text = True
+                    heard.first_text = heard.first_text or time.monotonic()
+                    yield Phase(ANSWERING)
+                heard.reply += event.text
+                yield Answer(event.text)
+            elif isinstance(event, ToolCall):
+                heard.calls.append(event)
+            elif isinstance(event, pbase.Usage):
+                heard.usage_in = max(heard.usage_in, event.input_tokens)
+                heard.usage_out = max(heard.usage_out, event.output_tokens)
+                heard.usage_cached = max(heard.usage_cached, event.cached_tokens)
+                yield Tokens(heard.usage_in, heard.usage_out)
+            elif isinstance(event, Done):
+                heard.finish = event.reason
+                heard.response_items = event.response_items
+                heard.gemini_parts = event.gemini_parts
+                heard.reasoning_content = event.reasoning_content
+                heard.anthropic_blocks = event.anthropic_blocks
+
+    def _finish_turn(self, started: float, first_token: float, turn_usage: Usage, status: str) -> TurnDone:
+        """Record what the turn cost and how it ended."""
         seconds = time.monotonic() - started
         turn_usage.input_tokens += self._delegated_usage.input_tokens
         turn_usage.output_tokens += self._delegated_usage.output_tokens
+        turn_usage.cached_input_tokens += self._delegated_usage.cached_input_tokens
         self.usage.record(turn_usage.input_tokens, turn_usage.output_tokens,
-                          seconds, self.model)
+                          seconds, self.model, turn_usage.cached_input_tokens)
         self.logger.info("turn.finished", extra={"session_id": self.session.id,
                                                  "seconds": seconds,
                                                  "input_tokens": turn_usage.input_tokens,
@@ -844,7 +973,7 @@ class Agent:
         finished = time.time()
         self.session.add_note("turn_status", status=status, seconds=seconds,
                               output_tokens=turn_usage.output_tokens, ts=finished)
-        yield TurnDone(seconds, first_token, turn_usage, status, finished)
+        return TurnDone(seconds, first_token, turn_usage, status, finished)
 
     async def _budget_context(self, force: bool = False):
         """Make the history fit: clear old tool outputs first, summarise only if that is not enough.
@@ -975,7 +1104,7 @@ class Agent:
     async def _stream(self):
         """Ride out a provider that is briefly unreachable."""
         attempts = self.retry_attempts
-        delay = RETRY_DELAY
+        policy = retry.Policy(attempts, RETRY_DELAY, RETRY_MAX_DELAY)
         attempt = 0
         overflows = 0
         while True:
@@ -1007,21 +1136,20 @@ class Agent:
                         yield event
                     attempt -= 1  # making room is not a retry of a failing connection
                     continue
-                if produced or not exc.retryable:
-                    raise
-                if attempt == attempts:
+                wait = policy.wait(exc, attempt, produced=produced)
+                if wait is None:
+                    if produced or not exc.retryable:
+                        raise
+                    # Out of attempts.
                     if getattr(self.provider, "profile", None) is not None and await self._recover_local(exc.user_message()):
                         attempt = 0
-                        delay = RETRY_DELAY
                         continue
-                    raise ProviderError(f"{exc.user_message()}. You can continue later, try a different approach, or switch models.") from exc
-                retry_after = getattr(exc, "retry_after", None)
-                wait = max(0.0, float(retry_after if retry_after is not None else min(delay, RETRY_MAX_DELAY)))
+                    raise ProviderError(f"{str(exc).rstrip('.')}. You can continue later, try a different approach, or switch models.") from exc
                 self.logger.info("provider.retry",
                                  extra={"session_id": self.session.id,
                                         "attempt": attempt, "wait": wait,
                                         "error": str(exc)[:200]})
-                yield Notice(f"{exc.user_message()} - retrying in "
+                yield Notice(f"{exc} - retrying in "
                              f"{wait:.0f}s (attempt {attempt + 1} of {attempts})",
                              transient=True, phase="reconnecting")
                 remaining = wait
@@ -1030,14 +1158,14 @@ class Agent:
                     await asyncio.sleep(step)
                     remaining -= step
                     if remaining > 0:
-                        yield Notice(f"{exc.user_message()} - retrying in {remaining:.0f}s (attempt {attempt + 1} of {attempts})",
+                        yield Notice(f"{exc} - retrying in {remaining:.0f}s (attempt {attempt + 1} of {attempts})",
                                      transient=True, phase="reconnecting")
-                delay = min(delay * 2, RETRY_MAX_DELAY)
 
     async def _stream_once(self):
         """One provider call."""
         assert self.provider is not None
         self._configure_provider_context()
+        self._sync_session_state()
         queue: asyncio.Queue = asyncio.Queue(maxsize=256)
         sentinel = object()
 
@@ -1089,7 +1217,7 @@ class Agent:
                 task.cancel()
             try:
                 await task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001, S110 - only waiting for it to end
                 pass
 
     async def _handle(self, call: ToolCall, *, output_share: int = 1) -> AsyncIterator[AgentEvent]:
@@ -1111,6 +1239,75 @@ class Agent:
                       f"({type(exc).__name__}: {str(exc)[:200]}). Correct the request before continuing.")
             self.session.add_tool_result(call.id, call.name, result, True)
             yield ToolFinished(call.id, call.name, "", result, True, 0.0)
+
+    def _decide(self, call: ToolCall, kind: str, is_mcp: bool) -> tuple[str, str, str, list, bool]:
+        """Whether a call may run: (verdict, reason, escape, outside paths, unrestricted).
+
+        escape says why the call leaves the sandbox, if it does; unrestricted that full access
+        applies to it.
+        """
+        # Only granted servers are started for an unattended run, so their calls
+        # were approved when the run was set up.
+        escape = (("" if self.mcp_servers is not None else "external MCP tool requires explicit approval")
+                  if is_mcp else tools.sandbox_escape(call.name, call.arguments, self.sandbox,
+                                                      isolated=self._isolated()))
+        if call.name == "request_full_access":
+            if not str(call.arguments.get("reason", "")).strip():
+                raise ToolError("reason is required for temporary full access")
+            escape = "request temporary full host access: " + str(call.arguments.get("reason", ""))
+        # Web search only reads public results, so it never asks.
+        # A scheduled run granted "web" was approved for network up front.
+        web_granted = self.tool_groups is not None and "web" in self.tool_groups
+        if (call.name in NETWORK_TOOLS and call.name != "web_search" and not web_granted
+                and self.config.get("isolate_network", True)):
+            escape = escape or "this tool requires network access outside command isolation"
+        from .permissions import full_access
+        unrestricted = full_access(self.config) and self.mode is not Mode.PLAN
+        if unrestricted:
+            escape = ""
+        verdict, reason = decide(self.mode, kind, escape)
+        self.sandbox.full_access = full_access(self.config)
+        if unrestricted and self.mode is Mode.AUTO:
+            verdict, reason = ALLOW, ""
+        if (platform.system() == "Windows" and self.mode is Mode.PLAN and
+                call.name in {"run_command", "start_process", "language_diagnostics"}):
+            verdict, reason = BLOCK, "plan mode uses portable file/search tools on Windows"
+        if verdict != BLOCK and not escape and tools.harmless(call.name, call.arguments):
+            verdict, reason = ALLOW, ""
+        if (self.mode is Mode.ACCEPT and verdict == ALLOW and not unrestricted
+                and tools.may_change_files(call.name, call.arguments)):
+            verdict, reason = ASK, "this command can create, change or delete files"
+        outside = tools.escape_paths(call.name, call.arguments) if escape else []
+        if verdict == ASK and escape and self.approve is None:
+            verdict = BLOCK
+            reason = f"{reason}; no one is here to approve leaving it"
+        return verdict, reason, escape, outside, unrestricted
+
+    def _vision_payload(self, call: ToolCall, result: str, is_error: bool) -> tuple[dict | None, str, bool]:
+        """The picture a successful read_image or read_attachment loaded, for the model to see."""
+        vision_image = None
+        if call.name == "read_image" and not is_error:
+            try:
+                from .attachments import prepare_image
+                vision_image = prepare_image(
+                    self.sandbox, str(call.arguments.get("path") or ""))
+            except EireneError as exc:
+                result = f"{result}\nvision payload failed: {exc.user_message()}"
+                is_error = True
+        if (call.name == "read_attachment" and not is_error
+                and call.arguments.get("encoding", "auto") == "auto"):
+            try:
+                from .attachments import attachment_image
+                item = self.session.file_attachments[str(call.arguments.get("attachment_id", ""))]
+                vision_image = attachment_image(item)
+            except (EireneError, KeyError) as exc:
+                result = f"{result}\nvision payload failed: {exc}"
+                is_error = True
+        if vision_image and getattr(self.provider, "supports_images", lambda model: True)(self.model) is False:
+            result += f"\n{self.model} does not accept images; switch to an image-capable model with /model."
+            is_error = True
+            vision_image = None
+        return vision_image, result, is_error
 
     async def _handle_checked(self, call: ToolCall, *, output_share: int = 1) -> AsyncIterator[AgentEvent]:
         """Approve and execute one tool call."""
@@ -1185,42 +1382,8 @@ class Agent:
             self.session.add_tool_result(call.id, call.name, result)
             yield ToolFinished(call.id, call.name, label, result, False, 0.0)
             return
-        # Only granted servers are started for an unattended run, so their calls
-        # were approved when the run was set up.
-        escape = (("" if self.mcp_servers is not None else "external MCP tool requires explicit approval")
-                  if is_mcp else tools.sandbox_escape(call.name, call.arguments, self.sandbox,
-                                                      isolated=self._isolated()))
-        if call.name == "request_full_access":
-            if not str(call.arguments.get("reason", "")).strip():
-                raise ToolError("reason is required for temporary full access")
-            escape = "request temporary full host access: " + str(call.arguments.get("reason", ""))
-        network_tools = {"web_search", "web_fetch", "http_request", "browser_inspect", "browser_interact", "browser_screenshot"}
-        # Web search only reads public results, so it never asks.
-        # A scheduled run granted "web" was approved for network up front.
-        web_granted = self.tool_groups is not None and "web" in self.tool_groups
-        if (call.name in network_tools and call.name != "web_search" and not web_granted
-                and self.config.get("isolate_network", True)):
-            escape = escape or "this tool requires network access outside command isolation"
         from .permissions import full_access
-        unrestricted = full_access(self.config) and self.mode is not Mode.PLAN
-        if unrestricted:
-            escape = ""
-        verdict, reason = decide(self.mode, kind, escape)
-        self.sandbox.full_access = full_access(self.config)
-        if unrestricted and self.mode is Mode.AUTO:
-            verdict, reason = ALLOW, ""
-        if (platform.system() == "Windows" and self.mode is Mode.PLAN and
-                call.name in {"run_command", "start_process", "language_diagnostics"}):
-            verdict, reason = BLOCK, "plan mode uses portable file/search tools on Windows"
-        if verdict != BLOCK and not escape and tools.harmless(call.name, call.arguments):
-            verdict, reason = ALLOW, ""
-        if (self.mode is Mode.ACCEPT and verdict == ALLOW and not unrestricted
-                and tools.may_change_files(call.name, call.arguments)):
-            verdict, reason = ASK, "this command can create, change or delete files"
-        outside = tools.escape_paths(call.name, call.arguments) if escape else []
-        if verdict == ASK and escape and self.approve is None:
-            verdict = BLOCK
-            reason = f"{reason}; no one is here to approve leaving it"
+        verdict, reason, escape, outside, unrestricted = self._decide(call, kind, is_mcp)
 
         preview = ""
         expected_file = None
@@ -1249,7 +1412,7 @@ class Agent:
             # The user chose "don't ask again for this tool" earlier in this session;
             # that answer stands in for the same yes. Network tools run in-process and
             # need no host access, so only path and host escapes widen this response.
-            if host_approval and call.name not in network_tools and self.approve is not None:
+            if host_approval and call.name not in NETWORK_TOOLS and self.approve is not None:
                 self._grant_turn_access()
                 unrestricted = full_access(self.config)
         elif verdict == ASK:
@@ -1309,20 +1472,28 @@ class Agent:
                     selected = skills_mod.find(self.skills, wanted)
                     if selected is None or not selected.enabled:
                         raise ToolError(f"skill '{wanted}' is disabled or unavailable")
+                changed = self._checkpoint_targets(call)
                 with self.sandbox.permit(*outside):
-                    async for item in self._execute_live(call,
-                        call.name, execution_arguments, self.sandbox,
-                        timeout=float(self.config.get("shell_timeout", 120) or 120),
-                        max_bytes=min(result_limit, int(self.config.get("max_output_bytes", 200_000) or 200_000)),
-                        output=output, expected_file=expected_file,
-                        isolation="none" if unrestricted else str(self.config.get("execution_isolation", "auto")),
-                        isolate_network=not unrestricted and bool(self.config.get("isolate_network", True)) and call.name not in network_tools,
-                        plan_scope=self.session.id,
-                        read_only=(self.mode is Mode.PLAN or kind == tools.READ) and not unrestricted):
-                        if isinstance(item, ToolOutput):
-                            yield item
-                        else:
-                            result = item
+                    checkpoints.before(self.checkpoint_scope, changed)
+                    try:
+                        async for item in self._execute_live(call,
+                            call.name, execution_arguments, self.sandbox,
+                            timeout=float(self.config.get("shell_timeout", 120) or 120),
+                            max_bytes=min(result_limit, int(self.config.get("max_output_bytes", 200_000) or 200_000)),
+                            output=output, expected_file=expected_file,
+                            isolation="none" if unrestricted else str(self.config.get("execution_isolation", "auto")),
+                            isolate_network=not unrestricted and bool(self.config.get("isolate_network", True)) and call.name not in NETWORK_TOOLS,
+                            plan_scope=self.session.id,
+                            read_only=(self.mode is Mode.PLAN or kind == tools.READ) and not unrestricted):
+                            if isinstance(item, ToolOutput):
+                                yield item
+                            else:
+                                result = item
+                    finally:
+                        checkpoints.after(self.checkpoint_scope, changed)
+                        if changed:
+                            from ..tools import lsp
+                            await lsp.note_changes(changed)
             is_error = False
         except asyncio.CancelledError:
             output.close()
@@ -1368,28 +1539,7 @@ class Agent:
             self._tool_cache[key] = (result, is_error, output.id, self._work_revision)
             if len(self._tool_cache) > 128:
                 self._tool_cache.pop(next(iter(self._tool_cache)))
-        vision_image = None
-        if call.name == "read_image" and not is_error:
-            try:
-                from .attachments import prepare_image
-                vision_image = prepare_image(
-                    self.sandbox, str(call.arguments.get("path") or ""))
-            except EireneError as exc:
-                result = f"{result}\nvision payload failed: {exc.user_message()}"
-                is_error = True
-        if (call.name == "read_attachment" and not is_error
-                and call.arguments.get("encoding", "auto") == "auto"):
-            try:
-                from .attachments import attachment_image
-                item = self.session.file_attachments[str(call.arguments.get("attachment_id", ""))]
-                vision_image = attachment_image(item)
-            except (EireneError, KeyError) as exc:
-                result = f"{result}\nvision payload failed: {exc}"
-                is_error = True
-        if vision_image and getattr(self.provider, "supports_images", lambda model: True)(self.model) is False:
-            result += f"\n{self.model} does not accept images; switch to an image-capable model with /model."
-            is_error = True
-            vision_image = None
+        vision_image, result, is_error = self._vision_payload(call, result, is_error)
         self.session.add_tool_result(call.id, call.name, result, is_error, seconds, output.id)
         completion = None
         if call.name == "poll_process" and not is_error:
@@ -1409,9 +1559,6 @@ class Agent:
             yield ToolFinished(completion.call_id or call.id, "run_command", completion.command,
                                result, completion.state != "succeeded", time.monotonic() - completion.started,
                                completion.artifact.id if completion.artifact else output.id)
-
-    async def _local_output_limit(self) -> int:
-        return await self._tool_output_limit()
 
     async def _tool_output_limit(self, share: int = 1) -> int:
         """Bound all observations by context left after instructions and reply."""
@@ -1716,13 +1863,3 @@ def _signature(calls: list[ToolCall]) -> str:
         return json.dumps(payload, sort_keys=True, default=str)
     except (TypeError, ValueError):
         return repr(payload)
-
-
-def _os_name() -> str:
-    system = platform.system()
-    return {"Darwin": "macOS", "Windows": "Windows", "Linux": "Linux"}.get(system, system)
-
-
-def _shell_name() -> str:
-    from .platforms import shell_name
-    return shell_name()

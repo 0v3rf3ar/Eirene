@@ -435,13 +435,6 @@ def command_timeout(command: str, fallback: float | None = None) -> float:
     return _clamp_timeout(fallback)
 
 
-def _clamp_stall(value: float | None, limit: float) -> float:
-    """Silence allowed before we call it stuck."""
-    if value is None or value <= 0:
-        return 0.0
-    return min(float(value), limit)
-
-
 class _Capture:
     """Bounded output buffer keeping head and tail."""
 
@@ -473,9 +466,31 @@ class _Capture:
         head = self.head.decode("utf-8", "replace")
         tail = self.tail.decode("utf-8", "replace")
         if not self.truncated:
-            return head + tail
+            return plain_clixml(head + tail)
         skipped = self.total - len(self.head) - len(self.tail)
-        return f"{head}\n… {skipped} bytes omitted …\n{tail}"
+        return plain_clixml(f"{head}\n… {skipped} bytes omitted …\n{tail}")
+
+
+_CLIXML = re.compile(r"#< CLIXML\s*<Objs\b.*?(?:</Objs>|\Z)", re.DOTALL)
+_CLIXML_TEXT = re.compile(r'<S S="(?:Error|Warning|warning|error)">(.*?)</S>', re.DOTALL)
+
+
+def plain_clixml(text: str) -> str:
+    """PowerShell's serialized error stream as the plain message it wraps.
+
+    A script PowerShell cannot even parse fails before any of our own error handling runs,
+    and Windows PowerShell then writes the error as CLIXML. Nobody should have to read that.
+    """
+    if "#< CLIXML" not in text:
+        return text
+
+    def unwrap(match: re.Match) -> str:
+        import html
+        parts = _CLIXML_TEXT.findall(match.group(0))
+        message = html.unescape("".join(parts))
+        message = re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), message)
+        return message.replace("\r\n", "\n").strip() + "\n"
+    return _CLIXML.sub(unwrap, text)
 
 
 async def run(command: str, cwd: Path, *, timeout: float | None = None,
@@ -649,8 +664,3 @@ def posix_argv(command: str, selected: str = "auto") -> list[str]:
     if selected != "sh" and (bash := shutil.which("bash")):
         return [bash, "--noprofile", "--norc", "-o", "pipefail", "-c", command]
     return [shutil.which("sh") or "/bin/sh", "-c", command]
-
-
-def _has(name: str) -> bool:
-    from shutil import which
-    return which(name) is not None

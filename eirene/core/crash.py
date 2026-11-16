@@ -61,7 +61,7 @@ def record(error: BaseException, *, where: str, fatal: bool = False,
         if logger.handlers:
             logger.error("ui.error", exc_info=(type(error), error, error.__traceback__),
                          extra={"where": where, "fatal": fatal, "error": summary(error)})
-    except Exception:  # noqa: BLE001 - logging must not take the app down
+    except Exception:  # noqa: BLE001, S110 - logging must not take the app down
         pass
     try:
         return _write(error, where=where, fatal=fatal, context=context or {})
@@ -69,7 +69,7 @@ def record(error: BaseException, *, where: str, fatal: bool = False,
         try:
             if logger.handlers:
                 logger.warning("crash.report_failed", extra={"reason": repr(exc)})
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110 - nowhere left to report it
             pass
         return None
 

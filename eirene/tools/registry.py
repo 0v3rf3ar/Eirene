@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 import os
 import re
@@ -11,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from ..core.errors import SandboxError, ToolError
+from ..core.errors import EireneError, SandboxError, ToolError
 from . import browser, files, language, shell, processes, native
 from ..core import project as project_ops
 from ..core import skills as skill_ops
@@ -35,6 +34,9 @@ class Tool:
     description: str
     schema: dict[str, Any]
     icon: str = ""
+    # Still runs when called, but is no longer offered to models: an older name for
+    # something another tool now does. Saved sessions, routines and plugins keep working.
+    hidden: bool = False
 
 
 TOOLS: list[Tool] = [
@@ -215,9 +217,12 @@ TOOLS: list[Tool] = [
                  "refresh": {"type": "boolean"},
              },
          }),
-    Tool("search_text", READ, "Search project text with a regular expression.", {
+    Tool("search_text", READ,
+         "Search project text with a regular expression. kind=symbol finds where an exact "
+         "name is defined; kind=references finds whole-identifier uses of it.", {
         "type": "object", "properties": {
-            "pattern": {"type": "string"},
+            "pattern": {"type": "string", "description": "Regex, or the exact name for kind=symbol/references."},
+            "kind": {"type": "string", "enum": ["text", "symbol", "references"]},
             "path": {"type": "string", "description": "Directory to search from."},
             "glob": {"type": "string", "description": "Optional file glob such as '*.py'."},
             "limit": {"type": "integer", "description": "Maximum matches, up to 500."},
@@ -238,15 +243,27 @@ TOOLS: list[Tool] = [
              }, "required": ["symbol"],
          }),
     Tool("language_diagnostics", READ,
-         "Run the installed parser/compiler's fast syntax diagnostics for one source file.", {
+         "Errors and warnings for one source file, from the installed language server when "
+         "there is one, otherwise the parser/compiler's fast syntax check.", {
              "type": "object", "properties": {
                  "path": {"type": "string"},
                  "timeout": {"type": "integer"},
              }, "required": ["path"],
          }),
+    Tool("symbol_info", READ,
+         "Ask the language server for a name's type or signature, documentation and definition. "
+         "path and line of a use give an exact answer; a name alone is looked up by its definition.", {
+             "type": "object", "properties": {
+                 "name": {"type": "string"},
+                 "path": {"type": "string", "description": "File where the name is used."},
+                 "line": {"type": "integer", "description": "Line of that use, from 1."},
+             }, "required": ["name"],
+         }),
     Tool("browser_inspect", EXEC,
          "Render a URL with headless Chromium and return the post-JavaScript DOM. "
-         "Use for frontend inspection, browser-only pages, and web research.", {
+         "Use for frontend inspection, pages that need JavaScript, and research when "
+         "repository evidence is insufficient. Follow only relevant links from the "
+         "rendered DOM and do not revisit unchanged pages.", {
              "type": "object", "properties": {
                  "url": {"type": "string"},
                  "timeout": {"type": "integer", "description": "Seconds, default 30."},
@@ -279,8 +296,9 @@ TOOLS: list[Tool] = [
              }, "required": ["query"],
          }),
     Tool("web_fetch", READ,
-         "Read compact text from one web-search result URL. Fetch only the most "
-         "relevant source and cite its URL in the answer.", {
+         "Read compact text from one web-search result URL, for ordinary readable pages. "
+         "Fetch only the most relevant source and cite its URL in the answer. Snippets "
+         "are not full-page evidence.", {
              "type": "object", "properties": {
                  "url": {"type": "string"},
                  "timeout": {"type": "integer", "description": "Seconds, default 20."},
@@ -296,7 +314,8 @@ TOOLS: list[Tool] = [
              }, "required": ["url", "path"],
          }),
     Tool("http_request", EXEC,
-         "Send an explicit bounded HTTP request when the user asks to call an endpoint.", {
+         "Send an explicit bounded HTTP request, only to an endpoint the user asked to "
+         "call or one a development task needs tested.", {
              "type": "object", "properties": {
                  "method": {"type": "string"}, "url": {"type": "string"},
                  "headers": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -308,6 +327,30 @@ TOOLS: list[Tool] = [
              "type": "object", "properties": {"name": {"type": "string"}},
              "required": ["name"],
          }),
+    Tool("plan", READ,
+         "Keep the durable session plan. action=set creates or replaces it (objective, steps); "
+         "action=status changes one step (index from 1, status); action=clear removes it.", {
+        "type": "object", "properties": {
+            "action": {"type": "string", "enum": ["set", "status", "clear"]},
+            "objective": {"type": "string"},
+            "steps": {"type": "array", "items": {"type": "object", "properties": {
+                "text": {"type": "string"},
+                "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]},
+                "verification": {"type": "string"}}, "required": ["text"]}},
+            "notes": {"type": "string"},
+            "index": {"type": "integer"},
+            "status": {"type": "string", "enum": ["pending", "in_progress", "completed", "blocked"]},
+        }, "required": ["action"],
+    }),
+    Tool("remember", WRITE,
+         "Keep one short fact about this project for future sessions: a working command, a "
+         "convention, a decision the user made. Never progress, secrets, or what the repository "
+         "already says. Later sessions see it; this one does not.", {
+        "type": "object", "properties": {
+            "fact": {"type": "string"},
+            "replaces": {"type": "integer", "description": "Number of the note this supersedes."},
+        }, "required": ["fact"],
+    }),
     Tool("plan_show", READ, "Show the durable plan for this session.", {
         "type": "object", "properties": {},
     }),
@@ -334,6 +377,9 @@ TOOLS: list[Tool] = [
 ]
 
 BY_NAME = {tool.name: tool for tool in TOOLS}
+# Older names, replaced by `plan` and by search_text's kind.
+for _name in ("plan_show", "plan_update", "plan_set_status", "plan_clear", "find_symbol", "find_references"):
+    BY_NAME[_name].hidden = True
 
 for _name in ("run_command", "start_process"):
     BY_NAME[_name].schema["properties"].update({
@@ -382,12 +428,13 @@ BY_NAME["glob"].schema["properties"]["query"] = {"type": "string", "description"
 def specs(include_exec: bool = True) -> list[dict[str, Any]]:
     """Schemas in provider-neutral form."""
     return [{"name": t.name, "description": t.description, "parameters": t.schema}
-            for t in TOOLS if include_exec or t.kind != EXEC]
+            for t in TOOLS if not t.hidden and (include_exec or t.kind != EXEC)]
 
 
 # Coarse capability groups used to limit scheduled runs. Anything not named
 # here only reads (files, plans, skills, process output, attachments).
 TOOL_GROUP = {
+    "remember": "edit",
     "write_file": "edit", "edit_file": "edit", "edit_files": "edit", "browser_screenshot": "web",
     "run_command": "commands", "start_process": "commands", "stop_process": "commands",
     "request_full_access": "commands",
@@ -465,6 +512,8 @@ def describe(name: str, args: dict[str, Any], box: Sandbox) -> str:
         return str(args.get("reason", "")).strip() or "temporary full access"
     if name == "web_search":
         return str(args.get("query", "")).strip() or "(empty search)"
+    if name == "remember":
+        return " ".join(str(args.get("fact", "")).split()) or "(empty note)"
     if name in {"web_fetch", "browser_inspect", "browser_interact"}:
         return str(args.get("url", "")).strip() or "(empty URL)"
     if name == "browser_screenshot":
@@ -490,6 +539,9 @@ def describe(name: str, args: dict[str, Any], box: Sandbox) -> str:
         if not shown:
             return name
         return ", ".join(shown[:3]) + (f" +{len(shown) - 3} more" if len(shown) > 3 else "")
+    if name == "plan":
+        return {"set": "set the plan", "status": f"step {args.get('index', '?')}: {args.get('status', '')}",
+                "clear": "clear the plan"}.get(str(args.get("action", "")), name)
     path = str(args.get("path", "") or args.get("pattern", ""))
     if name == "glob":
         where = args.get("path") or "."
@@ -500,6 +552,51 @@ def describe(name: str, args: dict[str, Any], box: Sandbox) -> str:
         return box.relative(box.resolve(path))
     except SandboxError:
         return path
+
+
+@dataclass
+class Call:
+    """One tool call with everything a handler may need from the agent."""
+
+    name: str
+    args: dict[str, Any]
+    box: Sandbox
+    timeout: float | None = None
+    max_bytes: int = 200_000
+    on_output: Callable[[str], None] | None = None
+    isolation: str = "none"
+    isolate_network: bool = False
+    plan_scope: str | None = None
+    read_only: bool = False
+    search_service: Any = None
+    call_id: str = ""
+    config: Any = None
+    file_attachments: dict[str, dict] | None = None
+    expected_file: Any = None
+
+    def text(self, key: str) -> str:
+        return _text(self.args, key)
+
+    def number(self, key: str, fallback: float | None) -> float | None:
+        return _number(self.args.get(key), fallback)
+
+
+# Tool name -> the function that runs it. A handler may be sync or async. Tools the agent runs
+# itself (AGENT_TOOLS) have none: they need the conversation, not just a sandbox.
+HANDLERS: dict[str, Callable[[Call], Any]] = {}
+AGENT_TOOLS = frozenset({"delegate_tasks"})
+
+
+def handles(*names: str):
+    def register(function):
+        for name in names:
+            if name not in BY_NAME:
+                raise RuntimeError(f"handler for a tool that is not declared: {name}")
+            if name in HANDLERS:
+                raise RuntimeError(f"two handlers for {name}")
+            HANDLERS[name] = function
+        return function
+    return register
 
 
 async def execute(name: str, args: dict[str, Any], box: Sandbox, *,
@@ -515,222 +612,402 @@ async def execute(name: str, args: dict[str, Any], box: Sandbox, *,
         raise ToolError(f"unknown tool '{name}'")
     if not isinstance(args, dict):
         raise ToolError("arguments must be an object")
-
-    if name == "read_attachment":
-        from ..core.attachments import read_attachment
-        attachment_id = _text(args, "attachment_id")
-        item = (file_attachments or {}).get(attachment_id)
-        if item is None:
-            raise ToolError("attachment is not available in this conversation")
-        return read_attachment(item, int(args.get("offset", 0)), int(args.get("limit", 4096)),
-                               encoding=str(args.get("encoding", "auto")), max_chars=max_bytes)
-
-    if name == "ask_user":
-        return str(args.get("question", "")).strip() or "a question"
-    if name == "request_full_access":
-        _text(args, "reason")
-        if not box.full_access:
-            raise ToolError("full access has not been approved")
-        return "Full host access approved until this response finishes. Continue the authorized task; OS privileges still apply."
-    if name == "read_output":
-        from ..core import artifacts
-        try:
-            return artifacts.read_page(_text(args, "artifact_id"), int(args.get("offset", 0)),
-                                       int(args.get("limit", 4096)), max_chars=max_bytes)
-        except (ValueError, OSError) as exc:
-            raise ToolError(f"cannot read output: {exc}") from exc
-
-    if name in {"run_command", "start_process"}:
-        command = _text(args, "command").strip()
-        cwd = box.resolve(str(args.get("cwd") or "."), write=True)
-        if not cwd.is_dir():
-            raise ToolError("cwd must be an existing directory")
-        options = dict(owner=plan_scope or "", call_id=call_id, sandbox_root=box.root, powershell=bool(args.get("powershell")),
-            shell_name=str(args.get("shell") or "auto"), pty=bool(args.get("pty")),
-            isolation=isolation, isolate_network=isolate_network and not args.get("network_access", False),
-            read_paths=[*args.get("read_paths", []), *skill_mounts(command)],
-            write_paths=args.get("write_paths", []))
-        if name == "start_process":
-            return await processes.start(command, cwd,
-                auto_stop=float(_number(args.get("auto_stop"), 0) or 0), **options)
-        execution = str(args.get("execution") or "auto")
-        if execution not in {"auto", "background"}:
-            raise ToolError("execution must be auto or background")
-        result = await shell.run(command, cwd,
-            timeout=_number(args.get("timeout"), None), max_bytes=max_bytes,
-            on_output=on_output, input_text=args.get("stdin"), yield_after=1,
-            # A skill's script is usually a quick step in its instructions; give it the
-            # short wait so its result comes back instead of "still running".
-            wait_when_new=bool(skill_mounts(command)),
-            execution=execution, read_only=read_only, default_timeout=timeout, **options)
-        if result.refused or (not result.ok and not result.process_id):
-            raise ToolError(result.summary())
-        return result.summary()
-    if name == "poll_process":
-        return await processes.poll(_text(args, "process_id"),
-                                    all_output=bool(args.get("all_output")), wait=bool(args.get("wait")))
-    if name == "list_processes":
-        return processes.listing()
-    if name == "stop_process":
-        return await processes.stop(_text(args, "process_id"))
-    if name == "project_info":
-        profile = project_ops.discover(box.root, refresh=bool(args.get("refresh")))
-        token = native.POLICY.set(dict(isolation=isolation, isolate_network=True, read_only=isolation != "none"))
-        try:
-            paths, partial, note = await native.inventory(box)
-        finally:
-            native.POLICY.reset(token)
-        from collections import Counter
-        counts = Counter(project_ops.EXTENSIONS[p.suffix.lower()] for p in paths if p.suffix.lower() in project_ops.EXTENSIONS)
-        profile.languages = [lang for lang, _ in counts.most_common(6)]
-        profile.file_count = len(paths)
-        return profile.prompt_block() + ("\nPartial inventory; narrow discovery." if partial else "") + ("\n"+note if note else "")
-    if name in {"read_file", "list_dir", "glob", "search_text", "find_symbol", "find_references"}:
-        token = native.POLICY.set(dict(isolation=isolation, isolate_network=True, read_only=isolation != "none"))
-        try:
-            if name == "read_file":
-                path = _text(args, "path")
-                scoped = project_ops.scoped_instructions(box.root, box.resolve(path))
-                body = await native.read_file(box, path,
-                    int(_number(args.get("offset"), 0) or 0), int(_number(args.get("limit"), 0) or 0),
-                    max_chars=max(0, min(24000, max_bytes) - len(scoped) - 2),
-                    tail=bool(args.get("tail")), pattern=str(args.get("pattern") or ""),
-                    context=int(_number(args.get("context"), 2)), byte_offset=args.get("byte_offset"))
-                return body + ("\n\n" + scoped if scoped else "")
-            if name == "list_dir":
-                return await native.list_dir(box, str(args.get("path") or "."))
-            if name == "glob":
-                return await native.glob_files(box, _text(args, "pattern"), str(args.get("path") or "."),
-                    hidden=bool(args.get("hidden")), ignored=bool(args.get("ignored")), query=str(args.get("query") or ""))
-            path = str(args.get("path") or ".")
-            limit = int(_number(args.get("limit"), 100) or 100)
-            if name == "find_references":
-                return await native.references(box, _text(args,"symbol"), path, limit=limit)
-            if name == "find_symbol":
-                return await native.find_symbol(box, _text(args, "name"), path, limit)
-            options = {key: args[key] for key in ("literal", "case_sensitive", "whole_word", "patterns", "output", "context", "hidden", "ignored", "exclude") if key in args}
-            return await native.search_text(box, _text(args, "pattern"), path,
-                str(args.get("glob") or ""), limit, **options)
-        finally:
-            native.POLICY.reset(token)
-    if name == "language_diagnostics":
-        return await language.diagnostics(
-            box, _text(args, "path"),
-            float(_number(args.get("timeout"), 30) or 30),
-            isolation=isolation, isolate_network=isolate_network,
-            read_only=read_only)
-    if name == "browser_inspect":
-        if isolate_network:
-            raise ToolError("browser access is disabled by isolate_network")
-        return await browser.inspect(_text(args, "url"),
-                                     timeout=float(_number(args.get("timeout"), 30) or 30))
-    if name == "browser_interact":
-        if isolate_network:
-            raise ToolError("browser access is disabled by isolate_network")
-        actions = args.get("actions")
-        if not isinstance(actions, list):
-            raise ToolError("actions must be an array")
-        return await browser.interact(
-            _text(args, "url"), actions,
-            timeout=float(_number(args.get("timeout"), 30) or 30))
-    if name == "web_search":
-        if isolate_network:
-            raise ToolError("web search is disabled by isolate_network")
-        search = search_service.search if search_service is not None else browser.search
-        return await search(
-            _text(args, "query"), limit=int(_number(args.get("limit"), 5) or 5))
-    if name == "web_fetch":
-        if isolate_network:
-            raise ToolError("web access is disabled by isolate_network")
-        fetch = search_service.fetch if search_service is not None else browser.fetch_text
-        return await fetch(
-            _text(args, "url"),
-            timeout=float(_number(args.get("timeout"), 20) or 20))
-    if name == "browser_screenshot":
-        if isolate_network:
-            raise ToolError("browser access is disabled by isolate_network")
-        return await browser.screenshot(
-            box, _text(args, "url"), _text(args, "path"),
-            width=int(_number(args.get("width"), 1440) or 1440),
-            height=int(_number(args.get("height"), 900) or 900),
-            timeout=float(_number(args.get("timeout"), 30) or 30))
-    if name == "http_request":
-        if isolate_network:
-            raise ToolError("HTTP access is disabled by isolate_network")
-        raw_headers = args.get("headers") or {}
-        if not isinstance(raw_headers, dict):
-            raise ToolError("headers must be an object")
-        return await browser.request(
-            _text(args, "method"), _text(args, "url"), headers=raw_headers,
-            body=str(args.get("body") or ""),
-            timeout=float(_number(args.get("timeout"), 30) or 30))
-    if name == "load_plugin_resource":
-        from ..core.config import Config
-        from ..core.plugin_resources import read_resource
-        return await read_resource(_text(args, "plugin"), _text(args, "path"), config or Config.load(),
-            offset=max(0, int(args.get("offset", 0))), limit=max(1, min(int(args.get("limit", 100)), 500)),
-            max_chars=min(max_bytes, 24000))
-    if name == "load_skill":
-        wanted = _text(args, "name")
-        skill = skill_ops.find(skill_ops.discover(), wanted)
-        if skill is None:
-            raise ToolError(f"no skill '{wanted}'")
-        body = skill_ops.load(skill)
-        return (f"# Skill: {skill.title}\nSkill directory: {skill.path.parent}\n"
-                f"{skill_ops.supporting_files(skill)}{body}" if body else "skill is empty")
-    if name == "plan_show":
-        return plan_ops.load(box.root, plan_scope).render()
-    if name == "plan_update":
-        raw_steps = args.get("steps")
-        if not isinstance(raw_steps, list):
-            raise ToolError("steps must be an array")
-        return plan_ops.update(box.root, str(args.get("objective") or ""), raw_steps,
-                               str(args.get("notes") or ""), plan_scope)
-    if name == "plan_set_status":
-        return plan_ops.set_status(box.root, int(_number(args.get("index"), 0) or 0),
-                                   _text(args, "status"), plan_scope)
-    if name == "plan_clear":
-        return plan_ops.clear(box.root, plan_scope)
-
-    return _run_file_tool(name, args, box, max_chars=min(24000, max_bytes), expected_file=expected_file)
+    handler = HANDLERS.get(name)
+    if handler is None:
+        raise ToolError(f"unknown tool '{name}'")
+    result = handler(Call(name, args, box, timeout, max_bytes, on_output, isolation, isolate_network,
+                          plan_scope, read_only, search_service, call_id, config, file_attachments,
+                          expected_file))
+    return await result if hasattr(result, "__await__") else result
 
 
-def _run_file_tool(name: str, args: dict[str, Any], box: Sandbox, *, max_chars: int = 24000,
-                   expected_file: files.FileVersion | None = None) -> str:
-    if name == "read_file":
-        scoped = project_ops.scoped_instructions(box.root, box.resolve(_text(args, "path")))
-        allowance = max(0, max_chars - len(scoped) - (2 if scoped else 0))
-        body = files.read_file(box, _text(args, "path"),
-                               int(_number(args.get("offset"), 0) or 0),
-                               int(_number(args.get("limit"), 0) or 0),
-                               max_chars=allowance, tail=bool(args.get("tail")),
-                               pattern=str(args.get("pattern") or ""),
-                               context=int(_number(args.get("context"), 2)),
-                               byte_offset=args.get("byte_offset"))
-        return body + ("\n\n" + scoped if scoped else "")
-    if name == "read_image":
-        from ..core.attachments import prepare_image
-        prepare_image(box, _text(args, "path"))
-        return f"loaded {box.relative(box.resolve(_text(args, 'path')))} for vision"
-    if name == "write_file":
-        content = args.get("content")
-        if content is None:
-            raise ToolError("content is required")
-        return files.write_file(box, _text(args, "path"), str(content), expected=expected_file)
-    if name == "edit_file":
-        if not isinstance(args.get("old_string"), str) or not isinstance(args.get("new_string"), str):
-            raise ToolError("old_string and new_string must be strings; use an empty new_string to delete text")
-        return files.edit_file(box, _text(args, "path"), str(args.get("old_string", "")),
-                               str(args.get("new_string", "")),
-                               args.get("replace_all", False), expected=expected_file)
-    if name == "edit_files":
-        return files.edit_files(box, args.get("edits"),
-                                expected=expected_file if isinstance(expected_file, dict) else None)
-    if name == "list_dir":
-        return files.list_dir(box, str(args.get("path") or "."))
-    if name == "glob":
-        return files.glob_files(box, _text(args, "pattern"), str(args.get("path") or "."))
-    raise ToolError(f"unknown tool '{name}'")
+@handles("read_attachment")
+def _read_attachment(call: Call) -> str:
+    from ..core.attachments import read_attachment
+    item = (call.file_attachments or {}).get(call.text("attachment_id"))
+    if item is None:
+        raise ToolError("attachment is not available in this conversation")
+    return read_attachment(item, int(call.args.get("offset", 0)), int(call.args.get("limit", 4096)),
+                           encoding=str(call.args.get("encoding", "auto")), max_chars=call.max_bytes)
+
+
+@handles("ask_user")
+def _ask_user(call: Call) -> str:
+    return str(call.args.get("question", "")).strip() or "a question"
+
+
+@handles("request_full_access")
+def _request_full_access(call: Call) -> str:
+    call.text("reason")
+    if not call.box.full_access:
+        raise ToolError("full access has not been approved")
+    return "Full host access approved until this response finishes. Continue the authorized task; OS privileges still apply."
+
+
+@handles("read_output")
+def _read_output(call: Call) -> str:
+    from ..core import artifacts
+    try:
+        return artifacts.read_page(call.text("artifact_id"), int(call.args.get("offset", 0)),
+                                   int(call.args.get("limit", 4096)), max_chars=call.max_bytes)
+    except (ValueError, OSError) as exc:
+        raise ToolError(f"cannot read output: {exc}") from exc
+
+
+@handles("run_command", "start_process")
+async def _command(call: Call) -> str:
+    args, box = call.args, call.box
+    command = call.text("command").strip()
+    cwd = box.resolve(str(args.get("cwd") or "."), write=True)
+    if not cwd.is_dir():
+        raise ToolError("cwd must be an existing directory")
+    options = dict(owner=call.plan_scope or "", call_id=call.call_id, sandbox_root=box.root, powershell=bool(args.get("powershell")),
+        shell_name=str(args.get("shell") or "auto"), pty=bool(args.get("pty")),
+        isolation=call.isolation, isolate_network=call.isolate_network and not args.get("network_access", False),
+        read_paths=[*args.get("read_paths", []), *skill_mounts(command)],
+        write_paths=args.get("write_paths", []))
+    if call.name == "start_process":
+        return await processes.start(command, cwd,
+            auto_stop=float(call.number("auto_stop", 0) or 0), **options)
+    execution = str(args.get("execution") or "auto")
+    if execution not in {"auto", "background"}:
+        raise ToolError("execution must be auto or background")
+    result = await shell.run(command, cwd,
+        timeout=call.number("timeout", None), max_bytes=call.max_bytes,
+        on_output=call.on_output, input_text=args.get("stdin"), yield_after=1,
+        # A skill's script is usually a quick step in its instructions; give it the
+        # short wait so its result comes back instead of "still running".
+        wait_when_new=bool(skill_mounts(command)),
+        execution=execution, read_only=call.read_only, default_timeout=call.timeout, **options)
+    if result.refused or (not result.ok and not result.process_id):
+        raise ToolError(result.summary())
+    return result.summary()
+
+
+@handles("poll_process")
+async def _poll_process(call: Call) -> str:
+    return await processes.poll(call.text("process_id"),
+                                all_output=bool(call.args.get("all_output")), wait=bool(call.args.get("wait")))
+
+
+@handles("list_processes")
+def _list_processes(call: Call) -> str:
+    return processes.listing()
+
+
+@handles("stop_process")
+async def _stop_process(call: Call) -> str:
+    return await processes.stop(call.text("process_id"))
+
+
+def _native_policy(call: Call):
+    """Native reads run under the command sandbox, read-only whenever there is one."""
+    return native.POLICY.set(dict(isolation=call.isolation, isolate_network=True,
+                                  read_only=call.isolation != "none"))
+
+
+@handles("project_info")
+async def _project_info(call: Call) -> str:
+    box = call.box
+    profile = project_ops.discover(box.root, refresh=bool(call.args.get("refresh")))
+    token = _native_policy(call)
+    try:
+        paths, partial, note = await native.inventory(box)
+    finally:
+        native.POLICY.reset(token)
+    from collections import Counter
+    counts = Counter(project_ops.EXTENSIONS[p.suffix.lower()] for p in paths if p.suffix.lower() in project_ops.EXTENSIONS)
+    profile.languages = [lang for lang, _ in counts.most_common(6)]
+    profile.file_count = len(paths)
+    return profile.prompt_block() + ("\nPartial inventory; narrow discovery." if partial else "") + ("\n"+note if note else "")
+
+
+@handles("read_file", "list_dir", "glob", "search_text", "find_symbol", "find_references")
+async def _native_read(call: Call) -> str:
+    name, args, box = call.name, call.args, call.box
+    token = _native_policy(call)
+    try:
+        if name == "read_file":
+            path = call.text("path")
+            scoped = project_ops.scoped_instructions(box.root, box.resolve(path))
+            body = await native.read_file(box, path,
+                int(call.number("offset", 0) or 0), int(call.number("limit", 0) or 0),
+                max_chars=max(0, min(24000, call.max_bytes) - len(scoped) - 2),
+                tail=bool(args.get("tail")), pattern=str(args.get("pattern") or ""),
+                context=int(call.number("context", 2)), byte_offset=args.get("byte_offset"))
+            return body + ("\n\n" + scoped if scoped else "")
+        if name == "list_dir":
+            return await native.list_dir(box, str(args.get("path") or "."))
+        if name == "glob":
+            return await native.glob_files(box, call.text("pattern"), str(args.get("path") or "."),
+                hidden=bool(args.get("hidden")), ignored=bool(args.get("ignored")), query=str(args.get("query") or ""))
+        path = str(args.get("path") or ".")
+        limit = int(call.number("limit", 100) or 100)
+        if name == "find_references":
+            return await native.references(box, call.text("symbol"), path, limit=limit)
+        if name == "find_symbol":
+            return await native.find_symbol(box, call.text("name"), path, limit)
+        kind = str(args.get("kind") or "text")
+        if kind == "references":
+            return (await _semantic_references(call, call.text("pattern"), path, limit)
+                    or await native.references(box, call.text("pattern"), path, limit=limit))
+        if kind == "symbol":
+            return await native.find_symbol(box, call.text("pattern"), path, limit)
+        if kind != "text":
+            raise ToolError("kind must be text, symbol or references")
+        options = {key: args[key] for key in ("literal", "case_sensitive", "whole_word", "patterns", "output", "context", "hidden", "ignored", "exclude") if key in args}
+        return await native.search_text(box, call.text("pattern"), path,
+            str(args.get("glob") or ""), limit, **options)
+    finally:
+        native.POLICY.reset(token)
+
+
+def _lsp_policy(call: Call):
+    from . import lsp
+    return lsp.Policy(call.isolation)
+
+
+async def _definitions(call: Call, name: str, path: str = ".") -> list[tuple[Path, int]]:
+    """Where text search says a name is defined: the starting points for a language server."""
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", name):
+        return []
+    found = []
+    for row in (await native.find_symbol(call.box, name, path, 20)).splitlines():
+        match = re.match(r"(.+?):(\d+):", row)
+        if match:
+            try:
+                found.append((call.box.resolve(match.group(1)), int(match.group(2))))
+            except SandboxError:
+                continue
+    return found
+
+
+async def _semantic_references(call: Call, name: str, path: str, limit: int) -> str | None:
+    """References from a language server, or None so the caller uses text search."""
+    from . import lsp
+    try:
+        # Look for the definition everywhere: the path only narrows which uses are wanted.
+        definitions = await _definitions(call, name)
+        if not definitions or not any(lsp.find(call.box.root, where.suffix) for where, _ in definitions):
+            return None
+        found = await lsp.references(call.box, name, definitions, policy=_lsp_policy(call), limit=10_000)
+    except ToolError:
+        return None
+    if found is None or path in ("", "."):
+        return _limit_rows(found, limit) if found else None
+    prefix = call.box.relative(call.box.resolve(path)).replace(os.sep, "/").rstrip("/")
+    rows = found.splitlines()
+    kept = [row for row in rows[:-1] if row.startswith(("# ", prefix + "/", prefix + ":"))]
+    kept = [row for index, row in enumerate(kept)
+            if not row.startswith("# ") or (index + 1 < len(kept) and not kept[index + 1].startswith("# "))]
+    return _limit_rows("\n".join([*kept, rows[-1]]), limit) if kept else None
+
+
+def _limit_rows(text: str, limit: int) -> str:
+    rows = text.splitlines()
+    body, engine = rows[:-1], rows[-1]
+    if len(body) <= limit:
+        return text
+    return "\n".join([*body[:limit], f"({len(body) - limit} more not shown; narrow path or raise limit)", engine])
+
+
+@handles("symbol_info")
+async def _symbol_info(call: Call) -> str:
+    from . import lsp
+    name = call.text("name")
+    token = _native_policy(call)
+    try:
+        if call.args.get("path") and call.args.get("line") is not None:
+            places = [(call.box.resolve(call.text("path")), int(call.number("line", 0) or 0))]
+        else:
+            places = await _definitions(call, name, str(call.args.get("path") or "."))
+        if not places:
+            raise ToolError(f"no definition of {name} found; give path and line of a place it is used")
+        problem: ToolError | None = None
+        for where, line in places[:3]:
+            try:
+                return await lsp.info(call.box, name, where, line, policy=_lsp_policy(call))
+            except ToolError as exc:
+                problem = exc
+        raise ToolError((problem.user_message() if problem else "no answer")
+                        + "; use search_text kind=symbol and read_file instead")
+    finally:
+        native.POLICY.reset(token)
+
+
+@handles("language_diagnostics")
+async def _language_diagnostics(call: Call) -> str:
+    return await language.diagnostics(
+        call.box, call.text("path"), float(call.number("timeout", 30) or 30),
+        isolation=call.isolation, isolate_network=call.isolate_network, read_only=call.read_only)
+
+
+def _needs_network(call: Call, what: str) -> None:
+    if call.isolate_network:
+        raise ToolError(f"{what} is disabled by isolate_network")
+
+
+@handles("browser_inspect")
+async def _browser_inspect(call: Call) -> str:
+    _needs_network(call, "browser access")
+    return await browser.inspect(call.text("url"), timeout=float(call.number("timeout", 30) or 30))
+
+
+@handles("browser_interact")
+async def _browser_interact(call: Call) -> str:
+    _needs_network(call, "browser access")
+    actions = call.args.get("actions")
+    if not isinstance(actions, list):
+        raise ToolError("actions must be an array")
+    return await browser.interact(call.text("url"), actions,
+                                  timeout=float(call.number("timeout", 30) or 30))
+
+
+@handles("web_search")
+async def _web_search(call: Call) -> str:
+    _needs_network(call, "web search")
+    search = call.search_service.search if call.search_service is not None else browser.search
+    return await search(call.text("query"), limit=int(call.number("limit", 5) or 5))
+
+
+@handles("web_fetch")
+async def _web_fetch(call: Call) -> str:
+    _needs_network(call, "web access")
+    fetch = call.search_service.fetch if call.search_service is not None else browser.fetch_text
+    return await fetch(call.text("url"), timeout=float(call.number("timeout", 20) or 20))
+
+
+@handles("browser_screenshot")
+async def _browser_screenshot(call: Call) -> str:
+    _needs_network(call, "browser access")
+    return await browser.screenshot(
+        call.box, call.text("url"), call.text("path"),
+        width=int(call.number("width", 1440) or 1440),
+        height=int(call.number("height", 900) or 900),
+        timeout=float(call.number("timeout", 30) or 30))
+
+
+@handles("http_request")
+async def _http_request(call: Call) -> str:
+    _needs_network(call, "HTTP access")
+    raw_headers = call.args.get("headers") or {}
+    if not isinstance(raw_headers, dict):
+        raise ToolError("headers must be an object")
+    return await browser.request(
+        call.text("method"), call.text("url"), headers=raw_headers,
+        body=str(call.args.get("body") or ""),
+        timeout=float(call.number("timeout", 30) or 30))
+
+
+@handles("load_plugin_resource")
+async def _load_plugin_resource(call: Call) -> str:
+    from ..core.config import Config
+    from ..core.plugin_resources import read_resource
+    args = call.args
+    return await read_resource(call.text("plugin"), call.text("path"), call.config or Config.load(),
+        offset=max(0, int(args.get("offset", 0))), limit=max(1, min(int(args.get("limit", 100)), 500)),
+        max_chars=min(call.max_bytes, 24000))
+
+
+@handles("load_skill")
+def _load_skill(call: Call) -> str:
+    wanted = call.text("name")
+    skill = skill_ops.find(skill_ops.discover(), wanted)
+    if skill is None:
+        raise ToolError(f"no skill '{wanted}'")
+    body = skill_ops.load(skill)
+    return (f"# Skill: {skill.title}\nSkill directory: {skill.path.parent}\n"
+            f"{skill_ops.supporting_files(skill)}{body}" if body else "skill is empty")
+
+
+@handles("plan")
+def _plan(call: Call) -> str:
+    action = call.text("action")
+    if action == "set":
+        if "objective" not in call.args:
+            raise ToolError("plan: objective is required for action=set")
+        return _plan_update(call)
+    if action == "status":
+        for key in ("index", "status"):
+            if key not in call.args:
+                raise ToolError(f"plan: {key} is required for action=status")
+        return _plan_set_status(call)
+    if action == "clear":
+        return _plan_clear(call)
+    raise ToolError("plan: action must be set, status or clear")
+
+
+@handles("remember")
+def _remember(call: Call) -> str:
+    from ..core import memory
+    replaces = call.args.get("replaces")
+    if replaces is not None and (isinstance(replaces, bool) or not isinstance(replaces, int)):
+        raise ToolError("replaces must be the number of an existing note")
+    note = memory.add(call.box.root, call.text("fact"), replaces=replaces)
+    return (f"kept as note {note.id}" + (f", replacing note {replaces}" if replaces is not None else "")
+            + "; sessions started in this project from now on will see it")
+
+
+@handles("plan_show")
+def _plan_show(call: Call) -> str:
+    return plan_ops.load(call.box.root, call.plan_scope).render()
+
+
+@handles("plan_update")
+def _plan_update(call: Call) -> str:
+    raw_steps = call.args.get("steps")
+    if not isinstance(raw_steps, list):
+        raise ToolError("steps must be an array")
+    return plan_ops.update(call.box.root, str(call.args.get("objective") or ""), raw_steps,
+                           str(call.args.get("notes") or ""), call.plan_scope)
+
+
+@handles("plan_set_status")
+def _plan_set_status(call: Call) -> str:
+    return plan_ops.set_status(call.box.root, int(call.number("index", 0) or 0),
+                               call.text("status"), call.plan_scope)
+
+
+@handles("plan_clear")
+def _plan_clear(call: Call) -> str:
+    return plan_ops.clear(call.box.root, call.plan_scope)
+
+
+@handles("read_image")
+def _read_image(call: Call) -> str:
+    from ..core.attachments import prepare_image
+    prepare_image(call.box, call.text("path"))
+    return f"loaded {call.box.relative(call.box.resolve(call.text('path')))} for vision"
+
+
+@handles("write_file")
+def _write_file(call: Call) -> str:
+    content = call.args.get("content")
+    if content is None:
+        raise ToolError("content is required")
+    return files.write_file(call.box, call.text("path"), str(content), expected=call.expected_file)
+
+
+@handles("edit_file")
+def _edit_file(call: Call) -> str:
+    args = call.args
+    if not isinstance(args.get("old_string"), str) or not isinstance(args.get("new_string"), str):
+        raise ToolError("old_string and new_string must be strings; use an empty new_string to delete text")
+    return files.edit_file(call.box, call.text("path"), str(args.get("old_string", "")),
+                           str(args.get("new_string", "")),
+                           args.get("replace_all", False), expected=call.expected_file)
+
+
+@handles("edit_files")
+def _edit_files(call: Call) -> str:
+    expected = call.expected_file
+    return files.edit_files(call.box, call.args.get("edits"),
+                            expected=expected if isinstance(expected, dict) else None)
+
+
+_unhandled = set(BY_NAME) - set(HANDLERS) - AGENT_TOOLS
+if _unhandled:
+    raise RuntimeError(f"tools without a handler: {sorted(_unhandled)}")
 
 
 def _text(args: dict[str, Any], key: str) -> str:
@@ -805,7 +1082,7 @@ def prepare_change(name: str, args: dict[str, Any], box: Sandbox) -> tuple[str, 
             except OSError as exc:
                 raise files._edit_error(raw, exc) from exc
             versions[version.path] = version
-        return files.edit_files_preview(box, args.get("edits"), expected=versions), versions
+        return files.edit_files_preview(box, args.get("edits"), expected=versions, strict=True), versions
     path = _text(args, "path")
     try:
         version = files.file_version(box, path)
@@ -815,7 +1092,7 @@ def prepare_change(name: str, args: dict[str, Any], box: Sandbox) -> tuple[str, 
         body = files.diff_preview(box, path, args["content"], version=version)
     else:
         body = files.edit_preview(box, path, args["old_string"], args["new_string"],
-                                  args.get("replace_all", False), version=version)
+                                  args.get("replace_all", False), version=version, strict=True)
     return body, version
 
 
@@ -825,7 +1102,7 @@ def preview(name: str, args: dict[str, Any], box: Sandbox) -> str:
         try:
             return files.diff_preview(box, str(args.get("path", "")),
                                       str(args.get("content", "")))
-        except Exception:
+        except (EireneError, OSError, ValueError):
             return ""
     if name == "edit_file":
         try:

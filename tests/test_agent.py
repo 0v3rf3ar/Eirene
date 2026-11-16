@@ -17,6 +17,12 @@ from eirene.providers.base import (Done, TextDelta, ThinkingDelta, ToolCall,
                                    Usage)
 
 
+def wire(history) -> str:
+    """The text a model is sent for this history, session state included."""
+    from eirene.providers.history import provider_history
+    return "\n".join(str(m.get("content") or "") for m in provider_history(history))
+
+
 class Script:
     """A provider that replays canned turns."""
 
@@ -216,7 +222,7 @@ async def test_full_providers_receive_complete_web_workflow(workdir):
     names = {spec["name"] for spec in provider.tools_seen[0]}
     assert {"web_search", "web_fetch", "browser_inspect",
             "browser_screenshot", "read_image"} <= names
-    assert "stop browsing once two reliable sources" in provider.systems[0]
+    assert "once two reliable sources" in provider.systems[0]
 
 
 async def test_a_denied_escape_never_runs_in_auto(workdir, outside):
@@ -640,9 +646,9 @@ async def test_auto_mode_exposes_question_tool(workdir):
     names = {spec["name"] for spec in provider.tools_seen[0]}
     assert "ask_user" in names
     system = provider.systems[0]
-    assert "smallest sufficient number" in system
+    assert "smallest number that does the job" in system
     assert "root-cause hypothesis" in system
-    assert "simple work, act directly without a plan" in system
+    assert "Act directly on simple work" in system
 
 
 async def test_auto_mode_can_clarify_requirements(workdir):

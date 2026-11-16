@@ -12,7 +12,7 @@ def available() -> bool:
         import keyring
         backend = keyring.get_keyring()
         return getattr(backend, "priority", 0) > 0
-    except (ImportError, Exception):
+    except Exception:  # noqa: BLE001 - keyring backends fail in their own ways; any failure means "not available"
         return False
 
 
@@ -40,7 +40,5 @@ def delete(name: str) -> None:
     try:
         import keyring
         keyring.delete_password(SERVICE, name)
-    except ImportError:
-        return
-    except Exception:
+    except Exception:  # noqa: BLE001 - nothing to delete, or no usable keyring: the same outcome
         return

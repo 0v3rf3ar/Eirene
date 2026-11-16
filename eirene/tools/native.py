@@ -24,7 +24,7 @@ from ..core.text import safe_text
 from . import shell
 from ..core import safe_json
 
-POLICY = ContextVar("native_read_policy", default={})
+POLICY: ContextVar[dict] = ContextVar("native_read_policy", default={})
 SKIP = (
     ".git",
     "node_modules",

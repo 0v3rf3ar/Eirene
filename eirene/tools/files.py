@@ -13,7 +13,6 @@ from pathlib import Path
 from ..core.errors import EireneError, ToolError
 from .sandbox import Sandbox
 
-MAX_READ_BYTES = 400_000
 MAX_LIST_ENTRIES = 500
 BINARY_SNIFF = 8192
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache",
@@ -303,11 +302,17 @@ def edit_files(box: Sandbox, edits, *, expected: dict | None = None) -> str:
             f"({total} replacement{'s' if total != 1 else ''}): {detail}")
 
 
-def edit_files_preview(box: Sandbox, edits, *, expected: dict | None = None) -> str:
-    """Unified diffs of a pending batch, or the reason it would fail."""
+def edit_files_preview(box: Sandbox, edits, *, expected: dict | None = None, strict: bool = False) -> str:
+    """Unified diffs of a pending batch, or the reason it would fail.
+
+    strict raises that reason instead: nobody should be asked to approve a change that
+    is already known not to apply.
+    """
     try:
         plan = _plan_batch(box, edits, expected)
     except ToolError as exc:
+        if strict:
+            raise
         return str(exc)
     diffs = [_unified(box.relative(v.path), before, after) for v, before, after, _ in plan]
     return "\n".join(diffs)
@@ -344,20 +349,23 @@ def _edit_newlines(text: str, old: str, new: str) -> tuple[str, str]:
 
 
 def edit_preview(box: Sandbox, path: str, old: str, new: str,
-                 replace_all: bool = False, *, version: FileVersion | None = None) -> str:
-    """Unified diff of a pending edit."""
+                 replace_all: bool = False, *, version: FileVersion | None = None,
+                 strict: bool = False) -> str:
+    """Unified diff of a pending edit, or the reason it would fail (raised when strict)."""
     resolved = box.resolve(path)
     name = box.relative(resolved)
     try:
         current = (version.data if version is not None else resolved.read_bytes()).decode("utf-8")
     except OSError as exc:
-        return str(_edit_error(name, exc))
+        return str(_edit_error(name, exc))     # the tool itself reports an unreadable file
     except UnicodeDecodeError:
         return f"cannot edit {name}: invalid UTF-8"
     try:
         updated, _ = _edit_text(current, old, new, replace_all, name)
     except ToolError as exc:
-        return str(exc)
+        if strict and resolved.is_file():
+            raise                               # text that does not match: nothing to approve
+        return str(exc)                         # a missing file is reported by the tool itself
     return _unified(name, current, updated)
 
 
@@ -366,7 +374,7 @@ def diff_preview(box: Sandbox, path: str, content: str, *, version: FileVersion 
     """Unified diff of a pending write."""
     try:
         resolved = box.resolve(path)
-    except Exception:
+    except (EireneError, OSError, ValueError):
         return content
     if version is not None:
         return _unified(box.relative(resolved), version.data.decode("utf-8", errors="replace"), content)

@@ -80,8 +80,3 @@ def decide(mode: Mode, kind: str, escape: str = "") -> tuple[str, str]:
         # Leaving the sandbox is worth one question, not a dead end.
         return ASK, escape
     return verdict, ""
-
-
-def auto_read_only(mode: Mode) -> bool:
-    """True when reads never prompt."""
-    return POLICY[mode].get(READ) == ALLOW

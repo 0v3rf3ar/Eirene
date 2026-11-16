@@ -248,12 +248,19 @@ class Session:
         self._write(record)
         return msg
 
+    def attach_state(self, key: str, text: str) -> None:
+        """Record session state on the newest message, a user message not yet sent to a model."""
+        key, text = scrub(key), scrub(text)
+        self.messages[-1]["context_state"] = key
+        self.messages[-1]["state_text"] = text
+        self._write({"t": "state", "key": key, "text": text})
+
     def add_assistant(self, text: str, tool_calls: list[dict] | None = None,
                       thinking: str = "", *, response_items: list[dict] | None = None,
                       gemini_parts: list[dict] | None = None,
                       reasoning_content: str | None = None,
                       anthropic_blocks: list[dict] | None = None,
-                      host_generated: bool = False) -> Message:
+                      host_generated: bool = False, context_state: str = "") -> Message:
         text, thinking, reasoning_content = scrub(text), scrub(thinking), scrub(reasoning_content)
         tool_calls = scrub_deep(tool_calls)
         response_items, gemini_parts, anthropic_blocks = (
@@ -263,6 +270,8 @@ class Session:
         record: dict[str, Any] = {"t": "assistant", "content": text}
         if host_generated:
             msg["host_generated"] = record["host_generated"] = True
+        if context_state:
+            msg["context_state"] = record["context_state"] = context_state
         for key, value in (("reasoning_content", reasoning_content), ("anthropic_blocks", anthropic_blocks)):
             if value is not None:
                 msg[key] = value
@@ -424,9 +433,13 @@ def _apply(messages: list[Message], record: dict[str, Any], apply_compaction: bo
             messages[-1]["response_items"] = scrub_deep(record["response_items"])
         if record.get("gemini_parts") is not None:
             messages[-1]["gemini_parts"] = scrub_deep(record["gemini_parts"])
-        for key in ("reasoning_content", "anthropic_blocks", "host_generated"):
+        for key in ("reasoning_content", "anthropic_blocks", "host_generated", "context_state"):
             if record.get(key) is not None:
                 messages[-1][key] = scrub_deep(record[key])
+    elif kind == "state":
+        if messages and messages[-1].get("role") == "user":
+            messages[-1]["context_state"] = _str(record.get("key"))
+            messages[-1]["state_text"] = _str(record.get("text"))
     elif kind == "tool_result":
         messages.append(Message.tool(_str(record.get("tool_call_id")), _str(record.get("name")),
                                      _str(record.get("content")), bool(record.get("is_error", False)),
@@ -500,7 +513,7 @@ def export_session(session_id: str, destination: Path, format: str = "markdown")
             rows = [f"# {session.name or 'Eirene session'}", ""]
             for message in session.messages:
                 role = message.get("role")
-                if role not in ("user", "assistant", "tool"):
+                if role not in ("user", "assistant", "tool") or message.get("context_state"):
                     continue
                 title = {"user": "User", "assistant": "Eirene", "tool": "Tool"}[role]
                 if role == "tool":
@@ -532,13 +545,16 @@ def import_session(source: Path, sandbox: Path) -> "Session":
         role = raw.get("role")
         if role == "user":
             session.add_user(str(raw.get("content") or ""), raw.get("attachments"), raw.get("files"))
+            if raw.get("context_state"):
+                session.attach_state(str(raw["context_state"]), str(raw.get("state_text") or ""))
         elif role == "assistant":
             session.add_assistant(str(raw.get("content") or ""), raw.get("tool_calls"),
                                   gemini_parts=raw.get("gemini_parts"),
                                   reasoning_content=raw.get("reasoning_content"),
                                   anthropic_blocks=raw.get("anthropic_blocks"),
                                   response_items=raw.get("response_items"),
-                                  host_generated=raw.get("host_generated") is True)
+                                  host_generated=raw.get("host_generated") is True,
+                                  context_state=str(raw.get("context_state") or ""))
         elif role == "tool":
             session.add_tool_result(str(raw.get("tool_call_id") or ""),
                                     str(raw.get("name") or ""),

@@ -24,15 +24,8 @@ from pathlib import Path
 from ..core import paths
 from ..core.errors import ToolError
 from .isolation import git_identity
-from .windows_appcontainer import AppContainer, BOOL, DWORD, PTR, WSTR, _Win32
+from .windows_appcontainer import AppContainer, BOOL, DWORD, PTR, WSTR, _Win32, bind as _bind
 from ..core import safe_json
-
-
-def _bind(dll, name, result, *args):
-    function = getattr(dll, name)
-    function.restype = result
-    function.argtypes = list(args)
-    return function
 
 
 class _Dacl:

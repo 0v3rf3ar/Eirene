@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from contextlib import contextmanager
 from pathlib import Path
 from contextvars import ContextVar
@@ -101,7 +100,3 @@ class Sandbox:
         if parent.exists() and not parent.is_dir():
             raise SandboxError(f"'{self.relative(parent)}' is not a directory")
         return resolved
-
-
-def default_root() -> Path:
-    return Path(os.getcwd()).resolve()

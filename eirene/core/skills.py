@@ -65,7 +65,7 @@ def split_front_matter(text: str) -> tuple[dict[str, str], str]:
 def discover() -> list[Skill]:
     """Read every .md in the skills dir, then each group folder."""
     directory = paths.skills_dir()
-    skills = []
+    skills: list = []
     for path in sorted([*directory.glob("*.md"), *directory.glob("*/SKILL.md")]):
         _append_skill(skills, path)
     groups = set()

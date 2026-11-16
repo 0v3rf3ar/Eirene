@@ -105,13 +105,13 @@ class RemoteMCPClient(MCPClient):
                                                             read_timeout_seconds=timedelta(seconds=timeout))
                             if not future.done():
                                 future.set_result(result.model_dump(mode='json', by_alias=True))
-                        except Exception as exc:
+                        except Exception as exc:  # noqa: BLE001 - whatever the SDK raises becomes this call's error
                             if not future.done():
                                 future.set_exception(_failure(self.name, exc))
                     current = None
         except asyncio.CancelledError:
             raise
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - whatever ends the connection is reported to every waiter
             failure = _failure(self.name, exc)
             if not self.ready.done():
                 self.ready.set_exception(failure)

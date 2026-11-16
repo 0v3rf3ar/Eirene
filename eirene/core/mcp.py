@@ -7,10 +7,10 @@ import json
 import os
 import re
 import subprocess
-from .subprocesses import executable_argv, external_environment
+from .subprocesses import executable_argv, external_environment, spawn
 import shlex
 import shutil
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -88,8 +88,8 @@ class MCPClient:
                     env={str(k): str(v) for k, v in configured_env.items()} if isinstance(configured_env, dict) else None,
                     streams=True, limit=MESSAGE_LIMIT)
             else:
-                self.process = await asyncio.create_subprocess_exec(
-                    *executable_argv(command[0], *command[1:]), cwd=str(cwd), env=env, stdin=subprocess.PIPE,
+                self.process = await spawn(
+                    *command, cwd=str(cwd), env=env, stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                     start_new_session=os.name != "nt", limit=MESSAGE_LIMIT)
             self.stderr_task = asyncio.create_task(self._drain_stderr())

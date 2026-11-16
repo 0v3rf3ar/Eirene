@@ -78,10 +78,6 @@ def discover() -> list[Plugin]:
     return found
 
 
-def skill_paths() -> list[Path]:
-    return [path for plugin in discover() for path in plugin.skills]
-
-
 def merged_hooks(config) -> dict[str, list[str]]:
     merged: dict[str, list[str]] = {"before_tool": [], "after_tool": []}
     configured = config.get("hooks", {})
