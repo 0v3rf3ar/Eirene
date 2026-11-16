@@ -5,12 +5,10 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import shutil
-import subprocess
 import shlex
 import tempfile
-from ..core.subprocesses import executable_argv, external_environment
+from ..core.subprocesses import executable_argv, external_environment, spawn
 from pathlib import Path
 
 from ..core.errors import ToolError
@@ -33,6 +31,13 @@ async def diagnostics(box: Sandbox, path: str, timeout: float = 30, *,
             return "no JSON syntax errors"
         except (OSError, json.JSONDecodeError) as exc:
             return str(exc)
+    from . import lsp
+    try:
+        found = await lsp.diagnostics(box, target, timeout=timeout, policy=lsp.Policy(isolation))
+        if found is not None:
+            return found[:MAX_OUTPUT]
+    except ToolError:
+        pass                        # no usable server: the compiler check below still answers
     command = _diagnostic_command(target, suffix)
     if suffix == ".rs" and (box.root / "Cargo.toml").is_file() and shutil.which("cargo"):
         command = [shutil.which("cargo"), "check", "--offline", "--message-format=short",
@@ -45,14 +50,16 @@ async def diagnostics(box: Sandbox, path: str, timeout: float = 30, *,
         command = [executable, "--noEmit", "--pretty", "false", "--project", str(box.root / "tsconfig.json")] if executable else None
     if (isolation != "none" or read_only) and command is not None:
         from . import shell
+        # As argv, not shell text: the host shell may be PowerShell, which reads quoting differently.
         result = await shell.run(shlex.join(command), box.root, timeout=timeout,
+                                 argv=executable_argv(command[0], *command[1:]), allow_blocked=True,
                                  isolation=isolation, isolate_network=isolate_network,
                                  read_only=read_only)
         return result.output.strip() or ("no syntax diagnostics" if result.ok else result.summary())
     if command is None:
         raise ToolError(f"no installed diagnostic engine supports {suffix or 'this file'}")
-    process = await asyncio.create_subprocess_exec(
-        *executable_argv(command[0], *command[1:]), cwd=str(box.root), stdin=asyncio.subprocess.DEVNULL,
+    process = await spawn(
+        *command, cwd=str(box.root), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT, env=external_environment())
     try:
@@ -74,7 +81,7 @@ def references(box: Sandbox, symbol: str, path: str = ".", limit: int = 100) -> 
 
 def _diagnostic_command(path: Path, suffix: str) -> list[str] | None:
     if suffix == ".py":
-        python = shutil.which("python3") or shutil.which("python")
+        python = _python()
         code = ("import pathlib,sys; p=pathlib.Path(sys.argv[1]); "
                 "compile(p.read_text(encoding='utf-8'),str(p),'exec')")
         return [python, "-c", code, str(path)] if python else None
@@ -93,4 +100,20 @@ def _diagnostic_command(path: Path, suffix: str) -> list[str] | None:
     if suffix == ".rs":
         rustc = shutil.which("rustc")
         return [rustc, "--emit=metadata", "-o", os.devnull, str(path)] if rustc else None
+    return None
+
+
+def _python() -> str | None:
+    """An installed Python, not the Windows Store placeholder that only prints an advert."""
+    for name in ("python", "py", "python3") if os.name == "nt" else ("python3", "python"):
+        found = shutil.which(name)
+        if not found:
+            continue
+        if os.name == "nt" and "windowsapps" in found.casefold():
+            try:
+                if os.lstat(found).st_size == 0:
+                    continue
+            except OSError:
+                continue
+        return found
     return None

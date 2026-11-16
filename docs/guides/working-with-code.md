@@ -29,9 +29,45 @@ so narrow the directory or ask for the next range.
 Find the definition of InvoiceValidator and its callers. Explain which callers depend on its current return value.
 ```
 
-Built-in navigation works from source text and needs no index. It can be confused by
-same-named symbols, generated code and dynamic calls. When you need language-aware references
-and symbol edits, add the [Serena plugin](../extending/plugins/serena.md).
+Built-in navigation works from source text and needs no index. On its own it can be confused
+by same-named symbols, generated code and dynamic calls.
+
+### Language servers
+
+When a language server for the project's language is already installed, Eirene uses it:
+
+| Language | Server looked for |
+| --- | --- |
+| Python | `basedpyright-langserver`, `pyright-langserver`, `pylsp` |
+| TypeScript, JavaScript | `typescript-language-server` |
+| Go | `gopls` |
+| Rust | `rust-analyzer` |
+| C, C++ | `clangd` |
+
+- **References** come from the server, so a method and a function that share a name are told
+  apart, and a mention in a comment is not counted. Two definitions with one name are listed
+  separately.
+- **Diagnostics** are the server's type and semantic errors, not only syntax.
+- **Symbol information** gives a name's type or signature, its documentation and where it is
+  defined, without reading the whole file.
+
+Eirene looks in the project's own `.venv` and `node_modules/.bin` first, then on `PATH`. It
+never installs a server. A server starts the first time it is needed, stays for the session
+and stops after ten idle minutes. Under [command isolation](running-commands.md) it sees the
+workspace read-only and has no network. If no server is installed, or one fails, the same
+requests fall back to text search and the syntax checks below; the result's last line names
+the engine that answered.
+
+Some limits:
+
+- A server learns about edits Eirene makes with its file tools. Files changed by a shell
+  command are picked up the next time the server opens them.
+- Rust runs without build scripts, procedural macros or `cargo check`, because the workspace
+  is read-only to the server.
+- `typescript-language-server` needs a TypeScript version that ships `tsserver`
+  (TypeScript 5 or 6).
+
+For symbol-level edits such as renames, add the [Serena plugin](../extending/plugins/serena.md).
 
 ## Edit files
 
@@ -51,7 +87,8 @@ Nothing is rolled back automatically. Stopping a response, switching sessions or
 
 ## Check the result
 
-Eirene can check a file's syntax with the tools you have installed:
+With a [language server](#language-servers) installed, checking a file reports its type and
+semantic errors. Without one, Eirene checks syntax with the tools you have installed:
 
 | File type | Check |
 | --- | --- |
