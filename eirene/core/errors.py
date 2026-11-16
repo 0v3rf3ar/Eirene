@@ -29,14 +29,26 @@ class SessionError(EireneError):
 class ProviderError(EireneError):
     """Base for provider failures."""
 
+    # What the user can do about it. Shown with the final failure, left out of "retrying
+    # in 3s" notices, where the next step is already being taken.
+    hint = ""
+
+    def user_message(self) -> str:
+        text = str(self)
+        return f"{text.rstrip('.')}. {self.hint}" if self.hint else text
+
     def __init__(self, message: str, *, retryable: bool = False, status: int | None = None):
         super().__init__(message)
         self.retryable = retryable
         self.status = status
+        # Seconds the provider asked us to wait before trying again, when it said.
+        self.retry_after: float | None = None
 
 
 class AuthError(ProviderError):
     """Key missing or rejected."""
+
+    hint = "Check the key or sign in again with /connect."
 
     def __init__(self, message: str = "API key rejected", status: int | None = 401):
         super().__init__(message, retryable=False, status=status)
@@ -53,6 +65,8 @@ class RateLimitError(ProviderError):
 class ConnectionFailed(ProviderError):
     """Host unreachable."""
 
+    hint = "Check your network connection, and the provider's address in /connect if you set one."
+
     def __init__(self, host: str, detail: str = ""):
         msg = f"cannot reach {host}"
         if detail:
@@ -62,6 +76,8 @@ class ConnectionFailed(ProviderError):
 
 class ModelNotFound(ProviderError):
     """Model name rejected."""
+
+    hint = "Choose one the provider offers with /model."
 
     def __init__(self, model: str):
         super().__init__(f"model '{model}' not available", retryable=False, status=404)

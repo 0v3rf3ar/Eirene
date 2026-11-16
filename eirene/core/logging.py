@@ -86,6 +86,18 @@ def configure(config) -> logging.Logger:
     return logger
 
 
+def ignored(where: str) -> None:
+    """Record, at debug level, an exception that is deliberately not acted on.
+
+    Call it from inside the except block. Swallowing an error is sometimes right; doing it
+    without a trace makes the day it matters impossible to diagnose.
+    """
+    try:
+        logging.getLogger(LOGGER_NAME).debug("ignored: %s", where, exc_info=True)
+    except Exception:  # noqa: BLE001, S110 - a note about an ignored error must not raise one
+        pass
+
+
 def get() -> logging.Logger:
     return logging.getLogger(LOGGER_NAME)
 
