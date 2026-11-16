@@ -7,7 +7,7 @@ from eirene.core.agent import ToolFinished, ToolStarted, TurnDone
 from eirene.core.errors import ProviderError
 from eirene.core.modes import Mode
 from eirene.providers.base import Done, TextDelta, ToolCall
-from test_agent import Script, build, drive
+from test_agent import Script, build, drive, wire
 
 
 async def test_command_approval_enables_host_access_for_one_response(workdir, outside, python_command):
@@ -33,7 +33,7 @@ async def test_command_approval_enables_host_access_for_one_response(workdir, ou
             assert runner.config.get("permissions") == "sandboxed"
     assert first.read_text() == "installed"
     assert len(approvals) == 1
-    assert "This approval lasts only until" in provider.systems[1]
+    assert "This approval lasts only until" in wire(provider.histories[1])
     assert not runner.sandbox.contains(first)
     await drive(runner, "next task")
     assert len(approvals) == 2
@@ -193,7 +193,7 @@ async def test_workspace_write_approval_does_not_grant_host_access(workdir):
     runner.approve = approve
     await drive(runner)
     assert (workdir / "file.txt").read_text() == "done"
-    assert "Permissions: sandboxed" in provider.systems[1]
+    assert "Permissions: sandboxed" in wire(provider.histories[1])
     assert runner.config.get("permissions") == "sandboxed"
 
 
@@ -205,7 +205,7 @@ async def test_answering_yes_to_a_question_does_not_grant_host_access(workdir):
         return "Yes"
     runner.choose = choose
     await drive(runner)
-    assert "Permissions: sandboxed" in provider.systems[1]
+    assert "Permissions: sandboxed" in wire(provider.histories[1])
     assert runner.config.get("permissions") == "sandboxed"
 
 

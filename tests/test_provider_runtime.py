@@ -1,6 +1,5 @@
 """Pool ownership, shared throttling, and preflight request boundaries."""
 import asyncio
-import json
 
 import httpx
 import pytest

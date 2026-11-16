@@ -224,7 +224,8 @@ async def test_anthropic_request_shape():
     provider = AnthropicCompatible("sk-ant-x", "https://api.anthropic.com/v1")
     await collect(provider, system="be terse", tools=TOOLS)
     body = recorder.payload
-    assert body["system"] == "be terse"
+    assert body["system"] == [{"type": "text", "text": "be terse", "cache_control": {"type": "ephemeral"}}]
+    assert body["cache_control"] == {"type": "ephemeral"}
     assert body["tools"][0]["input_schema"]["type"] == "object"
     assert recorder.request.headers["x-api-key"] == "sk-ant-x"
     assert recorder.request.headers["anthropic-version"]
@@ -247,7 +248,7 @@ async def test_anthropic_usage_counts_cached_input():
     install(Recorder(stream))
     provider = AnthropicCompatible("sk-ant-x", "https://api.anthropic.com/v1")
     usage = [e for e in await collect(provider) if isinstance(e, base.Usage)]
-    assert usage[0] == base.Usage(5230, 0)
+    assert usage[0] == base.Usage(5230, 0, 5000)
     assert usage[1] == base.Usage(0, 9)
 
 

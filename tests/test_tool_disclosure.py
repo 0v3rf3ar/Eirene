@@ -127,7 +127,7 @@ async def settled(app, pilot):
     Lookups pushed before they land could be split by them, which is a timing
     accident of the test rather than the grouping under test.
     """
-    from eirene.ui.chat import ArtBlock, NoticeBlock
+    from eirene.ui.chat import ArtBlock
     for _ in range(100):
         await pilot.pause()
         if app.transcript.query(ArtBlock):

@@ -57,6 +57,20 @@ def test_windows_batch_shim_uses_command_processor(monkeypatch):
     assert '"a b"' in argv[4]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows batch shims")
+async def test_a_batch_shim_really_starts_and_keeps_its_arguments(tmp_path, monkeypatch):
+    import asyncio
+    folder = tmp_path / "with space"
+    folder.mkdir()
+    (folder / "tool.cmd").write_text("@echo off\necho [%~1] [%~2]\n", encoding="utf-8")
+    for start in ((str(folder / "tool.cmd"),), ("tool",)):
+        monkeypatch.setenv("PATH", str(folder) + ";" + __import__("os").environ["PATH"])
+        process = await subprocesses.spawn(*start, "a b", "c", stdout=asyncio.subprocess.PIPE,
+                                           stderr=asyncio.subprocess.STDOUT)
+        output, _ = await process.communicate()
+        assert output.decode().strip() == "[a b] [c]", start
+
+
 def test_non_windows_batch_name_is_launched_directly(monkeypatch):
     monkeypatch.setattr(subprocesses, "IS_WINDOWS", False)
     assert subprocesses.executable_argv("tool.cmd", "one") == ["tool.cmd", "one"]

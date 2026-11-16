@@ -20,7 +20,7 @@ from eirene.ui import art
 from eirene.ui.status import StatusLine
 from test_agent import build, Script, Flaky, drive, text
 from eirene.core import agent as agent_mod
-from eirene.core.agent import Notice, Failed, Phase, ToolFinished
+from eirene.core.agent import Notice, Phase, ToolFinished
 from eirene.core.modes import Mode
 
 

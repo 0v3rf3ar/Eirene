@@ -532,7 +532,7 @@ def test_task_only_offers_the_granted_tools(workdir, connected):
 
 
 def test_answers_around_a_tool_call_stay_separate_paragraphs():
-    from eirene.core.agent import Answer, ToolFinished, ToolStarted
+    from eirene.core.agent import Answer, ToolStarted
     from eirene.headless import RunOutput
     output = RunOutput("x", True, True)
     output.event(Answer("Reading the file."))
@@ -677,7 +677,6 @@ def test_timeout_flag_is_used(workdir, connected, monkeypatch, capsys):
 
 def test_network_failure_has_its_own_exit_code(workdir, connected, monkeypatch, capsys):
     from eirene.core.agent import Agent
-    from eirene.core.errors import ConnectionFailed
     monkeypatch.setattr(Agent, "retry_attempts", property(lambda self: 1))
 
     def handler(request):

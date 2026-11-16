@@ -9,7 +9,7 @@ from eirene.core.config import Config
 from eirene.core.errors import CommandError
 from eirene.core.modes import Mode
 from eirene.providers.base import Done, ToolCall
-from test_agent import Script, build, drive
+from test_agent import Script, build, drive, wire
 
 
 async def test_command_restores_containment_and_does_not_persist(workdir, outside):
@@ -91,7 +91,7 @@ async def test_full_access_preserves_mode_approval(workdir, outside, python_comm
     await drive(runner)
     assert target.read_text() == "done"
     assert len(approvals) == expected
-    assert "Permissions: full-access" in provider.systems[0]
+    assert "Permissions: full-access" in wire(provider.histories[0])
 
 
 async def test_full_access_passes_host_execution_options(workdir, monkeypatch):

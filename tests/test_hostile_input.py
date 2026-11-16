@@ -211,7 +211,6 @@ async def test_typed_and_pasted_text(workdir, name):
 
 
 async def test_a_corrupt_or_hostile_saved_session_still_opens(workdir):
-    from eirene.core import paths
     from eirene.core.session import Session
     session = Session.create(workdir)
     path = session.path
@@ -314,7 +313,7 @@ async def test_command_output_never_repaints_the_screen_or_reaches_the_clipboard
 
 def _mutated_config(seed: int) -> dict:
     import random
-    from test_hostile_providers import POOL, _mutate
+    from test_hostile_providers import _mutate
     from eirene.core.config import Config
     rng = random.Random(seed)
     config = Config.load()

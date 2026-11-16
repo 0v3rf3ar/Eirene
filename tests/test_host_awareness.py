@@ -20,7 +20,7 @@ def host(system, available):
 ])
 def test_models_get_only_host_guidance(system, commands, expected, excluded):
     snapshot = host(system, commands)
-    original = prompt.build("/project", "auto", system, snapshot.shell, "2026-09-29", host=snapshot)
+    original = prompt.build("/project", system, snapshot.shell, host=snapshot) + "\n\nMode is auto.\n"
     assert expected in original
     assert "arm64, 8 CPU threads, ~16 GiB RAM" in original
     assert "memory estimate unknown" in original
@@ -100,8 +100,7 @@ def test_compact_windows_inventory_stays_small():
         "Windows", "cmd (PowerShell available through powershell=true)", "AMD64",
         16, 32, 8, ("git", "rg", "node", "npm", "pytest", "cargo", "go", "pwsh",
                     "powershell", "python", "py"), ())
-    original = prompt.build("C:/project", "auto", "Windows", snapshot.shell,
-                            "2026-09-29", host=snapshot)
+    original = prompt.build("C:/project", "Windows", snapshot.shell, host=snapshot) + "\n\nMode is auto.\n"
     compact = LocalProfile("compact", 3, 16, 8, 0).system(original)
     assert len(compact) < 1400
     assert "Hardware:" in compact and "Host tools:" in compact

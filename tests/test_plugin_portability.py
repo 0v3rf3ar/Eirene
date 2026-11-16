@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from eirene.commands import dispatch, lookup
-from eirene.core import paths, plugins
+from eirene.core import paths
 from eirene.core.agent import Agent
 from eirene.core.delegation import run_tasks, validate_tasks
 from eirene.core.errors import ToolError
@@ -71,7 +71,7 @@ def test_local_profiles_retain_plugin_instructions_and_tools(tier):
     actual = profile.system(system)
     for value in ("demo:design", "Review the payment flow", "Keep it simple", "Task -> delegate_tasks", "Activate project"):
         assert value in actual
-    specs = [{"name": name} for name in ("load_skill", "load_plugin_resource", "delegate_tasks", "plan_update", "mcp__browser__navigate")]
+    specs = [{"name": name} for name in ("load_skill", "load_plugin_resource", "delegate_tasks", "plan", "mcp__browser__navigate")]
     assert profile.tools(specs) == specs
 
 
@@ -88,7 +88,7 @@ async def test_mcp_entry_command_checks_enablement_and_provider_locally(tmp_path
     async def turn(text, **kwargs):
         requests.append(text)
     app = SimpleNamespace(config=config, turn=None, agent=SimpleNamespace(mode="auto", provider=None),
-        say=lambda *a: messages.append(a), push=push, _run_turn=turn,
+        say=lambda *a: messages.append(a), echo_user=push, _run_turn=turn,
         spawn=lambda coroutine, **kwargs: asyncio.ensure_future(coroutine))
     assert lookup("playwright", app)
     config.set("mcp_enabled", {"playwright__playwright": False})
@@ -162,7 +162,8 @@ async def test_specialists_use_fresh_contexts_same_provider_and_model(tmp_path, 
         assert model == "my-local-model"
         assert "Private conversation" not in str(messages)
         assert all(s["name"] != "delegate_tasks" for s in kwargs["tools"])
-        assert "Mode is plan" in kwargs["system"]
+        from test_agent import wire
+        assert "Mode: plan" in wire(messages)
     assert "Trace the call graph" in received[0][0][0]["content"]
     await parent.close()
 

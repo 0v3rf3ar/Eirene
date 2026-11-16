@@ -19,7 +19,7 @@ from eirene.ui.chat import Block, NoticeBlock
 EXPECTED = {"mcp", "help", "connect", "model", "schedule", "routines", "exit", "usage", "plan", "plugins", "sessions",
             "skills", "compact", "agents", "btw", "clear", "notification", "theme",
             "review", "security-review", "sandbox", "permissions", "prompt-suggest", "keybindings", "search-api", "update", "subagents",
-            "config", "diff", "pwd", "restart", "recap", "webui", "bg"}
+            "config", "diff", "pwd", "restart", "recap", "webui", "bg", "undo", "memory"}
 
 
 class Script:

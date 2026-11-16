@@ -40,7 +40,7 @@ def fake_app(root):
         app.modes.append(agent.mode)
         turns.append((text, record_text))
 
-    app.push, app._run_turn = push, run_turn
+    app.echo_user, app._run_turn = push, run_turn
     app.spawn = lambda coroutine, **kwargs: __import__("asyncio").ensure_future(coroutine)
     return app
 

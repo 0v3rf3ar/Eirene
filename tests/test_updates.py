@@ -234,7 +234,7 @@ async def test_command_check_does_not_download(monkeypatch):
     monkeypatch.setattr(updates, "check", AsyncMock(return_value=updates.Release("v0.2.0", "0.2.0", {})))
     download = AsyncMock()
     monkeypatch.setattr(updates, "download", download)
-    app = SimpleNamespace(say=Mock(), status=SimpleNamespace(stop=Mock()))
+    app = SimpleNamespace(say=Mock(), settle_status=Mock())
     await update.run(app, "check")
     download.assert_not_awaited()
     assert "/update" in app.say.call_args.args[0]
@@ -250,7 +250,7 @@ async def test_command_installs_requested_channel(monkeypatch, tmp_path, args, e
     monkeypatch.setattr(updates, "check", check)
     monkeypatch.setattr(updates, "download", download)
     monkeypatch.setattr(updates, "install", install)
-    app = SimpleNamespace(say=Mock(), status=SimpleNamespace(stop=Mock()))
+    app = SimpleNamespace(say=Mock(), settle_status=Mock())
     await update.run(app, args)
     check.assert_awaited_once_with(edge=edge)
     assert download.await_args.args == (release,)
@@ -264,7 +264,7 @@ async def test_command_edge_check_does_not_download(monkeypatch, args):
     download = AsyncMock()
     monkeypatch.setattr(updates, "check", check)
     monkeypatch.setattr(updates, "download", download)
-    app = SimpleNamespace(say=Mock(), status=SimpleNamespace(stop=Mock()))
+    app = SimpleNamespace(say=Mock(), settle_status=Mock())
     await update.run(app, args)
     check.assert_awaited_once_with(edge=True)
     download.assert_not_awaited()
@@ -311,7 +311,7 @@ async def test_windows_update_shows_installer_command_instead_of_replacing(monke
     copied = []
     monkeypatch.setattr(update, "copy_to_system", lambda text: copied.append(text) or "clip.exe")
     panel = SimpleNamespace(show_content=Mock())
-    app = SimpleNamespace(say=Mock(), status=SimpleNamespace(stop=Mock()), aside=panel)
+    app = SimpleNamespace(say=Mock(), settle_status=Mock(), popup=panel.show_content)
     await update.run(app, args)
     download.assert_not_awaited()
     expected = updates.windows_update_command(release, tmp_path.resolve())
@@ -328,8 +328,7 @@ async def test_windows_update_without_clipboard_does_not_claim_a_copy(monkeypatc
     monkeypatch.setattr(updates, "needs_installer", lambda: True)
     monkeypatch.setattr(update.sys, "executable", str(tmp_path / "eirene.exe"))
     monkeypatch.setattr(update, "copy_to_system", lambda text: "")
-    app = SimpleNamespace(say=Mock(), status=SimpleNamespace(stop=Mock()),
-                          aside=SimpleNamespace(show_content=Mock()))
+    app = SimpleNamespace(say=Mock(), settle_status=Mock(), popup=Mock())
     await update.run(app, "")
     assert "clipboard" not in app.say.call_args.args[0]
 
@@ -348,7 +347,7 @@ async def test_typo_alias_dispatches_update(monkeypatch):
     from eirene.commands import dispatch
     monkeypatch.setattr(updates, "check", AsyncMock(return_value=None))
     app = SimpleNamespace(say=Mock(), config=SimpleNamespace(provider=None),
-                          status=SimpleNamespace(stop=Mock()))
+                          settle_status=Mock())
     await dispatch(app, "/udpate check")
     updates.check.assert_awaited_once()
     assert "up to date" in app.say.call_args.args[0]

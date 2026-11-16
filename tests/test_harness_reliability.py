@@ -3,13 +3,11 @@ import asyncio
 import shutil
 import sys
 import shlex
-import os
-from pathlib import Path
 
 import pytest
 
 from eirene.core import artifacts, compact, paths
-from eirene.core.agent import ToolFinished, ToolOutput, TurnDone
+from eirene.core.agent import ToolFinished, ToolOutput
 from eirene.core.errors import ToolError
 from eirene.core.modes import Mode
 from eirene.core.session import Session
@@ -180,7 +178,7 @@ async def test_sandbox_command_is_status_only(workdir):
     messages = []
     app = SimpleNamespace(agent=SimpleNamespace(provider=SimpleNamespace(), mode=Mode.MANUAL, always=set()),
                           sandbox=SimpleNamespace(root=workdir), theme="textual-dark", config={},
-                          aside=SimpleNamespace(show_content=lambda body: messages.append(body.plain)))
+                          popup=lambda body: messages.append(body.plain))
     await run(app, "")
     expected = "Seatbelt" if sys.platform == "darwin" else "Windows" if sys.platform == "win32" else "Bubblewrap"
     assert expected in messages[-1]

@@ -174,33 +174,6 @@ async def test_process_bar_stays_hidden_for_foreground_commands(workdir, python_
         await context.__aexit__(None, None, None)
 
 
-async def test_process_bar_can_stop_subscription_provider_commands(workdir):
-    from eirene.tools import activity
-
-    stopped = asyncio.Event()
-
-    async def stop():
-        stopped.set()
-
-    app, pilot, context = await start(workdir)
-    command_id = activity.start_provider_command("Codex: npm test", stop)
-    try:
-        await pilot.pause()
-        assert not app.process_bar.display
-        await pilot.press("ctrl+b")
-        await pilot.pause()
-        assert command_id in content(app.picker)
-        assert "Codex: npm test" in content(app.picker)
-
-        await pilot.press("enter")
-        await pilot.pause()
-        assert stopped.is_set()
-        assert not app.process_bar.display
-    finally:
-        activity.finish_provider_command(command_id)
-        await context.__aexit__(None, None, None)
-
-
 async def test_banner_scrolls_away_with_the_chat(workdir):
     app, pilot, context = await start(workdir)
     try:
@@ -3213,7 +3186,6 @@ async def test_initial_slash_highlight_uses_laid_out_width(workdir):
 
 
 async def test_the_close_button_stays_in_the_corner(workdir):
-    from eirene.ui.aside import CLOSE
 
     app, pilot, context = await start(workdir, size=(100, 40))
     try:

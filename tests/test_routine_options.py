@@ -264,7 +264,7 @@ class FakeApp:
     def say(self, text, level="info", **_):
         self.said.append((level, str(text)))
 
-    async def push(self, block):
+    async def show(self, content):
         pass
 
     async def ask_choice(self, title, options, **_):
