@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
 
 import httpx
 
@@ -50,10 +49,6 @@ class Ollama(Measured, Provider):
     def set_context_limits(self, limit: int, warning: int = 0) -> None:
         """The agent passes the user's configured limit for the active model."""
         self._limit = max(0, int(limit or 0))
-
-    @property
-    def host(self) -> str:
-        return urlparse(self.base_url).netloc or self.base_url
 
     def headers(self) -> dict[str, str]:
         head = {"Content-Type": "application/json"}
@@ -185,7 +180,7 @@ class Ollama(Measured, Provider):
 
 
 def _consume(chunk: dict, calls: list[ToolCall]) -> list:
-    events = []
+    events: list = []
     message = as_dict(chunk.get("message"))
     if message:
         thinking = message.get("thinking")

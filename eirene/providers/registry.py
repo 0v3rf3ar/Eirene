@@ -48,8 +48,8 @@ SPECS: dict[str, Spec] = {
     "anthropic": Spec(
         "anthropic", "Anthropic (Claude)", "anthropic", "https://api.anthropic.com/v1",
         key_hint="starts with 'sk-ant-'",
-        models=["claude-opus-4-1-20250805", "claude-sonnet-4-5-20250929",
-                "claude-haiku-4-5-20251001", "claude-3-7-sonnet-latest"]),
+        # Only a fallback: /connect and /model ask the provider for its live list first.
+        models=["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"]),
     "ollama": Spec(
         "ollama", "Ollama", "ollama", "https://ollama.com",
         key_hint="from ollama.com/settings/keys",

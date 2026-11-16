@@ -4,18 +4,14 @@ from __future__ import annotations
 
 import json
 import ssl
-import sys
-
-if sys.version_info >= (3, 14):
-    from compression.zstd import compress as zstd_compress
-else:
-    from zstandard import compress as zstd_compress
+from compression.zstd import compress as zstd_compress
 
 import httpx
 
 from .history import provider_history
 
 from ..core.errors import AuthError, ProviderError
+from ..core.retry import Policy
 from .base import (Done, Provider, TextDelta, ThinkingDelta, ToolCall, Usage,
                    parse_json, raise_for_status, sse_lines, transient_tls_error,
                    wrap_transport_error, response_json)
@@ -33,8 +29,6 @@ class ChatGPTPlan(Provider):
         super().__init__(None, RESOURCE, timeout=timeout)
         self.auth = ChatGPTAuth(timeout=timeout)
         self.reasoning_efforts = dict(reasoning_efforts or {})
-        self._catalog = {}
-        self._context_checked = set()
 
     async def _headers(self):
         return {"Content-Type": "application/json",
@@ -106,21 +100,10 @@ class ChatGPTPlan(Provider):
             percent = 95
         return percent / 100
 
-    async def resolve_context_window(self, model):
-        if model not in self._catalog and model not in self._context_checked:
-            try:
-                await self.models()
-            except AuthError:
-                raise
-            except ProviderError:
-                # Catalog availability must not prevent inference using the
-                # default capacity. Reconnecting creates a fresh catalog.
-                pass
-            self._context_checked.add(model)
-        return self.context_window(model)
-
     async def stream(self, messages, model, *, system="", tools=None, max_tokens=8192):
-        for attempt in range(2):
+        # One immediate second try for a TLS glitch; anything else is the agent's to retry.
+        policy = Policy(2, first_delay=0.0, when=lambda exc: transient_tls_error(str(exc.__cause__ or exc)))
+        for attempt in (1, 2):
             progressed = False
             try:
                 async for event in self._stream_once(messages, model, system=system,
@@ -130,8 +113,7 @@ class ChatGPTPlan(Provider):
                     yield event
                 return
             except ProviderError as exc:
-                detail = str(exc.__cause__ or exc)
-                if attempt or progressed or not transient_tls_error(detail):
+                if policy.wait(exc, attempt, produced=progressed) is None:
                     raise
 
     async def _stream_once(self, messages, model, *, system="", tools=None, max_tokens=8192):
@@ -162,7 +144,7 @@ class ChatGPTPlan(Provider):
                 headers["Content-Encoding"] = "zstd"
         completed = None
         items = {}
-        text_parts = {}
+        text_parts: dict = {}
 
         def remaining_text(index, content_index, text):
             key = (index, content_index)
@@ -264,7 +246,10 @@ class ChatGPTPlan(Provider):
         if not calls and not any(text_parts.values()):
             raise ProviderError("ChatGPT returned no answer or tool calls; try again or choose another model with /model")
         usage = completed.get("usage") or {}
-        yield Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)))
+        details = usage.get("input_tokens_details")
+        cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+        yield Usage(int(usage.get("input_tokens", 0)), int(usage.get("output_tokens", 0)),
+                    cached if isinstance(cached, int) and not isinstance(cached, bool) else 0)
         for call in calls:
             yield call
         yield Done("tool_use" if calls else "stop", response_items=output)

@@ -14,6 +14,7 @@ class Turn:
     output_tokens: int = 0
     seconds: float = 0.0
     model: str = ""
+    cached_tokens: int = 0  # the part of input_tokens read from the provider's cache
 
 
 @dataclass
@@ -22,14 +23,17 @@ class Usage:
 
     input_tokens: int = 0
     output_tokens: int = 0
+    cached_input_tokens: int = 0
     turns: list[Turn] = field(default_factory=list)
     started: float = field(default_factory=time.time)
 
     def record(self, input_tokens: int, output_tokens: int, seconds: float,
-               model: str = "") -> None:
+               model: str = "", cached_tokens: int = 0) -> None:
+        cached_tokens = min(max(cached_tokens, 0), max(input_tokens, 0))
         self.input_tokens += max(input_tokens, 0)
         self.output_tokens += max(output_tokens, 0)
-        self.turns.append(Turn(input_tokens, output_tokens, seconds, model))
+        self.cached_input_tokens += cached_tokens
+        self.turns.append(Turn(input_tokens, output_tokens, seconds, model, cached_tokens))
 
     @property
     def total(self) -> int:
@@ -52,6 +56,10 @@ class Usage:
         if not self.turns:
             return 0.0
         total = 0.0
+        cached_by_model: dict[str, int] = {}
+        for turn in self.turns:
+            name = turn.model or "unknown"
+            cached_by_model[name] = cached_by_model.get(name, 0) + turn.cached_tokens
         for model, (input_tokens, output_tokens) in self.by_model().items():
             price = prices.get(model) if isinstance(prices, dict) else None
             if not isinstance(price, dict):
@@ -59,9 +67,13 @@ class Usage:
             try:
                 input_rate = float(price.get("input_per_million", 0))
                 output_rate = float(price.get("output_per_million", 0))
+                # Without a cached price, cached input costs what any input does.
+                cached_rate = float(price.get("cached_input_per_million", input_rate))
             except (TypeError, ValueError):
                 return None
-            total += input_tokens * input_rate / 1_000_000
+            cached = min(cached_by_model.get(model, 0), input_tokens)
+            total += (input_tokens - cached) * input_rate / 1_000_000
+            total += cached * cached_rate / 1_000_000
             total += output_tokens * output_rate / 1_000_000
         return total
 

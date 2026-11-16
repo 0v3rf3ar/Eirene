@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
 import math
 import time
@@ -12,6 +11,7 @@ import re
 from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator
+from urllib.parse import urlparse
 
 import httpx
 
@@ -53,10 +53,13 @@ class ToolCall:
 class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
+    # The part of input_tokens the provider read from its prompt cache, when it says.
+    cached_tokens: int = 0
 
     def __add__(self, other: "Usage") -> "Usage":
         return Usage(self.input_tokens + other.input_tokens,
-                     self.output_tokens + other.output_tokens)
+                     self.output_tokens + other.output_tokens,
+                     self.cached_tokens + other.cached_tokens)
 
     @property
     def total(self) -> int:
@@ -93,23 +96,30 @@ class Provider:
         self._catalog: dict[str, dict] = {}
         self._window_checked: set[str] = set()
 
+    @property
+    def host(self) -> str:
+        return urlparse(self.base_url).netloc or self.base_url
+
     def context_window(self, model: str) -> int:
         """The window this provider advertises for the model, or 0 when it does not say."""
         from ..core.context_window import advertised
         return advertised((self._catalog or {}).get(model))
 
     async def resolve_context_window(self, model: str) -> int:
-        """Like context_window, reading the provider's model list once if that is needed."""
-        if not self.context_window(model) and model not in self._window_checked:
-            self._window_checked.add(model)
+        """Like context_window, reading the provider's model list once if that is needed.
+
+        Needed when the model is not in the catalog yet, even if context_window has a
+        built-in fallback for it: the live list is the better answer.
+        """
+        unknown = model not in (self._catalog or {}) or not self.context_window(model)
+        if unknown and model not in self._window_checked:
             try:
                 await self.models()
             except AuthError:
-                raise
-            except ProviderError:
-                pass  # a provider that cannot list its models still answers requests
-            except NotImplementedError:
-                pass
+                raise               # not marked as checked: signing in again deserves a retry
+            except (ProviderError, NotImplementedError):
+                pass                # a provider that cannot list its models still answers requests
+            self._window_checked.add(model)
         return self.context_window(model)
 
     def fast_supported(self, model: str) -> bool:
@@ -171,6 +181,7 @@ class Provider:
                      tools: list[dict] | None = None,
                      max_tokens: int = 8192) -> AsyncIterator[Event]:
         raise NotImplementedError
+        yield                       # an async generator, like every override
 
     async def models(self) -> list[str]:
         raise NotImplementedError
@@ -448,22 +459,3 @@ def loads_arguments(raw: str) -> dict[str, Any]:
         else:
             raise ProviderError("model returned malformed tool arguments")
     return value if isinstance(value, dict) else {"value": value}
-
-
-async def with_retries(factory, attempts: int = 3, on_retry=None):
-    """Retry a request coroutine on transient errors."""
-    delay = 1.0
-    last: Exception | None = None
-    for attempt in range(attempts):
-        try:
-            return await factory()
-        except ProviderError as exc:
-            last = exc
-            if not exc.retryable or attempt == attempts - 1:
-                raise
-            wait = getattr(exc, "retry_after", None) or delay
-            if on_retry:
-                on_retry(exc, wait)
-            await asyncio.sleep(min(wait, 30))
-            delay *= 2
-    raise last if last else ProviderError("request failed")

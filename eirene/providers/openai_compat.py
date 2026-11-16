@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
 
 import httpx
 
@@ -34,10 +33,6 @@ class OpenAICompatible(Provider):
         self.static_models = list(static_models)
         self.extra_headers = dict(extra_headers or {})
         self._catalog: dict[str, dict] = {}
-
-    @property
-    def host(self) -> str:
-        return urlparse(self.base_url).netloc or self.base_url
 
     def headers(self) -> dict[str, str]:
         head = {"Content-Type": "application/json"}
@@ -190,10 +185,11 @@ def _finish_reason(chunk: dict) -> str:
 
 
 def _consume(chunk: dict, pending: dict[int, dict]) -> list:
-    events = []
+    events: list = []
     usage = chunk.get("usage")
     if isinstance(usage, dict):
-        events.append(Usage(to_int(usage.get("prompt_tokens")), to_int(usage.get("completion_tokens"))))
+        events.append(Usage(to_int(usage.get("prompt_tokens")), to_int(usage.get("completion_tokens")),
+                            to_int(as_dict(usage.get("prompt_tokens_details")).get("cached_tokens"))))
     choices = as_list(chunk.get("choices"))
     if not choices or not isinstance(choices[0], dict):
         return events

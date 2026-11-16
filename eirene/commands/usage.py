@@ -98,6 +98,12 @@ async def run(app, args: str) -> None:
         (f"{art.icon('tokens')} input", human_count(stats.input_tokens),
          f"{art.icon('up')} output", human_count(stats.output_tokens)),
         ("total", human_count(stats.total), "turns", str(len(stats.turns))),
+    ]
+    if stats.cached_input_tokens:
+        share = stats.cached_input_tokens / stats.input_tokens if stats.input_tokens else 0
+        metric_rows.append(("cached input", human_count(stats.cached_input_tokens),
+                            "of input", f"{share:.0%}"))
+    metric_rows += [
         ("context now", f"~{human_count(estimate_messages(app.session.messages))}",
          "open for", human_duration(stats.elapsed)),
     ]
@@ -138,4 +144,4 @@ async def run(app, args: str) -> None:
             cost_line.append(f"${cost:.6f}", style=styles["value"])
         _append_box_line(body, cost_line, width, styles)
     body.append(f"╰{'─' * width}╯", style=styles["frame"])
-    app.aside.show_content(body)
+    app.popup(body)

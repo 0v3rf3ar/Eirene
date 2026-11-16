@@ -22,6 +22,14 @@ def provider_history(messages, *, supports_tools=True):
     for message in messages:
         role = message.get("role")
         calls = message.get("tool_calls") or []
+        if message.get("context_state"):
+            # Session state Eirene recorded when it changed: with the request it arrived
+            # beside, or on its own when it changed while the model was working.
+            if message.get("role") == "user":
+                out.append({**message, "content": f"{message.get('content') or ''}\n\n{message.get('state_text', '')}"})
+            else:
+                out.append({"role": "user", "host_generated": True, "content": message.get("content", "")})
+            continue
         original = any(message.get(key) is not None for key in _METADATA)
         host = not original and (message.get("host_generated") is True or (
             "execution_memory" in message or (isinstance(message.get("content"), str) and message["content"] in _CONTROLS)
@@ -49,7 +57,8 @@ def _observation(data):
 
 def complete_tail(messages, limit):
     """Snapshot complete tool groups for side requests, even during active work."""
-    end, pending, group = len(messages), set(), None
+    end, group = len(messages), None
+    pending: set[str] = set()
     for index, message in enumerate(messages):
         calls = message.get("tool_calls") or []
         if message.get("role") == "assistant" and calls:
@@ -64,17 +73,3 @@ def complete_tail(messages, limit):
     while start > 0 and messages[start].get("role") == "tool":
         start -= 1
     return list(messages[start:end])
-
-
-def prior_history(messages, limit=24000):
-    rows, skipped = [], False
-    for message in reversed(provider_history(messages)):
-        role = message.get("role")
-        if role == "user" and not message.get("host_generated") and not skipped:
-            skipped = True
-            continue
-        text = str(message.get("content") or "").strip()
-        if text and role in {"user", "assistant", "tool", "system"}:
-            label = "tool " + message.get("name", "") if role == "tool" else role
-            rows.append(f"{label}: {text}")
-    return "\n\n".join(reversed(rows))[-limit:]

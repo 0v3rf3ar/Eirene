@@ -30,10 +30,10 @@ COMPACT_TOOLS = {
     "write_file", "edit_file", "run_command", "web_search", "web_fetch",
     "read_output", "read_attachment", "start_process", "poll_process", "stop_process", "list_processes",
 }
-PLUGIN_TOOLS = {"load_skill", "load_plugin_resource", "delegate_tasks", "plan_show", "plan_update", "plan_set_status"}
+PLUGIN_TOOLS = {"load_skill", "load_plugin_resource", "delegate_tasks", "plan"}
 BALANCED_TOOLS = COMPACT_TOOLS | {
     "read_image", "edit_files", "project_info",
-    "language_diagnostics", "find_symbol", "find_references",
+    "language_diagnostics",
 }
 
 

@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
 
 import httpx
 
@@ -31,10 +30,6 @@ class AnthropicCompatible(Provider):
         self.name = name
         self.static_models = list(static_models)
         self.extra_headers = dict(extra_headers or {})
-
-    @property
-    def host(self) -> str:
-        return urlparse(self.base_url).netloc or self.base_url
 
     def headers(self) -> dict[str, str]:
         head = {"Content-Type": "application/json", "anthropic-version": API_VERSION}
@@ -84,8 +79,13 @@ class AnthropicCompatible(Provider):
                                  "input_schema": spec.get("parameters", {})}
                                 for spec in tools]
         if self.host == "api.anthropic.com":
-            # Clones may reject or ignore this field, so only Anthropic's own API gets it.
+            # Clones may reject or ignore these fields, so only Anthropic's own API gets them.
+            # The top-level field caches the growing conversation; the marker on the system
+            # prompt keeps tools and instructions readable whatever happens to the messages.
             payload["cache_control"] = {"type": "ephemeral"}
+            if system:
+                payload["system"] = [{"type": "text", "text": system,
+                                      "cache_control": {"type": "ephemeral"}}]
         headers = self.headers()
         if self.fast_active(model):
             self._fast_request(payload, headers, model)
@@ -182,11 +182,11 @@ def _usage(usage: dict) -> Usage:
     usage = as_dict(usage)
     total = sum(to_int(usage.get(field)) for field in
                 ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-    return Usage(total, to_int(usage.get("output_tokens")))
+    return Usage(total, to_int(usage.get("output_tokens")), to_int(usage.get("cache_read_input_tokens")))
 
 
 def _consume(kind: str, chunk: dict, blocks: dict[int, dict]) -> list:
-    events = []
+    events: list = []
     if kind == "message_start":
         events.append(_usage(as_dict(as_dict(chunk.get("message")).get("usage"))))
     elif kind == "content_block_start":

@@ -5,7 +5,6 @@ from __future__ import annotations
 import copy
 import json
 from typing import Any, AsyncIterator
-from urllib.parse import urlparse
 
 import httpx
 
@@ -31,10 +30,6 @@ class Gemini(Provider):
     def __init__(self, api_key, base_url=DEFAULT_BASE, *, static_models=(), timeout=300.0):
         super().__init__(api_key, base_url or DEFAULT_BASE, timeout=timeout)
         self.static_models = list(static_models)
-
-    @property
-    def host(self) -> str:
-        return urlparse(self.base_url).netloc or self.base_url
 
     def headers(self) -> dict[str, str]:
         head = {"Content-Type": "application/json"}
@@ -168,10 +163,11 @@ def _finish(chunk: dict) -> str:
 
 
 def _consume(chunk: dict, calls: list[ToolCall], parts: list[dict] | None = None) -> list:
-    events = []
+    events: list = []
     usage = chunk.get("usageMetadata")
     if isinstance(usage, dict):
-        events.append(Usage(to_int(usage.get("promptTokenCount")), to_int(usage.get("candidatesTokenCount"))))
+        events.append(Usage(to_int(usage.get("promptTokenCount")), to_int(usage.get("candidatesTokenCount")),
+                            to_int(usage.get("cachedContentTokenCount"))))
     for candidate in as_list(chunk.get("candidates")):
         if not isinstance(candidate, dict):
             continue

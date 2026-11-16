@@ -160,6 +160,8 @@ million tokens:
 ```
 
 These numbers only illustrate the format. If any model used in the session has no rate, the estimate is unavailable.
+
+Providers that cache the start of a conversation charge less for the part they read back. When a provider reports it, `/usage` shows the cached share of the input. Add `"cached_input_per_million"` to a model's rates to price that share separately; without it, cached input is counted at the normal input rate.
 Subscriptions, caching and discounts can all make your real bill differ.
 
 ## Use less context

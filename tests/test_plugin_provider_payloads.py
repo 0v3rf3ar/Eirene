@@ -59,7 +59,7 @@ async def test_plugin_command_reaches_each_api_provider(key, config, box, tmp_pa
             return "mock-oauth-token"
         monkeypatch.setattr(provider.auth, "access_token", access_token)
         # Catalog discovery is covered separately; this test checks inference.
-        provider._context_checked.add("chosen-model")
+        provider._window_checked.add("chosen-model")
     if key == "ollama-local":
         provider.profile = LocalProfile("compact", 3, 16, 4, 0)
         async def prepare(model):

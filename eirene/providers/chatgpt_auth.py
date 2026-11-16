@@ -6,7 +6,6 @@ import asyncio
 import base64
 from contextlib import asynccontextmanager
 import hashlib
-import json
 import os
 import secrets
 import ssl

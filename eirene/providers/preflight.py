@@ -11,7 +11,7 @@ def invalid(position, reason):
 
 
 def validate_history(messages):
-    pending = {}
+    pending: dict = {}
     for position, message in enumerate(messages):
         role = message.get('role')
         if role == 'tool':

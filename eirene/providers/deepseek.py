@@ -8,7 +8,7 @@ import io
 import json
 import re
 
-from ..core.errors import AuthError, ProviderError
+from ..core.errors import ProviderError
 from .base import ToolCall
 from .openai_compat import OpenAICompatible
 
@@ -26,7 +26,6 @@ class DeepSeek(OpenAICompatible):
                  name="deepseek", timeout=300.0, reasoning_efforts=None):
         super().__init__(api_key, base_url, name=name, static_models=MODELS, timeout=timeout)
         self.reasoning_efforts = dict(reasoning_efforts or {})
-        self._context_checked: set[str] = set()
 
     def _positive_limit(self, model, key, fallback):
         value = self._catalog.get(model, {}).get(key)
@@ -38,18 +37,6 @@ class DeepSeek(OpenAICompatible):
 
     def output_limit(self, model):
         return self._positive_limit(model, "max_output_tokens", MAX_OUTPUT_TOKENS)
-
-    async def resolve_context_window(self, model):
-        if model not in self._catalog and model not in self._context_checked:
-            try:
-                await self.models()
-            except AuthError:
-                raise
-            except ProviderError:
-                # Model discovery may be unavailable while inference still works.
-                pass
-            self._context_checked.add(model)
-        return self.context_window(model)
 
     def supports_images(self, model):
         modalities = self._catalog.get(model, {}).get("input_modalities")

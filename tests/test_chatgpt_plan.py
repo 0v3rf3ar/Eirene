@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import ssl
-import sys
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -15,16 +14,13 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-if sys.version_info >= (3, 14):
-    from compression.zstd import decompress as zstd_decompress
-else:
-    from zstandard import decompress as zstd_decompress
+from compression.zstd import decompress as zstd_decompress
 
 from eirene.core.errors import AuthError, ProviderError
 from eirene.core.session import Session
 from eirene.core.usage import estimate_messages
 from eirene.providers import base, registry
-from eirene.providers.chatgpt_auth import ChatGPTAuth, ISSUER, PLAN_SCOPE, RESOURCE, TOKEN
+from eirene.providers.chatgpt_auth import ChatGPTAuth, ISSUER, PLAN_SCOPE, RESOURCE
 from eirene.providers.chatgpt_plan import ChatGPTPlan, to_responses_input
 
 
