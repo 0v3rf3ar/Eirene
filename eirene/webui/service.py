@@ -17,6 +17,7 @@ STATIC = Path(__file__).parent / "static"
 ASSETS = {"/": ("index.html", "text/html; charset=utf-8"), "/app.css": ("app.css", "text/css; charset=utf-8"),
           "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/favicon.svg": ("favicon.svg", "image/svg+xml"), "/eirene.png": ("eirene.png", "image/png"),
+          "/Geist.ttf": ("Geist.ttf", "font/ttf"), "/GeistMono.ttf": ("GeistMono.ttf", "font/ttf"),
           "/JetBrainsMono.ttf": ("JetBrainsMono.ttf", "font/ttf")}
 SESSION_ID = re.compile(r"^[0-9a-zA-Z_-]{6,64}$")
 PORTS = range(8470, 8500)
@@ -242,6 +243,8 @@ class WebUI:
                 "provider": config.provider or "", "model": config.model or "",
                 "providers": self.hub.providers(), "theme": str(config.get("theme", "default")),
                 "banner": _banner(),
+                # The terminal's accessibility settings: the page drops motion and spinners too.
+                "calm": bool(config.get("reduce_motion", False) or config.get("accessible_icons", False)),
                 "modes": [{"value": value, "label": label} for value, label in
                           (("manual", "manual"), ("accept", "accept-edits"), ("auto", "auto"), ("plan", "plan"))],
                 "terminal": sorted(self.hub.reserved() | ({self.hub.terminal.agent.session.id} if self.hub.terminal else set()))}

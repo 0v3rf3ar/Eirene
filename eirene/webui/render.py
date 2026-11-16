@@ -14,7 +14,7 @@ from ..core import user_shell
 
 # Polling tools only refresh an earlier line; they never get one of their own.
 HIDDEN_TOOLS = frozenset({"poll_process", "read_output"})
-PLAN_TOOLS = frozenset({"plan_update", "plan_set_status", "plan_clear"})
+PLAN_TOOLS = frozenset({"plan", "plan_update", "plan_set_status", "plan_clear"})
 SHELL_TOOLS = frozenset({"run_command", "start_process", "poll_process", "Bash", "BashOutput"})
 EDIT_TOOLS = frozenset({"write_file", "edit_file", "edit_files"})
 OUTPUT_LIMIT = 6000
@@ -23,7 +23,7 @@ VERBS = {
     "read_file": "Read", "read_attachment": "Read", "read_image": "View", "list_dir": "List",
     "glob": "Find", "search_text": "Search", "file_search": "Search", "find_symbol": "Symbol",
     "find_references": "References", "project_info": "Inspect", "list_processes": "Processes",
-    "web_search": "Web search", "web_fetch": "Fetch", "load_skill": "Skill",
+    "web_search": "Web search", "web_fetch": "Fetch", "load_skill": "Skill", "remember": "Remember", "symbol_info": "Symbol",
     "language_diagnostics": "Diagnostics", "browser_inspect": "Inspect", "browser_interact": "Browse",
     "browser_screenshot": "Screenshot", "http_request": "Request", "stop_process": "Stop",
     "delegate_tasks": "Delegate", "request_full_access": "Access", "ask_user": "Ask",

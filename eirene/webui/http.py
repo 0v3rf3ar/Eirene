@@ -108,7 +108,7 @@ class Server:
             await asyncio.gather(*self._connections, return_exceptions=True)
             try:
                 await asyncio.wait_for(self._server.wait_closed(), 2)
-            except (asyncio.TimeoutError, Exception):  # noqa: BLE001 - shutting down regardless
+            except (asyncio.TimeoutError, Exception):  # noqa: BLE001, S110 - shutting down regardless
                 pass
             self._server = None
 
@@ -122,13 +122,14 @@ class Server:
         except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         except Exception:  # noqa: BLE001 - one bad connection must not take the server down
-            pass
+            from ..core.logging import ignored
+            ignored("web interface: connection")
         finally:
             self._connections.discard(task)
             try:
                 writer.close()
                 await writer.wait_closed()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001, S110 - the peer may already have gone
                 pass
 
     async def _exchange(self, reader, writer) -> None:
@@ -233,7 +234,7 @@ class Server:
             if aclose is not None:
                 try:
                     await aclose()
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001, S110 - the stream is being abandoned anyway
                     pass
 
 

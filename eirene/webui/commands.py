@@ -60,7 +60,7 @@ class _Aside:
         self.open = False
 
     def show_content(self, content, *args, **kwargs) -> None:
-        self._app.popup(text_of(content))
+        self._app.popup(content)
 
     def close(self) -> None:
         self.open = False
@@ -153,9 +153,21 @@ class WebApp:
         self._hub.emit(self._session, {"t": "notice", "text": str(text), "transient": False,
                                        "kind": kind, "markdown": bool(markdown)})
 
-    def popup(self, text: str, title: str = "") -> None:
+    def popup(self, content: Any, title: str = "") -> None:
         """The terminal's floating window: the page opens one over the conversation."""
-        self._hub.emit(self._session, {"t": "popup", "title": title or self._title, "text": unframe(text)})
+        self._hub.emit(self._session, {"t": "popup", "title": title or self._title,
+                                       "text": unframe(text_of(content))})
+
+    async def show(self, content: Any) -> None:
+        text = text_of(content).strip()
+        if text:
+            self.panel(text)
+
+    async def echo_user(self, text: str) -> None:
+        self._hub.emit(self._session, {"t": "user", "text": str(text).strip()})
+
+    def settle_status(self) -> None:
+        return None
 
     def panel(self, text: str) -> None:
         self._hub.emit(self._session, {"t": "panel", "text": text})

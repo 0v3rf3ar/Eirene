@@ -31,7 +31,7 @@ The interface is for you alone, and is built so a web page or another user on th
   without it shows a locked screen.
 - **Only its own name.** Requests that arrive under another host name are refused, which defeats pages that try to
   reach a local server through DNS tricks, and requests from other sites are refused too.
-- **Nothing loaded from outside.** The page has no external scripts, fonts or images (its JetBrains Mono font is served by Eirene itself, under the SIL Open Font License), and its content policy allows
+- **Nothing loaded from outside.** The page has no external scripts, fonts or images (its Geist, Geist Mono and JetBrains Mono fonts are served by Eirene itself, under the SIL Open Font License), and its content policy allows
   nothing else.
 
 Treat the link like a password: anyone who has it can use Eirene as you, in your folders.

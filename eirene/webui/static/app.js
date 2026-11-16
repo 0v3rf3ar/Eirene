@@ -71,13 +71,25 @@ const toHex = (c) => '#' + c.map((v) => Math.round(Math.max(0, Math.min(255, v))
 // mix(a, b, t): t of a over b
 function mix(a, b, t) { const x = rgb(a), y = rgb(b); return toHex(x.map((v, i) => v * t + y[i] * (1 - t))); }
 
+// WCAG contrast of two colours, and the least mix of fg into bg that reaches a wanted ratio.
+function contrast(a, b) {
+  const lum = (hex) => { const [r, g, bl] = rgb(hex).map((v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * bl; };
+  const x = lum(a), y = lum(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+function readable(fg, bg, start, ratio = 4.5) {
+  let t = start;
+  while (t < 1 && contrast(mix(fg, bg, t), bg) < ratio) t += 0.02;
+  return mix(fg, bg, Math.min(t, 1));
+}
+
 function applyTheme(theme) {
   const root = document.documentElement;
   const dark = theme.dark !== false;
   const v = {
     '--bg': theme.bg, '--fg': theme.fg, '--accent': theme.accent, '--ok': theme.ok, '--err': theme.err,
     '--warn': theme.warn, '--panel': theme.panel,
-    '--muted': mix(theme.fg, theme.bg, 0.62), '--faint': mix(theme.fg, theme.bg, 0.4),
+    '--muted': readable(theme.fg, theme.bg, 0.62), '--faint': readable(theme.fg, theme.bg, 0.4),
     '--line': mix(theme.accent, theme.bg, 0.38),
     '--user': mix(theme.panel, theme.fg, 0.93),
     '--side': dark ? mix('#000000', theme.bg, 0.24) : mix('#000000', theme.bg, 0.05),
@@ -423,8 +435,10 @@ function renderDiffInto(box) {
 const SPIN = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 let spinAt = 0;
 setInterval(() => {
+  // The terminal's accessible settings apply here too: no spinner, a plain marker instead.
+  const still = document.documentElement.hasAttribute('data-calm');
   spinAt = (spinAt + 1) % SPIN.length;
-  for (const node of $$('.tool.run .ico')) node.textContent = SPIN[spinAt];
+  for (const node of $$('.tool.run .ico')) node.textContent = still ? '*' : SPIN[spinAt];
 }, 90);
 
 function toolNode(info) {
@@ -493,7 +507,17 @@ function shellRow(command, output, exit, seconds, done) {
 
 // ---- live events ---------------------------------------------------------------------------
 
-function endReply() { L.reply = null; }
+// What a screen reader hears: a streamed answer is announced once it is whole, not chunk by chunk.
+function announce(text, urgent = false) {
+  const node = $(urgent ? '#announceNow' : '#announce');
+  if (!node) return;
+  node.textContent = '';
+  setTimeout(() => { node.textContent = String(text).replace(/\s+/g, ' ').trim().slice(0, 600); }, 30);
+}
+function endReply() {
+  if (L.reply && L.reply.live && L.reply.text.trim()) announce('Eirene: ' + L.reply.text);
+  L.reply = null;
+}
 function endThought() { if (L.thought) { L.thought.el.classList.remove('live'); if (!L.thought.text.trim()) L.thought.el.remove(); } L.thought = null; }
 
 function paintReply() {
@@ -582,7 +606,7 @@ function apply(ev) {
     case 'cleared': clearTranscript(); hideDecision(); transcript.append(welcome()); crumb(); loadSessions(); break;
     case 'copy': navigator.clipboard.writeText(ev.text).then(() => toast('copied'), () => toast('could not copy', true)); break;
     case 'aside_start': {
-      const win = floatWindow('btw', 'side question · not saved');
+      const win = floatWindow('btw', 'side question · not saved', true);
       const md = el('div', { class: 'reply flat md', 'aria-live': 'polite' });
       win.body.replaceChildren(el('div', { class: 'fl-q', dir: 'auto', text: ev.question }), md, el('div', { class: 'fl-wait', text: 'thinking…' }));
       L.aside = { win, md, text: '' }; break;
@@ -606,7 +630,7 @@ function apply(ev) {
       if (ev.stage === 'complete') { L.compaction?.remove(); L.compaction = null; }
       else if (!L.compaction) L.compaction = put(el('div', { class: 'note', text: 'compacting context…' }));
       break;
-    case 'failed': endReply(); endThought(); put(el('div', { class: 'note fail', text: ev.text })); break;
+    case 'failed': endReply(); endThought(); put(el('div', { class: 'note fail', text: ev.text })); announce('Failed: ' + ev.text, true); break;
     case 'turn_done': endReply(); endThought(); break;
     case 'idle': endReply(); endThought(); S.running = false; chrome(); loadSessions(); break;
     case 'status': S.status = ev; footer(); chrome(); break;
@@ -647,7 +671,7 @@ function renderPlan(ev) {
 
 const FLOATS = new Map();
 
-function floatWindow(key, title) {
+function floatWindow(key, title, centered = false) {
   let win = FLOATS.get(key);
   if (win && win.el.isConnected) {
     win.title.textContent = title; win.body.replaceChildren(); win.el.classList.remove('wide');
@@ -660,6 +684,16 @@ function floatWindow(key, title) {
   const node = el('div', { class: 'float', role: 'dialog', 'aria-label': title, tabindex: '-1' }, head, body);
   win = { el: node, title: titleNode, body, key };
   FLOATS.set(key, win);
+  if (centered) {
+    // A side question takes the middle of the page, over a blurred veil; a click on the veil closes it.
+    const veil = el('div', { class: 'float-veil' }, node);
+    veil.addEventListener('pointerdown', (event) => { if (event.target === veil) closeFloat(key); });
+    win.veil = veil; node.classList.add('centered');
+    document.body.append(veil);
+    node.addEventListener('keydown', (event) => { if (event.key === 'Escape') { event.stopPropagation(); closeFloat(key); } });
+    node.focus({ preventScroll: true });
+    return win;
+  }
   document.body.append(node);
   const offset = (FLOATS.size - 1) * 28;
   node.style.left = Math.max(12, Math.round((innerWidth - node.offsetWidth) / 2) + offset) + 'px';
@@ -684,7 +718,7 @@ function floatWindow(key, title) {
 function closeFloat(key) {
   const win = FLOATS.get(key);
   if (!win) return;
-  win.el.remove(); FLOATS.delete(key);
+  (win.veil || win.el).remove(); FLOATS.delete(key);
   if (key === 'btw') L.aside = null;
   if (!S.readonly && !S.decision && $('#modal').hidden) input.focus({ preventScroll: true });
 }
@@ -796,7 +830,7 @@ function chrome() {
   // A question with options is answered in this same box; every other decision is answered above it.
   const asking = !!S.decision && S.decision.kind === 'choice';
   input.disabled = S.readonly || (!!S.decision && !asking);
-  input.placeholder = asking ? 'or type your own answer' : S.decision ? 'answer the question above…' : (S.shell ? 'run a shell command' : 'Ask Eirene anything · / for commands · @ for files');
+  input.placeholder = asking ? 'or type your own answer' : S.decision ? 'answer the question above…' : (S.shell ? 'run a shell command' : 'Ask anything...');
   $('#send').hidden = S.running && !asking;
   $('#stop').hidden = !S.running || asking;
   $('#send').disabled = blocked && !asking;
@@ -1007,8 +1041,10 @@ function placeCaret() {
   const rtl = composerDir() === 'rtl';
   mirror.style.direction = rtl ? 'rtl' : 'ltr';
   mirror.style.width = input.clientWidth + 'px';
-  mirror.style.font = style.font; mirror.style.letterSpacing = style.letterSpacing;
-  mirror.style.lineHeight = style.lineHeight; mirror.style.tabSize = style.tabSize;
+  // Copied property by property: the `font` shorthand reads back empty in some browsers, and the
+  // mirror would then be measured in the page font instead of the input's.
+  for (const name of ['fontFamily', 'fontSize', 'fontWeight', 'fontStyle', 'fontStretch', 'fontVariantLigatures', 'fontKerning',
+                      'letterSpacing', 'wordSpacing', 'lineHeight', 'tabSize', 'textTransform', 'textIndent']) mirror.style[name] = style[name];
   const at = input.selectionStart;
   mirror.textContent = input.value.slice(0, at);
   const next = input.value.slice(at, at + 1);
@@ -1022,6 +1058,7 @@ function placeCaret() {
 for (const type of ['keyup', 'keydown', 'click', 'mouseup', 'focus', 'blur', 'scroll']) input.addEventListener(type, queueCaret);
 document.addEventListener('selectionchange', () => { if (document.activeElement === input) queueCaret(); });
 window.addEventListener('resize', queueCaret);
+if (document.fonts) document.fonts.addEventListener('loadingdone', queueCaret);   // widths change when a font arrives
 input.addEventListener('input', () => {
   fieldBox.classList.add('typing'); clearTimeout(typingTimer);
   typingTimer = setTimeout(() => fieldBox.classList.remove('typing'), 700);
@@ -1104,7 +1141,8 @@ function updateMenu() {
   if (S.shell) { closeMenu(); return; }
   if (/^\/[^\s]*$/.test(text)) {
     const typed = text.slice(1).toLowerCase();
-    openMenu('slash', S.commands.filter((c) => c.name.startsWith(typed)), '');
+    // Terminal-only commands stay out of the menu; typed in full they still explain themselves.
+    openMenu('slash', S.commands.filter((c) => !c.terminal && c.name.startsWith(typed)), '');
     return;
   }
   const at = /(^|\s)@([^\s@]*)$/.exec(text.slice(0, input.selectionStart));
@@ -1301,6 +1339,7 @@ function showDecision(ev) {
   const send = async (value, tab) => {
     try { await api(`decisions/${S.cur.id}/${ev.id}`, { method: 'POST', body: { value, tab: tab || 0 } }); } catch (error) { toast(error.message, true); }
   };
+  announce(ev.t === 'approval' ? `Approval needed: ${ev.verb || ''} ${ev.label || ''}. ${ev.reason || ''}` : `Question: ${ev.question || ''}`, true);
   if (ev.t === 'approval') {
     // A command is shown once, in its own block below; everything else names its target here.
     box.append(el('div', { class: 'hd' }, el('span', { class: 'tag', text: '⚠ allow?' }),
@@ -1402,6 +1441,17 @@ document.addEventListener('keydown', (event) => {
   if (k === 'y' || k === 'enter') { event.preventDefault(); d.answer('yes'); }
   else if (k === 'a') { event.preventDefault(); d.answer('always'); }
   else if (k === 'n' || k === 'escape') { event.preventDefault(); d.answer('no'); }
+});
+
+// Typing anywhere on the page goes to the message box, as in a terminal: after a click on the
+// transcript or the background, the next key lands in the input instead of nowhere.
+document.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return;
+  if (event.key.length !== 1 || S.readonly || input.disabled || document.activeElement === input) return;
+  if (!$('#modal').hidden) return;
+  const target = event.target;
+  if (target && target.closest && target.closest('input, textarea, select, button, a, summary, [contenteditable], [role="option"], [role="listbox"]')) return;
+  input.focus({ preventScroll: true });
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1699,6 +1749,7 @@ async function start() {
   try {
     const [state, themes] = await Promise.all([api('state'), api('themes')]);
     S.state = state; S.themes = themes;
+    document.documentElement.toggleAttribute('data-calm', !!state.calm);
     S.theme = themes.find((t) => t.key === state.theme) || themes.find((t) => t.key === 'default') || themes[0];
     document.body.classList.toggle('no-thinking', !S.prefs.thinking);
     applyTheme(S.theme);

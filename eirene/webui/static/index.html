@@ -62,7 +62,7 @@
       <div id="composer" class="composer">
         <span id="marker" class="marker" aria-hidden="true">❯</span>
         <div class="field">
-          <textarea id="input" rows="1" placeholder="Ask Eirene anything · / for commands · @ for files" aria-label="Message Eirene" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send"></textarea>
+          <textarea id="input" rows="1" placeholder="Ask anything..." aria-label="Message Eirene" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send"></textarea>
           <span id="caret" class="caret" aria-hidden="true"></span>
         </div>
         <button id="attach" class="send attach" type="button" aria-label="Attach files" title="Attach files (or drop them anywhere)"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path d="M20 11.2l-8.1 8.1a5 5 0 0 1-7.1-7.1l8.5-8.5a3.3 3.3 0 0 1 4.7 4.7L9.4 16.9a1.7 1.7 0 0 1-2.4-2.4l7.8-7.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -90,6 +90,8 @@
 
 <div id="modal" class="modal" hidden><div class="sheet" role="dialog" aria-modal="true" id="sheet"></div></div>
 <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+<div id="announce" class="sr-only" role="status" aria-live="polite"></div>
+<div id="announceNow" class="sr-only" role="alert" aria-live="assertive"></div>
 <noscript><p style="padding:2rem;font-family:monospace">Eirene's web interface needs JavaScript.</p></noscript>
 <script src="app.js" defer></script>
 </body>

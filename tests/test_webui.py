@@ -11,10 +11,10 @@ import pytest
 
 from eirene.core import paths, user_shell
 from eirene.core.config import Config
-from eirene.core.session import Message, Session
+from eirene.core.session import Session
 from eirene.providers.base import Done, TextDelta, ThinkingDelta, ToolCall
 from eirene.webui import render
-from eirene.webui.http import Request, Response, Server, json_response, sse
+from eirene.webui.http import Response, Server, json_response, sse
 from eirene.webui.hub import EventLog
 from eirene.webui.service import WebUI, themes
 from test_agent import Script
@@ -982,9 +982,11 @@ async def test_files_do_not_go_with_a_command_and_need_the_key_and_a_live_sessio
 
 
 async def test_the_bundled_font_is_served_to_the_page(client):
-    res = await client.get("/JetBrainsMono.ttf")
-    assert res.status_code == 200 and res.content[:4] in {b"\x00\x01\x00\x00", b"true", b"OTTO"}
-    assert "JetBrainsMono.ttf" in (await client.get("/app.css")).text
+    css = (await client.get("/app.css")).text
+    for name in ("Geist.ttf", "GeistMono.ttf", "JetBrainsMono.ttf"):
+        res = await client.get("/" + name)
+        assert res.status_code == 200 and res.content[:4] in {b"\x00\x01\x00\x00", b"true", b"OTTO"}
+        assert name in css
 
 
 # ---- the secret path prefix ----------------------------------------------------------------------
@@ -1126,3 +1128,25 @@ def test_terminal_boxes_become_plain_lines():
     from eirene.webui.commands import unframe
     box = "╭─ sandbox ──────╮\n│ Status   Ready │\n├────────────────┤\n│ Mode     auto  │\n╰────────────────╯"
     assert unframe(box) == "Status   Ready\n\nMode     auto"
+
+
+async def test_the_terminals_accessibility_settings_reach_the_page(ui, client):
+    assert (await client.get("/api/state")).json()["calm"] is False
+    ui.config.set("reduce_motion", True)
+    assert (await client.get("/api/state")).json()["calm"] is True
+    ui.config.set("reduce_motion", False)
+    ui.config.set("accessible_icons", True)
+    assert (await client.get("/api/state")).json()["calm"] is True
+    css = (await client.get("/app.css")).text
+    assert ":root[data-calm]" in css and "prefers-reduced-motion" in css
+
+
+async def test_the_page_can_speak_to_a_screen_reader_and_blur_behind_a_side_question(client):
+    page = (await client.get("/")).text
+    assert 'id="announce"' in page and 'aria-live="polite"' in page
+    assert 'id="announceNow"' in page and 'aria-live="assertive"' in page
+    script = (await client.get("/app.js")).text
+    assert "Approval needed" in script and "function announce(" in script
+    assert "!c.terminal && c.name.startsWith(typed)" in script, "the menu offers only what runs in the browser"
+    css = (await client.get("/app.css")).text
+    assert ".float-veil" in css and "backdrop-filter: blur" in css and ".sr-only" in css

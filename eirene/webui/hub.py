@@ -220,8 +220,9 @@ class Hub:
         try:
             await ws.agent.close()
             ws.agent.session.close()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:  # noqa: BLE001 - closing one conversation must not block the rest
+            from ..core.logging import ignored
+            ignored("web interface: closing a session")
 
     def _later(self, coroutine) -> None:
         task = asyncio.ensure_future(coroutine)
@@ -414,7 +415,8 @@ class Hub:
         try:
             self.config.save()
         except Exception:  # noqa: BLE001 - the change still applies to this run
-            pass
+            from ..core.logging import ignored
+            ignored("web interface: saving the config")
 
     def attach(self, ws: WebSession, name: str, data: bytes) -> dict:
         """Keep a file the page uploaded, to go with the next message."""
