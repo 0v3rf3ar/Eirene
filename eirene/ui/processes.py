@@ -82,10 +82,6 @@ class ProcessBar(Static):
         for label, value in rows:
             options.append((f"view:{value}", label, "View output · S stops it"))
         options += [
-            (f"provider:{value}", label, "Stop provider command")
-            for label, value in activity.provider_commands()
-        ]
-        options += [
             (f"foreground:{value}", label, "Stop foreground command")
             for label, value in shell.active()
         ]
@@ -97,9 +93,7 @@ class ProcessBar(Static):
         )
         if choice:
             action, _, value = choice.partition(":")
-            if action == "provider":
-                self.app.say(await activity.stop_provider_command(value))
-            elif action == "foreground":
+            if action == "foreground":
                 self.app.say(await shell.stop_active(value))
             else:
                 from .output import OutputScreen

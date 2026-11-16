@@ -204,7 +204,7 @@ def read_stdin(prompt: str) -> str | None:
                     state["over"] = True
                     break
                 chunks.append(chunk)
-        except Exception:  # noqa: BLE001 - an unreadable stdin is treated as empty
+        except Exception:  # noqa: BLE001, S110 - an unreadable stdin is treated as empty
             pass
         finally:
             began.set()

@@ -14,9 +14,8 @@ from ..scheduling.base import Task, load_tasks, save_tasks
 from ..scheduling import worktree
 from ..scheduling.history import finished_runs, last_start, load_output, remove_history
 from ..ui import art
-from ..ui.chat import Block
 from . import register
-from .routine_options import (Cancelled, choice, pick_mcp, pick_model, pick_skills, pick_tools,
+from .routine_options import (Cancelled, _clip, choice, pick_mcp, pick_model, pick_skills, pick_tools,
                               text, with_mcp)
 
 
@@ -29,7 +28,7 @@ async def run(app, args: str) -> None:
     engine = backend()
     # Each status is a scheduler query (schtasks, systemctl, launchctl); off the UI loop.
     states = await asyncio.to_thread(_states, tasks, engine)
-    await app.push(Block(_overview(tasks, engine, states)))
+    await app.show(_overview(tasks, engine, states))
 
     options = [(task.id, task.name, _last_line(task)) for task in tasks]
     options.append(("", "done", ""))
@@ -132,7 +131,7 @@ async def _routine(app, engine, tasks: list[Task], task: Task) -> None:
     elif action == "history":
         await _history(app, task, runs)
     elif action == "details":
-        await app.push(Block(_details(task)))
+        await app.show(_details(task))
     elif action == "edit":
         await _edit(app, tasks, task)
     elif action == "run":
@@ -277,7 +276,7 @@ async def _copies(app, task: Task, copies) -> None:
     for path in copies:
         body.append(f"  {path}\n")
     body.append("\n  bring commits back with: git fetch PATH eirene/RUN_ID\n", style="dim")
-    await app.push(Block(body))
+    await app.show(body)
     choice = await app.ask_choice(f"discard {len(copies)} kept "
                                   f"cop{'y' if len(copies) == 1 else 'ies'}?", [
         ("keep", "keep them", "review first"),
@@ -347,7 +346,7 @@ async def _show_run(app, task: Task, item: dict | None) -> None:
         body.append(output)
     elif item.get("event") == "finished" and not saved:
         body.append("\n  no saved output for this run\n", style="dim")
-    await app.push(Block(body))
+    await app.show(body)
 
 
 def _details(task: Task) -> Text:
@@ -433,8 +432,3 @@ def _when(ts) -> str:
         return time.strftime("%Y-%m-%d %H:%M", time.localtime(float(ts)))
     except (TypeError, ValueError, OverflowError):
         return "unknown time"
-
-
-def _clip(text: str, limit: int) -> str:
-    text = " ".join(str(text or "").split())
-    return text if len(text) <= limit else text[:limit - 1] + "…"

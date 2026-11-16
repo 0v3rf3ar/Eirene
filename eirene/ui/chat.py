@@ -455,7 +455,7 @@ class AnswerBlock(OpensLinks, Block):
 # Read-only lookups that gather context. Consecutive ones share one group.
 EXPLORE_TOOLS = frozenset({
     "read_file", "read_attachment", "read_image", "list_dir", "glob", "search_text",
-    "file_search", "find_symbol", "find_references", "project_info", "list_processes",
+    "file_search", "find_symbol", "find_references", "symbol_info", "project_info", "list_processes",
     "web_search", "web_fetch", "Read", "NotebookRead", "Glob", "Grep", "LS",
     "WebSearch", "WebFetch",
 })
@@ -471,7 +471,7 @@ TOOL_VERBS = {
     "project_info": "Inspect", "list_processes": "Processes",
     "web_search": "Web search", "WebSearch": "Web search",
     "web_fetch": "Fetch", "WebFetch": "Fetch",
-    "load_skill": "Skill", "language_diagnostics": "Diagnostics",
+    "load_skill": "Skill", "language_diagnostics": "Diagnostics", "remember": "Remember", "symbol_info": "Symbol",
     "browser_inspect": "Inspect", "browser_interact": "Browse",
     "browser_screenshot": "Screenshot", "http_request": "Request",
     "stop_process": "Stop", "delegate_tasks": "Delegate",

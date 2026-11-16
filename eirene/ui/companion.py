@@ -6,6 +6,8 @@ import os
 import random
 import sys
 import time
+
+from textual.css.query import NoMatches
 from functools import lru_cache
 from pathlib import Path
 
@@ -255,7 +257,10 @@ class Companion(Container):
 
     def refresh_companion(self):
         config = self.app.config
-        status = self.app.status
+        try:
+            status = self.app.status
+        except NoMatches:
+            return                  # the application is closing and its widgets are gone
         now = time.monotonic()
         waiting = (self._asked_question or self._pending_questions > 0 or
                    self.app.permission.waiting or

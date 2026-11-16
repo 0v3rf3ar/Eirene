@@ -7,7 +7,6 @@ from rich.text import Text
 from ..core import paths
 from ..core.errors import CommandError
 from ..ui import art
-from ..ui.chat import Block
 from . import register
 
 
@@ -27,7 +26,7 @@ async def run(app, args: str) -> None:
         body.append(f"{art.icon('skill')} no skills yet\n", style="bold")
         body.append(f"  drop .md files in {paths.skills_dir()}\n", style="dim")
         body.append("  each one is added to the prompt when enabled\n", style="dim")
-        await app.push(Block(body))
+        await app.show(body)
         return
 
     selected = ""

@@ -71,4 +71,4 @@ async def run(app, args):
     for note in notes:
         _append_box_line(body, note, width, styles, styles["muted"])
     body.append("╰" + "─" * width + "╯", style=styles["frame"])
-    app.aside.show_content(body)
+    app.popup(body)

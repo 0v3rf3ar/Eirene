@@ -45,11 +45,10 @@ async def run(app, args: str) -> None:
         except EireneError as exc:
             raise CommandError(exc.user_message()) from exc
         app._webui = ui
-    app.say(f"web interface on {ui.address}")
-    app.say(f"open {ui.url}")
-    app.say("only this computer can reach it, and only through that link; /webui stop closes it")
+    app.say(ui.url)
     try:
         from ..ui import links
         await asyncio.wait_for(asyncio.to_thread(links.open_external, ui.url), 5)
     except Exception:  # noqa: BLE001 - the link above works if no browser opens
-        pass
+        from ..core.logging import ignored
+        ignored("webui: opening the browser")

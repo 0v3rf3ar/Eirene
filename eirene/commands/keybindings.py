@@ -13,4 +13,4 @@ async def run(app, args: str) -> None:
         body.append(f"{key:<18}", style="bold")
         body.append(f"{meaning}\n", style="dim")
     body.remove_suffix("\n")
-    app.aside.show_content(body)
+    app.popup(body)

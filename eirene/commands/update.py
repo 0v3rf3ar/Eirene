@@ -98,8 +98,7 @@ async def run(app, args: str) -> None:
     except (updates.UpdateError, OSError, TimeoutError) as exc:
         view.step(f"Update failed: {exc}", "fail")
     finally:
-        if not getattr(app.status, "active", False):
-            app.status.stop()
+        app.settle_status()
 
 
 def _show_windows_command(app, release: updates.Release) -> str:
@@ -114,7 +113,7 @@ def _show_windows_command(app, release: updates.Release) -> str:
     body.append(f"It downloads {release.tag}, verifies its SHA-256 checksum, waits for every\n"
                 "Eirene window to close, then replaces the executable. Start Eirene again\n"
                 "afterwards; your sessions and settings are kept.")
-    app.aside.show_content(body)
+    app.popup(body)
     return (f"Eirene {release.version} is available (current: {__version__}). "
             "Run the update command shown in the panel"
             + (" (copied to your clipboard)." if copied else "."))

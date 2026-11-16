@@ -5,7 +5,6 @@ from __future__ import annotations
 from rich.text import Text
 
 from ..core import plans
-from ..ui.chat import Block
 from . import register
 
 
@@ -19,4 +18,4 @@ async def run(app, args: str) -> None:
         if confirmed == "yes":
             app.say(plans.clear(app.sandbox.root, app.session.id))
         return
-    await app.push(Block(Text(plans.load(app.sandbox.root, app.session.id).render())))
+    await app.show(Text(plans.load(app.sandbox.root, app.session.id).render()))

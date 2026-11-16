@@ -44,8 +44,8 @@ def lookup(name: str, app=None) -> Command | None:
 
 def _load() -> None:
     from . import (agents, bg, btw, clear, compact, companion, config, connect, diff, exit as exit_cmd, plan, plugins,
-                   help as help_cmd, keybindings, mcp, model, notification, pwd, restart, schedule, sessions, skills,
-                   fast, permissions, recap, review, sandbox, search_api, snow, subagents, prompt_suggest, routines, theme, think, update, usage, webui)  # noqa: F401
+                   help as help_cmd, keybindings, mcp, memory, model, notification, pwd, restart, schedule, sessions, skills,
+                   fast, permissions, recap, review, sandbox, search_api, snow, subagents, prompt_suggest, routines, theme, think, undo, update, usage, webui)  # noqa: F401
 
 
 async def dispatch(app, text: str) -> None:

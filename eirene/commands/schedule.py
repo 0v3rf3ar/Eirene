@@ -13,7 +13,6 @@ from ..core.errors import CommandError, SchedulerError
 from ..scheduling import backend
 from ..scheduling.base import Task, load_tasks, new_id, parse_schedule, save_tasks
 from ..ui import art
-from ..ui.chat import Block
 from . import register
 from .routine_options import (Cancelled as _Cancelled, choice as _choice, pick_mcp, pick_model,
                               pick_skills, pick_tools, text as _text, with_mcp)
@@ -131,8 +130,7 @@ async def _build(app, engine, prompt: str) -> Task | None:
                 tools=tools, mcp_servers=servers, skills=skills, workspace=workspace, run_signed_out=signed_out, signed_out_logon=logon)
 
     keyring = app.config.get("credential_store", "file") == "keyring"
-    await app.push(Block(_summary(task, show_signed_out=engine.supports_signed_out,
-                                  keyring=keyring)))
+    await app.show(_summary(task, show_signed_out=engine.supports_signed_out, keyring=keyring))
     confirm = await app.ask_choice(
         f"create '{name}'?",
         [("yes", "yes, install it", engine.name), ("no", "no", "")])

@@ -370,10 +370,6 @@ class DiffPanel(VerticalScroll):
             # reload: every row redraws itself at its new size.
             self.reload()
 
-    def show_diff(self) -> None:
-        self._viewing = True
-        self.fit(self.app.size.width)
-
     def show_chat(self) -> None:
         self._viewing = False
         self.fit(self.app.size.width)

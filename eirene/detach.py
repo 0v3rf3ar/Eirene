@@ -482,7 +482,7 @@ class Host:
             return
         try:
             driver.suspend_application_mode()
-        except Exception:  # noqa: BLE001 - the terminal is already gone
+        except Exception:  # noqa: BLE001, S110 - the terminal is already gone
             pass
         self._to_void()
         try:

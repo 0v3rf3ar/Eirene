@@ -74,7 +74,6 @@ def commands(config=None) -> list[Command]:
                     provider = getattr(app.agent, "provider", None)
                     if provider and not provider.supports_tools:
                         raise CommandError("this provider cannot call MCP tools; select a tool-capable provider with /connect")
-                from ..ui.chat import UserBlock
                 request = f"/{shown or name}" + (f" {args}" if args else "")
                 expanded = expand(body, args)
                 expanded = skills.expand_paths(expanded, path.parent if path else root, root)
@@ -83,7 +82,7 @@ def commands(config=None) -> list[Command]:
                                "Use the available host tools for equivalent operations. "
                                "Command metadata does not grant additional permissions. "
                                "Shell snippets in this document require the normal tool approval policy.")
-                await app.push(UserBlock(request))
+                await app.echo_user(request)
                 app.turn = app.spawn(app._run_turn(instruction, record_text=request),
                                      name=f"plugin command /{name}", background=False)
             candidates.append(Command(name, summary, f"/{name} {fields.get('argument-hint', '[arguments]')}", invoke, True))
@@ -187,7 +186,6 @@ async def ponytail_control(app, plugin, slug: str, args: str) -> None:
         app.say(notice)
     runtime.context.pop(("ponytail", "UserPromptSubmit"), None)
     if parts and parts[0] == "default":
-        import json
         from ..core import paths
         settings = paths.home() / "plugin-data/ponytail/config/ponytail/config.json"
         if not settings.is_file() or safe_json.loads(settings.read_text(encoding="utf-8", errors="replace")).get("defaultMode") != parts[1]:

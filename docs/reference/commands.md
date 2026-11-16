@@ -26,6 +26,8 @@ Type `/` to browse commands, or run `/help`. Commands that open a menu expect yo
 | `/review [base]` | [Read-only review](../guides/code-review.md) of working changes, or changes against a Git revision. |
 | `/security-review [base]` | [The same, looking for exploitable vulnerabilities](../guides/code-review.md#security-reviews). |
 | `/diff [on\|off]` | [Toggle a side panel](../guides/terminal-interface.md#follow-what-eirene-is-doing) of uncommitted Git changes. |
+| `/undo` | Put back the files the last turn changed with its file tools; run it again to go back another turn. A file changed again since is left alone, and commands the turn ran are named but not undone. |
+| `/memory`, `/memory add <text>`, `/memory edit <n> <text>`, `/memory delete <n>`, `/memory clear` | [Show or change the notes](../guides/project-instructions.md#project-notes) Eirene keeps about this project between sessions. |
 | `/plan`, `/plan clear` | [Show or clear](../guides/plans.md) the session plan. |
 | `/sessions` | [Choose a session](../guides/sessions.md#find-and-switch-sessions) in this workspace. |
 | `/sessions search TEXT` | Find sessions by text. |

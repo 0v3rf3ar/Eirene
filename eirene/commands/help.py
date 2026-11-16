@@ -108,4 +108,4 @@ def build(available) -> Text:
 
 @register("help", "show this menu")
 async def run(app, args: str) -> None:
-    app.aside.show_content(build(commands(app)))
+    app.popup(build(commands(app)))
