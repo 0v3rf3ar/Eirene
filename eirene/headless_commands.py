@@ -18,9 +18,6 @@ class HeadlessApp:
         self.choices, self.inputs = list(choices or []), list(inputs or [])
         self.turn = None
         self.theme = "textual-dark"
-        self.aside = self
-        self.status = self
-        self.active = False
         self.list_choices = False
         key = provider or self.config.provider
         if key:
@@ -54,13 +51,20 @@ class HeadlessApp:
         else:
             self.output.write(str(text) + "\n")
 
-    def show_content(self, body):
-        self.say(getattr(body, "plain", str(body)))
+    def popup(self, content):
+        self.say(getattr(content, "plain", str(content)))
+
+    async def show(self, content):
+        self.popup(content)
+
+    async def echo_user(self, text):
+        pass                        # the caller typed it; there is no transcript to mirror it in
 
     async def push(self, block):
-        from .ui.chat import UserBlock
-        if not isinstance(block, UserBlock):
-            self.show_content(block.content)
+        raise CommandError("this command draws in the terminal; it is not available in headless runs")
+
+    def settle_status(self):
+        pass
 
     async def ask_choice(self, label, options, **kwargs):
         if self.choices:
@@ -98,10 +102,6 @@ class HeadlessApp:
 
     def refresh(self, **kwargs):
         pass
-
-    def stop(self, text=""):
-        if text:
-            self.say(text)
 
     async def switch_session(self, session_id, **kwargs):
         raise CommandError("session switching is not available in headless runs")

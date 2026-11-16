@@ -9,9 +9,7 @@ import sys
 import textwrap
 import threading
 import time
-from datetime import datetime
 from collections.abc import Callable, Coroutine
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +22,7 @@ from textual.css.query import NoMatches
 
 from . import __version__, commands
 from .core import agent as agent_mod
-from .core import crash, notify, paths, questions
+from .core import crash, paths
 from .core import logging as runtime_logging
 from .core import plans as plan_mod
 from .core import recap as recap_mod
@@ -36,8 +34,7 @@ from .core import user_shell
 from . import detach
 from .core.errors import EireneError, ProviderError
 from .core.modes import Mode, next_mode
-from .core.session import Session, clean_title, name_from
-from .core.usage import Usage as UsageTotals
+from .core.session import Session, name_from
 from .providers import registry as providers
 from .tools import registry as tool_registry
 from .tools import processes
@@ -50,9 +47,7 @@ from .ui.terminal import (cell_mouse_driver, copy_to_system, osc52, remote_sessi
 from .ui.theme import THEMES
 from .ui.format import display_path
 from .ui.aside import AsidePanel
-from .ui.chat import (AnswerBlock, ArtBlock, BackToBottom, ChangeBlock, CommandBlock,
-                      DiffBlock, FLUSH_INTERVAL, NoticeBlock, PromptNavigator, RecapBlock,
-                      ToolBlock, Transcript, UserBlock, ShellBlock)
+from .ui.chat import (ArtBlock, BackToBottom, Block, DiffBlock, FLUSH_INTERVAL, NoticeBlock, PromptNavigator, Transcript, UserBlock, ShellBlock)
 from .ui.complete import SlashMenu
 from .ui.diff_panel import DiffPanel, DiffToggle
 from .ui.composer import Composer, ModeLine, Prompt
@@ -60,20 +55,18 @@ from .ui.companion import Companion, prepare_renderer
 from .ui.permission import PermissionBar
 from .ui.picker import Picker
 from .ui.processes import ProcessBar
-from .ui.status import ContextIndicator, StatusLine, clock_label, elapsed_label
+from .ui.status import ContextIndicator, StatusLine
 from .ui.compaction import CompactionProgress
 from .ui.splash import StartupSplash
 from .ui.tasks import TaskList
 from .ui.copy_notice import CopyNotice
+from .app_turn import TurnRunner
+from .app_after_turn import AfterTurn
+from .app_sessions import SessionControl
+from .app_restart import invocation, relaunch, restart_argv  # noqa: F401 - part of this module's API
 
 TAB_TICK = 0.25
 IDLE_ESCAPE_WINDOW = 2.0
-
-
-SHELL_TOOLS = ("run_command", "start_process", "poll_process", "Bash", "BashOutput", "KillShell")
-PLAN_TOOLS = frozenset({"plan_update", "plan_set_status", "plan_clear"})
-# Polling tools only refresh an earlier card; they never get one of their own.
-HIDDEN_TOOLS = frozenset({"poll_process", "read_output"})
 
 
 def _fit(value: str, width: int) -> str:
@@ -86,7 +79,7 @@ def _fit(value: str, width: int) -> str:
 UNNAMED_TITLE = "eirene"
 
 
-class Eirene(App):
+class Eirene(TurnRunner, AfterTurn, SessionControl, App):
     """Terminal agent for coding and automation."""
 
     ENABLE_COMMAND_PALETTE = False
@@ -310,7 +303,7 @@ class Eirene(App):
             return False
         try:
             self._tell_error(error, where, report)
-        except Exception:  # noqa: BLE001 - already recorded; never fail while reporting
+        except Exception:  # noqa: BLE001, S110 - already recorded; never fail while reporting
             pass
         return True
 
@@ -501,93 +494,6 @@ class Eirene(App):
         else:
             await self.push(ArtBlock(self._banner_text(), reflow=self._banner_text))
 
-    async def replay_transcript(self) -> int:
-        """Redraw a resumed conversation."""
-        cards: dict[str, ToolBlock] = {}
-        attachment_cards: dict[str, ToolBlock] = {}
-        process_cards: dict[str, ToolBlock] = {}
-        poll_processes: dict[str, str] = {}
-        shown = 0
-        history = self.session.transcript_messages or self.session.messages
-        for message in history:
-            role = message.get("role")
-            body = str(message.get("content") or "")
-            if role == "user" and (record := user_shell.parse_record(body)) is not None:
-                await self.push(ShellBlock(record.command, output=record.output,
-                                           exit_code=record.exit_code, seconds=record.seconds,
-                                           finished=True))
-                shown += 1
-            elif role == "user":
-                if not message.get("attachments"):
-                    attachment_cards.clear()
-                await self.push(UserBlock(body, file_tokens=[item["token"]
-                    for item in message.get("files") or [] if item.get("token")]))
-                shown += 1
-            elif role == "assistant":
-                if body.strip():
-                    block = AnswerBlock()
-                    block.feed(body)
-                    await self.push(block)
-                    block.flush()
-                    shown += 1
-                for call in message.get("tool_calls") or []:
-                    if call.get("name") == "read_output":
-                        continue
-                    if call.get("name") == "poll_process":
-                        poll_processes[str(call.get("id", ""))] = str(
-                            (call.get("arguments") or {}).get("process_id", ""))
-                        continue
-                    attachment_id = str(call.get("attachment_id") or
-                        ((call.get("arguments") or {}).get("attachment_id")
-                         if call.get("name") == "read_attachment" else "") or "")
-                    if attachment_id and attachment_id in attachment_cards:
-                        cards[str(call.get("id", ""))] = attachment_cards[attachment_id]
-                        continue
-                    label = (call.get("label") or
-                             tool_registry.describe(call.get("name", ""),
-                                                    call.get("arguments") or {},
-                                                    self.sandbox))
-                    if call.get("preview"):
-                        card = await self.push(ChangeBlock(
-                            label, str(call.get("preview") or ""),
-                            str(call.get("action") or "Update")))
-                    else:
-                        card = await self.push(self._tool_card(call.get("name", ""), label))
-                    cards[str(call.get("id", ""))] = card
-                    if attachment_id:
-                        attachment_cards[attachment_id] = card
-                    shown += 1
-            elif role == "tool":
-                call_id = str(message.get("tool_call_id", ""))
-                card = cards.get(call_id)
-                process_id = poll_processes.get(call_id)
-                if process_id:
-                    # Polls are hidden, but their terminal results belong to the
-                    # original command, including host-generated completions.
-                    if not body.startswith(f"{process_id}: exited "):
-                        continue
-                    card = process_cards.get(process_id)
-                if card is not None:
-                    pending = re.match(r"Still running as managed process ([\w-]+)", body)
-                    if pending:
-                        process_cards[pending[1]] = card
-                    card.artifact_id = str(message.get("artifact_id") or "")
-                    failed = bool(message.get("is_error"))
-                    if process_id:
-                        failed = failed or not body.startswith(f"{process_id}: exited 0; succeeded")
-                    card.finish(body, failed,
-                                card.seconds + float(message.get("seconds") or 0.0))
-                    card.flush()
-        def typed(message: dict) -> str:
-            body = str(message.get("content", ""))
-            record = user_shell.parse_record(body)
-            return "!" + record.command if record else body
-        self.prompt.recall_from([typed(m) for m in history if m.get("role") == "user"])
-        if shown:
-            await self.push(NoticeBlock(
-                f"resumed {shown} earlier messages - the model has them in context"))
-        return shown
-
     def _banner_text(self, available_width: int = 0) -> str:
         """Responsive startup art with compact session details below it."""
         width = available_width or self.size.width or 80
@@ -634,20 +540,6 @@ class Eirene(App):
                 for index in range(3)]
         return [top, *rows, bottom]
 
-    def _restore_provider(self) -> None:
-        key = self.config.provider
-        if not key:
-            self.call_after_refresh(self.say,
-                                    "no provider yet - run /connect to add an API key")
-            return
-        try:
-            key = providers.resolve_alias(key)
-            model = (self.config.provider_config(key).get("model")
-                     or self.config.model or providers.default_model(key))
-            self.agent.use(providers.build(key, self.config), key, model)
-        except EireneError as exc:
-            self.call_after_refresh(self.say, exc.user_message(), "warn")
-
     def _flush_live(self) -> None:
         try:
             self.transcript.flush_live()
@@ -658,6 +550,21 @@ class Eirene(App):
 
     async def push(self, block, live: bool = False):
         return await self.transcript.push(block, live)
+
+    # The command host surface (commands/host.py) that is more than a plain attribute.
+
+    async def show(self, content) -> None:
+        await self.push(Block(content))
+
+    async def echo_user(self, text: str) -> None:
+        await self.push(UserBlock(text))
+
+    def popup(self, content) -> None:
+        self.aside.show_content(content)
+
+    def settle_status(self) -> None:
+        if not self.status.active:
+            self.status.stop()
 
     async def show_compaction(self, stage: str = "preparing") -> CompactionProgress:
         progress = CompactionProgress()
@@ -1065,8 +972,11 @@ class Eirene(App):
         try:
             return await self.picker.choose(question, rows)
         finally:
-            companion.end_question()
-            self.prompt.focus()
+            try:
+                companion.end_question()
+                self.prompt.focus()
+            except NoMatches:
+                pass                # closing: the picker was still open and the widgets are gone
 
     async def _approve(self, name: str, label: str, preview: str,
                        reason: str) -> str:
@@ -1099,278 +1009,6 @@ class Eirene(App):
 
     # the turn
 
-    async def _run_turn(self, text: str, *, record_text: str | None = None,
-                        attachments: list[dict] | None = None,
-                        files: list[dict] | None = None, shown: str | None = None) -> None:
-        self.clear_prompt_suggestion()
-        web = self._web_hub()
-        if web is not None:
-            web.mirror_begin(shown or record_text or text, [item.get("name", "") for item in files or []])
-        if self._recap_task is not None and not self._recap_task.done():
-            # Don't compete with the new turn for the provider (local models).
-            self._recap_task.cancel()
-        self.status.start(art.session_spinner(self.session.id))
-        self.companion.start_turn()
-        self.mark_busy(True)
-        answer: AnswerBlock | None = None
-        reply_text = ""
-        turn_completed = False
-        cancelled = False
-        cards: dict[str, ToolBlock] = {}
-        attachment_cards: dict[str, ToolBlock] = {}
-        compaction: CompactionProgress | None = None
-        try:
-            options = {"attachments": attachments} if attachments else {}
-            if files:
-                options["files"] = files
-            async for event in self.agent.run(text, record_text=record_text, **options):
-                web = self._web_hub()
-                if web is not None:
-                    web.mirror_event(event)
-                self._activity = self._describe_activity(event, self._activity)
-                if isinstance(event, (agent_mod.ToolStarted, agent_mod.ToolPreview,
-                                      agent_mod.ToolFinished)) and event.name in HIDDEN_TOOLS:
-                    continue
-                if isinstance(event, agent_mod.Answer):
-                    if event.text:
-                        self.status.mark_activity()
-                    reply_text += event.text
-                    if answer is None:
-                        answer = await self.push(AnswerBlock(), live=True)
-                    answer.feed(event.text)
-                elif isinstance(event, agent_mod.Thought):
-                    self.status.set_phase("reasoning")
-                elif isinstance(event, agent_mod.Phase):
-                    self.status.set_phase(event.name)
-                elif isinstance(event, agent_mod.Tokens):
-                    self.status.set_tokens(event.input_tokens, event.output_tokens)
-                elif isinstance(event, agent_mod.ContextCompaction):
-                    self.status.set_phase("compacting context")
-                    if event.stage == "complete":
-                        if compaction is not None:
-                            await compaction.remove()
-                            compaction = None
-                    else:
-                        if compaction is None:
-                            compaction = await self.show_compaction(event.stage)
-                        compaction.set_stage(event.stage)
-                elif isinstance(event, agent_mod.PlanChanged):
-                    if event.steps:
-                        objective = self.session.name or "Complete the current request"
-                        plan_mod.update(self.sandbox.root, objective, event.steps,
-                                        event.explanation, self.session.id)
-                    else:
-                        plan_mod.clear(self.sandbox.root, self.session.id)
-                    self.refresh_plan()
-                elif isinstance(event, agent_mod.ToolPreview):
-                    self.clear_prompt_suggestion()
-                    answer = None
-                    cards[event.id] = await self.push(
-                        ChangeBlock(event.label, event.diff,
-                                    self._change_action(event.label)), live=True)
-                elif isinstance(event, agent_mod.ToolStarted):
-                    self.status.start_tool(event.id, event.kind)
-                    self.companion.refresh_companion()
-                    self.clear_prompt_suggestion()
-                    answer = None
-                    if event.attachment_id and event.attachment_id in attachment_cards:
-                        card = attachment_cards[event.attachment_id]
-                        cards[event.id] = card
-                        card.finished = False
-                        card.is_error = False
-                        card.output = ""
-                        card.result = ""
-                        card.flush()
-                    if event.name not in PLAN_TOOLS and event.id not in cards:
-                        block = self._tool_card(event.name, event.label)
-                        cards[event.id] = await self.push(block, live=True)
-                        if event.attachment_id:
-                            attachment_cards[event.attachment_id] = block
-                elif isinstance(event, agent_mod.ToolOutput):
-                    if event.chunk:
-                        self.status.mark_activity()
-                    card = cards.get(event.id)
-                    if card:
-                        card.feed(event.chunk)
-                        if event.artifact_id:
-                            card.artifact_id = event.artifact_id
-                elif isinstance(event, agent_mod.ToolFinished):
-                    self.status.finish_tool(event.id)
-                    if event.reused:
-                        continue
-                    if event.name in PLAN_TOOLS:
-                        self.refresh_plan()
-                        continue
-                    card = cards.get(event.id)
-                    if card is None:
-                        card = await self.push(self._tool_card(event.name, event.label))
-                    card.finish(event.result, event.is_error, card.seconds + event.seconds)
-                    card.artifact_id = event.artifact_id
-                    card.flush()
-                    self.query_one(DiffPanel).reload()
-                elif isinstance(event, agent_mod.Notice):
-                    if event.transient:
-                        if event.phase in {"reconnecting", "waiting for response"}:
-                            self.status.set_connection_wait()
-                        else:
-                            self.status.set_phase(event.phase)
-                        continue
-                    answer = None
-                    await self.push(NoticeBlock(event.text))
-                elif isinstance(event, agent_mod.Failed):
-                    answer = None
-                    await self.push(NoticeBlock(self._friendly_failure(event.text)))
-                elif isinstance(event, agent_mod.TurnDone):
-                    self.transcript.settle()
-                    self._show_turn_note(event)
-                    self.companion.finish_turn(
-                        event.status == "completed" and questions.wants_an_answer(reply_text))
-                    self._announce_done(event, answer)
-                    self._name_the_session(record_text or text, answer)
-                    self._offer_choices(answer)
-                    if event.status == "completed":
-                        turn_completed = True
-                        self._last_suggestion_exchange = (self.session.id, record_text or text, reply_text)
-                        self._offer_prompt_suggestion(record_text or text, reply_text)
-                        self._offer_recap()
-        except asyncio.CancelledError:
-            cancelled = True
-            try:
-                self.transcript.settle()
-                self.status.stop("stopped")
-                self.companion.finish_turn(False)
-                await self.push(NoticeBlock("stopped", "warn"))
-            except NoMatches:
-                pass
-            raise
-        finally:
-            web = self._web_hub()
-            if web is not None:
-                web.mirror_end(cancelled=cancelled)
-            if compaction is not None:
-                await compaction.remove()
-            if not turn_completed:
-                self.clear_prompt_suggestion()
-            self.mark_busy(False)
-            try:
-                if self.status.active:
-                    self.status.stop()
-                self.transcript.settle()
-                self._note_fast_fallback()
-                self.prompt.focus()
-            except NoMatches:
-                pass
-
-    def _note_fast_fallback(self) -> None:
-        """Say once when fast limits pushed this session back to standard speed."""
-        state = self.agent.fast_state()
-        if state == "cooling" and self._fast_state != "cooling":
-            self.say("fast mode limit reached · continuing at standard speed; "
-                     "fast resumes on its own after a short cooldown", "warn")
-        self._fast_state = state
-        self.refresh_mode_line()
-
-    def _name_the_session(self, request: str, answer) -> None:
-        """Let the model name a fresh session."""
-        if self._titled or not self.session.saved or not self.agent.ready:
-            return
-        self._titled = True
-        reply = getattr(answer, "buffer", "") or ""
-        self.spawn(self._ask_for_a_title(request, reply), name="session title")
-
-    async def _ask_for_a_title(self, request: str, reply: str) -> None:
-        try:
-            raw = await self.agent.title(request, reply)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 - a missing title is cosmetic
-            self.runtime_logger.warning("session.title_failed", exc_info=True)
-            return
-        title = clean_title(raw)
-        if not title or not self.session.saved:
-            return
-        self.session.rename(title)
-        self.name_the_tab()
-
-    def _offer_recap(self) -> None:
-        """Measure once the finished turn is laid out, then maybe recap."""
-        session, turn = self.session, self.turn
-        self.call_after_refresh(self._maybe_recap, session, turn)
-
-    def _transcript_height(self) -> tuple[int, int]:
-        """Rendered transcript height and the visible screen height, in rows."""
-        return self.transcript.virtual_size.height, self.transcript.size.height
-
-    def _maybe_recap(self, session, turn) -> None:
-        """Show a short recap once the chat has grown by a couple of screens."""
-        if (not self.config.get("recap", True) or not self.agent.ready
-                or session is not self.session or self.turn is not turn):
-            return
-        if self._recap_task is not None and not self._recap_task.done():
-            return
-        try:
-            height, screen = self._transcript_height()
-        except NoMatches:
-            return
-        tracker = self._recaps.setdefault(session.id, recap_mod.Tracker())
-        if not tracker.due(height, screen):
-            return
-
-        async def generate():
-            try:
-                text = await asyncio.wait_for(self.agent.recap(), 120)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - a recap is optional
-                self.runtime_logger.warning("recap.failed", exc_info=True)
-                text = ""
-            # Never interleave with a newer turn's output or another session;
-            # a later completed turn retries since the mark did not move.
-            if session is not self.session or self.turn is not turn:
-                return
-            # A failed or unusable reply waits for more growth instead of
-            # costing a request after every turn.
-            tracker.shown(height)
-            if text and self.config.get("recap", True):
-                await self.push(RecapBlock(text))
-
-        self._recap_task = self.spawn(generate(), name="session recap")
-
-    def clear_prompt_suggestion(self) -> None:
-        self._suggestion_generation += 1
-        if self._suggestion_task is not None and not self._suggestion_task.done():
-            self._suggestion_task.cancel()
-        self._suggestion_task = None
-        try:
-            self.prompt.prompt_suggestion = ""
-        except NoMatches:
-            pass  # The input is already gone while the app shuts down.
-
-    def _set_suggestion_status(self, text: str) -> None:
-        self._suggestion_status = text
-
-    def set_prompt_suggestions(self, enabled: bool) -> None:
-        self.config.set("prompt_suggest", enabled)
-        self.config.save()
-        self.clear_prompt_suggestion()
-        self._set_suggestion_status("Waiting for a completed reply" if enabled else "Disabled")
-        if not enabled or (self.turn and not self.turn.done()):
-            return
-        exchange = self._last_suggestion_exchange
-        if exchange and exchange[0] == self.session.id:
-            self._offer_prompt_suggestion(exchange[1], exchange[2])
-            return
-        # Enabling after a reply (including a resumed session) should work now,
-        # not require the user to send another prompt first.
-        request = reply = ""
-        for message in self.session.messages:
-            if message.get("role") == "user":
-                request, reply = str(message.get("content") or ""), ""
-            elif message.get("role") == "assistant" and message.get("content"):
-                reply = str(message["content"])
-        if request and reply:
-            self._offer_prompt_suggestion(request, reply)
-
     def on_prompt_suggestion_accepted(self, message: Prompt.SuggestionAccepted) -> None:
         if self.picker.waiting or self.permission.waiting or self.prompt.text:
             return
@@ -1380,143 +1018,6 @@ class Eirene(App):
             self._set_suggestion_status("Copied to input")
             self.prompt.value = suggestion
             self.prompt.focus()
-
-    def _offer_prompt_suggestion(self, request: str, answer) -> None:
-        if not self.config.get("prompt_suggest", False):
-            return
-        if not self.agent.ready:
-            self._set_suggestion_status("Connect a provider first (/connect)")
-            return
-        reply = answer if isinstance(answer, str) else getattr(answer, "buffer", "") or ""
-        if not reply.strip():
-            self._set_suggestion_status("Waiting for a completed reply")
-            return
-        self.clear_prompt_suggestion()
-        if questions.options_from(reply):
-            self._set_suggestion_status("Skipped · the reply already offers choices")
-            return
-        generation = self._suggestion_generation
-        session = self.session
-        self._set_suggestion_status("Generating…")
-        async def generate():
-            try:
-                suggestion = await asyncio.wait_for(self.agent.suggest_prompt(request, reply), 120)
-                if (generation != self._suggestion_generation
-                        or session is not self.session or self.prompt.text
-                        or not self.config.get("prompt_suggest", False)):
-                    return
-                if not suggestion:
-                    self._set_suggestion_status("No suggestion returned; switch off/on to retry")
-                    return
-                # Don't discard a valid suggestion just because a choice UI is
-                # momentarily open. New input/turns cancel this task instead.
-                while self.picker.waiting or self.permission.waiting:
-                    await asyncio.sleep(0.1)
-                self.prompt.prompt_suggestion = suggestion
-                self._set_suggestion_status("Ready · Tab or → to accept")
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:  # noqa: BLE001 - suggestions are optional
-                self.runtime_logger.warning("suggestion.failed", exc_info=True)
-                detail = "Request timed out" if isinstance(exc, asyncio.TimeoutError) else "Provider request failed"
-                self._set_suggestion_status(detail + "; switch off/on to retry")
-        self._suggestion_task = self.spawn(generate(), name="prompt suggestion")
-
-    def _offer_choices(self, answer) -> None:
-        """A question in prose still becomes a choice."""
-        if self.agent.mode is Mode.AUTO:
-            return
-        body = getattr(answer, "buffer", "") or ""
-        if not body.strip() or not questions.wants_an_answer(body):
-            return
-        self.spawn(self._choices_for(body), name="answer choices")
-
-    async def _choices_for(self, body: str) -> None:
-        options = questions.options_from(body)
-        if not options and self.agent.ready:
-            try:
-                options = await self.agent.options_for(body)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 - choices are a convenience
-                self.runtime_logger.warning("choices.failed", exc_info=True)
-                options = []
-        if len(options) < 2:
-            return
-        if self.turn and not self.turn.done():
-            return
-        self.clear_prompt_suggestion()
-        chosen = await self._choose(questions.question_from(body), options)
-        if not chosen or chosen == tool_registry.CHAT_OPTION:
-            return
-        await self.push(UserBlock(chosen))
-        self.turn = self.spawn(self._run_turn(chosen), name="turn", background=False)
-
-    @staticmethod
-    def _friendly_failure(detail: str) -> str:
-        lowered = detail.lower()
-        if "context" in lowered or "budget" in lowered:
-            return "Your progress is saved. This model needs a shorter request or a larger context setting to continue."
-        if any(word in lowered for word in ("connection", "unreachable", "timed out", "offline")):
-            return "I couldn’t reach the model. Your progress is saved; reconnect and continue when it’s available."
-        # Configuration and permission failures still need their actionable reason.
-        return detail
-
-    def _tool_card(self, name: str, label: str) -> ToolBlock:
-        """The transcript card for one tool call."""
-        if name in SHELL_TOOLS:
-            return CommandBlock(name, label)
-        # Profile-driven providers summarise their own searches in the answer.
-        return ToolBlock(name, label, hide_output=name == "web_search" and
-                         getattr(self.agent.provider, "profile", None) is not None)
-
-    def _change_action(self, label: str) -> str:
-        """Create or Update, from what is on disk."""
-        try:
-            return "Update" if self.sandbox.resolve(label).exists() else "Create"
-        except EireneError:
-            return "Update"
-
-    def _announce_done(self, event: agent_mod.TurnDone, answer) -> None:
-        """Tell the desktop the turn is over."""
-        if not self.config.get("notifications", False):
-            return
-        body = " ".join(getattr(answer, "buffer", "").split())[:140] if answer else ""
-        if not body and event.seconds < 1 and not event.usage.total:
-            return
-        title = self.session.name or self.sandbox.root.name or "eirene"
-        notify.send(title, body or f"done in {event.seconds:.0f}s")
-
-    def _turn_note(self, event: agent_mod.TurnDone, now: datetime | None = None) -> str:
-        moment = now or (datetime.fromtimestamp(event.finished) if event.finished else datetime.now())
-        finished = clock_label(moment)
-        if event.finished and moment.date() != datetime.now().date():
-            finished = f"{moment:%b} {moment.day}, {finished}"
-        if event.status != "completed":
-            return f"{event.status} · {elapsed_label(event.seconds)} · {finished}"
-        if event.seconds < 1 and not event.usage.total:
-            return ""
-        # Seeded so a resumed session shows the verb it showed live.
-        verb = art.done_verb(int(event.finished) if event.finished else None)
-        parts = [f"{verb} for {elapsed_label(event.seconds)}"]
-        if event.usage.output_tokens:
-            parts.append(f"{art.icon('tokens')} {event.usage.output_tokens} tokens")
-        parts.append(finished)
-        return " · ".join(parts)
-
-    def _show_turn_note(self, event: agent_mod.TurnDone) -> None:
-        self.status.stop(self._turn_note(event),
-                         "done" if event.status == "completed" else "dot")
-
-    def _restore_turn_note(self) -> None:
-        """Show a resumed session's last turn; logs older than the timings have none."""
-        turn = self.session.last_turn
-        if not turn or "seconds" not in turn:
-            self.status.stop()
-            return
-        self._show_turn_note(agent_mod.TurnDone(
-            float(turn["seconds"]), 0.0, UsageTotals(output_tokens=int(turn.get("output_tokens") or 0)),
-            str(turn.get("status") or "completed"), float(turn.get("ts") or 0)))
 
     # actions
 
@@ -1685,76 +1186,6 @@ class Eirene(App):
         self.screen.selections = {widget: Selection(Offset(word.start(), offset.y),
                                                     Offset(word.end(), offset.y))}
 
-    def clear_session(self) -> None:
-        """Forget this session and its log."""
-        self.clear_prompt_suggestion()
-        if self.turn and not self.turn.done():
-            self.say("still working - press esc first", "warn")
-            return
-        self.session.clear()
-        self._web_mirror({"t": "cleared"})
-        self.agent.always.clear()
-        self._titled = False
-        self._recaps.pop(self.session.id, None)
-        self.name_the_tab()
-        self.agent.usage = UsageTotals()
-        plan_mod.clear(self.sandbox.root, self.session.id)
-        self.refresh_plan()
-        self.transcript.reset()
-        self.call_later(self.push, ArtBlock(
-            self._banner_text(), reflow=self._banner_text))
-
-    async def switch_session(self, session_id: str, *, initial: bool = False) -> None:
-        """Replace the active session and redraw its saved conversation."""
-        self.clear_prompt_suggestion()
-        if session_id == self.session.id and not initial:
-            self.say("already in that session")
-            return
-        if self.turn and not self.turn.done():
-            self.say("still working - press esc first", "warn")
-            return
-        from .core import background
-        holder = background.active(session_id)
-        if holder is not None and holder.pid != os.getpid():
-            where = ("open in another terminal" if holder.attached else
-                     f"running in the background; bring it back from a shell with {invocation()} --resume {session_id}")
-            self.say(f"that session is {where}", "warn")
-            return
-        previous = self.session
-        splash = self.query_one(StartupSplash)
-        splash.start()
-        await asyncio.sleep(0)
-        try:
-            with ThreadPoolExecutor(max_workers=1) as loader:
-                resumed = await asyncio.get_running_loop().run_in_executor(
-                    loader, Session.resume, session_id)
-        except EireneError as exc:
-            splash.finish()
-            self.say(exc.user_message(), "warn")
-            return
-        except Exception:
-            splash.finish()
-            raise
-        try:
-            hub = self._web_hub()
-            if hub is not None and not initial:
-                hub.mirror({"t": "navigate", "session": resumed.id})
-            previous.close()
-            self.session = resumed
-            self.agent.session = resumed
-            paths.use_session_temp(self.sandbox.root, resumed.id)
-            self.agent.always.clear()
-            self.agent.usage = UsageTotals()
-            self._titled = bool(resumed.name)
-            self.refresh_plan()
-            self.transcript.reset()
-            await self.push(ArtBlock(self._banner_text(), reflow=self._banner_text))
-            await self.replay_transcript()
-            self._restore_turn_note()
-            self.name_the_tab()
-        finally:
-            splash.finish()
-
     def _modal_open(self) -> bool:
         """A popup screen, choice, approval or text request is waiting on the user."""
         return bool(len(self.screen_stack) > 1 or self.picker.waiting or self.permission.waiting
@@ -1877,11 +1308,11 @@ class Eirene(App):
         self.action_leave()
 
     def _running_work(self) -> list[str]:
-        from .tools import activity, shell
+        from .tools import shell
         busy = []
         if self.turn and not self.turn.done():
             busy.append("the agent")
-        commands = len(processes.running()) + len(shell.active()) + len(activity.provider_commands())
+        commands = len(processes.running()) + len(shell.active())
         if commands:
             busy.append(f"{commands} command{'s' if commands != 1 else ''}")
         return busy
@@ -1973,40 +1404,6 @@ class Eirene(App):
             except Exception as error:  # noqa: BLE001
                 crash.record(error, where=where)
         self._remove_error_hooks()
-
-
-def invocation() -> str:
-    """How this program was started."""
-    argument = sys.argv[0] if sys.argv else ""
-    name = Path(argument).name if argument else ""
-    if getattr(sys, "frozen", False):
-        return argument or "eirene"
-    if not name or name in ("__main__.py", "-c"):
-        return f"{Path(sys.executable).name} -m eirene"
-    return argument
-
-
-def restart_argv(sandbox: Path, session_id: str = "") -> list[str]:
-    """Start this same installation again; after /update that is the new binary."""
-    program = [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "eirene"]
-    return program + ["-C", str(sandbox)] + (["--resume", session_id] if session_id else [])
-
-
-def relaunch(argv: list[str]) -> int:
-    """Replace this process with a fresh Eirene (Windows: run it, then pass on its code)."""
-    # A one-file build must unpack itself afresh instead of reusing this
-    # process's extraction, or the restart would still run the old code.
-    os.environ["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-    from . import detach
-    if detach.request_restart(argv):
-        return 0        # the supervisor, or the terminal attached to this program, starts it afterwards
-    if os.name == "nt":
-        # execv on Windows starts a child and exits, handing the console back
-        # to the shell while the new Eirene is still drawing on it.
-        import subprocess
-        return subprocess.call(argv)
-    os.execv(argv[0], argv)
-    return 0  # not reached
 
 
 def run(sandbox: Path, resume: str = "") -> int:
