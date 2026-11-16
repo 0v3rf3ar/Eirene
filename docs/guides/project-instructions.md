@@ -65,6 +65,33 @@ procedures.
 
 Instructions guide the model only. They do not change file permissions or grant access.
 
+## Project notes
+
+Instruction files are yours to write. Project notes are the short facts Eirene keeps for
+itself between sessions: a test command that turned out to work, a convention you corrected,
+a decision you made. The model adds one with its `remember` tool, and you can do the same.
+
+| Command | Result |
+| --- | --- |
+| `/memory` | List the notes for this workspace, each with a number and a date. |
+| `/memory add <text>` | Keep a note yourself. |
+| `/memory edit <n> <text>` | Reword note `n`. |
+| `/memory delete <n>` | Remove note `n`. |
+| `/memory clear` | Remove them all, after confirming. |
+
+- Notes belong to one workspace folder and are stored under
+  [`memory/` in the data directory](../reference/data-directory.md), never in the project.
+- A session reads the notes once, when it starts. A note kept during a session shows up in
+  the next one, so the conversation's cached prompt is not thrown away halfway through.
+- Keeping a note counts as a change: Manual and Accept modes ask first, Plan mode refuses,
+  and a routine needs the edit permission.
+- A note is at most 400 characters, and a session reads about 4,000 characters of them,
+  newest first. Remove notes that have stopped being true.
+- Notes are recollections, not rules. The model is told to check one before relying on it,
+  and a note cannot grant access. Put anything that must always be followed in an
+  instruction file.
+- Small local models that run on the short prompt do not use notes.
+
 ## Write a useful request
 
 A good prompt names the result, the scope, and how to check it:

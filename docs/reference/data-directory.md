@@ -33,6 +33,8 @@ Some items appear only once a feature has been used.
 ├── attachments/                private copies of files you attached
 ├── plans/
 │   └── <hash>.json             one session's plan
+├── memory/
+│   └── <hash>.json             notes kept about one project; see /memory
 ├── projects/
 │   └── <hash>.json             cached project profile; regenerated when needed
 ├── skills/                     your skills, and copies of plugin skills
@@ -135,6 +137,6 @@ Scheduler entries live outside the data directory:
 | `session-index.sqlite3`, `projects/` | Nothing lost; rebuilt when needed. |
 | `logs/` | Diagnostics lost. |
 | `outputs/` | Older command output can no longer be read back, and `read_output` references fail. |
-| `sessions/`, `plans/`, `tasks.json`, `plugin-data/` | Your data lost. Remove routines through `/routines` first. |
+| `sessions/`, `plans/`, `memory/`, `tasks.json`, `plugin-data/` | Your data lost. Remove routines through `/routines` first. |
 
 `/clear` removes only the active session's log and plan. It does not remove referenced outputs or revert project changes.
