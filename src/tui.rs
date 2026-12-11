@@ -342,6 +342,29 @@ impl Mode {
     }
 }
 
+#[derive(Clone)]
+enum RemoteInput {
+    Domain,
+    ProxyDomain,
+    ProxyPort(String),
+    ProxyServicePort(String, u16),
+    Port,
+    Path,
+}
+
+impl RemoteInput {
+    fn placeholder(&self) -> &'static str {
+        match self {
+            Self::Domain => "Custom domain, e.g. eirene.example.com",
+            Self::ProxyDomain => "Proxy domain, e.g. eirene.example.com",
+            Self::ProxyPort(_) => "Public HTTPS proxy port, e.g. 443",
+            Self::ProxyServicePort(..) => "Local HTTP service port, e.g. 8470",
+            Self::Port => "Local service port, e.g. 8470",
+            Self::Path => "URL path, e.g. /eirene/remote",
+        }
+    }
+}
+
 enum PickKind {
     Approval {
         reason: String,
@@ -1759,10 +1782,7 @@ struct Chat {
     detach_requested: bool,
     restart_requested: bool,
     update: Option<mpsc::Receiver<io::Result<crate::update::Status>>>,
-    domain_setup: Option<(bool, mpsc::Receiver<io::Result<String>>)>,
-    entering_remote_domain: bool,
-    entering_remote_port: bool,
-    entering_remote_path: bool,
+    remote_input: Option<RemoteInput>,
     remote_scroll: Option<TranscriptScroll>,
     remote_overlay_offset: usize,
     remote_aside_offset: usize,
@@ -2206,10 +2226,7 @@ pub fn run(
         detach_requested: false,
         restart_requested: false,
         update: None,
-        domain_setup: None,
-        entering_remote_domain: false,
-        entering_remote_port: false,
-        entering_remote_path: false,
+        remote_input: None,
         remote_scroll: None,
         remote_overlay_offset: 0,
         remote_aside_offset: 0,
@@ -2255,7 +2272,6 @@ pub fn run(
     let mut shell_lighting = None;
     let mut pending_events = VecDeque::new();
     let mut process_refresh = Instant::now();
-    let mut next_certificate_check = Instant::now();
     let mut next_remote_snapshot = Instant::now();
     chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
     loop {
@@ -3086,15 +3102,13 @@ pub fn run(
                         {
                             break;
                         }
-                        (KeyCode::Esc, _)
-                            if chat.entering_remote_domain
-                                || chat.entering_remote_port
-                                || chat.entering_remote_path =>
-                        {
-                            chat.entering_remote_domain = false;
-                            chat.entering_remote_port = false;
-                            chat.entering_remote_path = false;
+                        (KeyCode::Esc, _) if chat.remote_input.is_some() => {
+                            chat.remote_input = None;
                             chat.input.take();
+                        }
+                        (KeyCode::Enter, _) if chat.remote_input.is_some() => {
+                            let text = chat.input.take();
+                            chat.submit_remote_input(text.trim());
                         }
                         (KeyCode::Esc, _) if chat.freeform_answer.is_some() => {
                             chat.freeform_answer = None;
@@ -3342,37 +3356,6 @@ pub fn run(
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-        }
-        if let Some((_, setup)) = &chat.domain_setup {
-            match setup.try_recv() {
-                Ok(result) => {
-                    if let Err(error) = &result {
-                        chat.history.push(("! ".into(), error.to_string()));
-                    } else if let Ok(message) = result
-                        && !message.is_empty()
-                    {
-                        chat.history.push(("ⓘ ".into(), message));
-                    }
-                    chat.domain_setup = None;
-                    repaint = true;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    chat.domain_setup = None;
-                    chat.history
-                        .push(("! ".into(), "Certificate check stopped unexpectedly".into()));
-                    repaint = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if chat.domain_setup.is_none() && Instant::now() >= next_certificate_check {
-            next_certificate_check = Instant::now() + Duration::from_secs(24 * 60 * 60);
-            let (send, receive) = mpsc::channel();
-            chat.domain_setup = Some((false, receive));
-            std::thread::spawn(move || {
-                let result = crate::remote_tls::renew().map(|_| String::new());
-                let _ = send.send(result);
-            });
         }
         if std::mem::take(&mut chat.detach_requested) {
             let result = (|| {
@@ -4797,6 +4780,14 @@ impl Chat {
                     }
                     PickKind::Theme => self.set_theme(&id),
                     PickKind::RemoteLink => {
+                        if id == "setup" {
+                            self.open_remote_setup();
+                            return;
+                        }
+                        if id == "stop" {
+                            self.remote_command("stop");
+                            return;
+                        }
                         if let Some(remote) = &self.remote {
                             let url = remote.link.clone();
                             let result = match id.as_str() {
@@ -4829,13 +4820,7 @@ impl Chat {
                         });
                     }
                     PickKind::RemotePath if id == "random" => self.save_remote_path(None),
-                    PickKind::RemotePath => {
-                        self.entering_remote_path = true;
-                        self.history.push((
-                            "ⓘ ".into(),
-                            "Enter a URL path, such as /eirene/remote.".into(),
-                        ));
-                    }
+                    PickKind::RemotePath => self.remote_input = Some(RemoteInput::Path),
                     PickKind::RemoteDomain if id == "port" => {
                         let fixed = config::Config::load()
                             .is_ok_and(|config| config.remote_tls()["port"].is_u64());
@@ -4851,36 +4836,14 @@ impl Chat {
                         });
                     }
                     PickKind::RemotePort if id == "random" => self.save_remote_port(None),
-                    PickKind::RemotePort => {
-                        self.entering_remote_port = true;
-                        self.history
-                            .push(("ⓘ ".into(), "Enter a port from 1024 to 65535.".into()));
+                    PickKind::RemotePort => self.remote_input = Some(RemoteInput::Port),
+                    PickKind::RemoteDomain if id == "lan" || id == "localhost" => {
+                        self.save_remote_address(&id, None, None, None);
                     }
-                    PickKind::RemoteDomain if id == "local" => {
-                        if self
-                            .domain_setup
-                            .as_ref()
-                            .is_some_and(|(configuring, _)| *configuring)
-                        {
-                            self.history.push((
-                                "! ".into(),
-                                "Wait for the current domain setup to finish.".into(),
-                            ));
-                            return;
-                        }
-                        let notice = match config::Config::save_remote_domain(None) {
-                            Ok(()) => ("ⓘ ", "Saved 0.0.0.0 as the remote-control setting.".into()),
-                            Err(error) => ("! ", error.to_string()),
-                        };
-                        self.history.push((notice.0.into(), notice.1));
+                    PickKind::RemoteDomain if id == "proxy" => {
+                        self.remote_input = Some(RemoteInput::ProxyDomain);
                     }
-                    PickKind::RemoteDomain => {
-                        self.entering_remote_domain = true;
-                        self.history.push((
-                            "ⓘ ".into(),
-                            "Enter the DNS hostname for this machine.".into(),
-                        ));
-                    }
+                    PickKind::RemoteDomain => self.remote_input = Some(RemoteInput::Domain),
                     PickKind::ArtifactRevisions => self.artifact_command(&id),
                     PickKind::Artifacts if id.is_empty() => self.artifact_command("gallery"),
                     PickKind::Artifacts if id == "close" => self.artifact_command("close"),
@@ -7717,71 +7680,8 @@ impl Chat {
             self.remote_command(args.trim());
             return true;
         }
-        if self.entering_remote_path {
-            match crate::remote_control::pairing_path(trimmed) {
-                Ok(path) => {
-                    self.entering_remote_path = false;
-                    self.save_remote_path(Some(&path));
-                }
-                Err(error) => self.history.push(("! ".into(), error.to_string())),
-            }
-            return true;
-        }
-        if self.entering_remote_port {
-            match trimmed.parse::<u16>() {
-                Ok(port) if port >= 1024 => {
-                    self.entering_remote_port = false;
-                    self.save_remote_port(Some(port));
-                }
-                _ => self
-                    .history
-                    .push(("! ".into(), "Enter a port from 1024 to 65535.".into())),
-            }
-            return true;
-        }
-        let is_domain_command = command.eq_ignore_ascii_case("/remote-control-setup");
-        if is_domain_command && args.trim().is_empty() {
-            self.entering_remote_domain = false;
-            let custom = config::Config::load()
-                .is_ok_and(|config| config.remote_tls()["domain"].is_string());
-            self.picker = Some(Picker {
-                kind: PickKind::RemoteDomain,
-                title: "Remote-control setup".into(),
-                results: vec![
-                    ("0.0.0.0".into(), "local".into()),
-                    ("Custom domain".into(), "custom".into()),
-                    ("Port selection".into(), "port".into()),
-                    ("Path selection".into(), "path".into()),
-                ],
-                selected: usize::from(custom),
-                filter: String::new(),
-            });
-            return true;
-        }
-        if self.entering_remote_domain || is_domain_command {
-            let domain = if is_domain_command {
-                args.trim()
-            } else {
-                trimmed
-            };
-            if self.domain_setup.is_some() {
-                self.history.push((
-                    "! ".into(),
-                    "A certificate check is already running.".into(),
-                ));
-            } else {
-                self.entering_remote_domain = false;
-                let domain = domain.to_owned();
-                let (send, receive) = mpsc::channel();
-                self.domain_setup = Some((true, receive));
-                self.history.push((
-                    "ⓘ ".into(),
-                    "Checking DNS and requesting a certificate…".into(),
-                ));
-                std::thread::spawn(move || {
-                    let _ = send.send(crate::remote_tls::configure(&domain));
-                });
-            }
+        if command.eq_ignore_ascii_case("/remote-control-setup") {
+            self.open_remote_setup();
             return true;
         }
         if let Some(args) = crate::goal::args(trimmed) {
@@ -8115,6 +8015,101 @@ impl Chat {
         }
     }
 
+    fn open_remote_setup(&mut self) {
+        let config = config::Config::load().ok();
+        let settings = config.as_ref().map(config::Config::remote_tls);
+        let mode = settings
+            .and_then(|settings| settings["mode"].as_str())
+            .unwrap_or(
+                if settings.is_some_and(|settings| settings["domain"].is_string()) {
+                    "domain"
+                } else {
+                    "lan"
+                },
+            );
+        let options = [
+            ("0.0.0.0 · self-signed HTTPS", "lan"),
+            ("localhost · HTTP", "localhost"),
+            ("Custom domain · HTTP", "domain"),
+            ("Custom proxy domain · HTTPS via proxy", "proxy"),
+            ("Service port", "port"),
+            ("URL path", "path"),
+        ];
+        self.picker = Some(Picker {
+            kind: PickKind::RemoteDomain,
+            title: "Remote-control setup".into(),
+            selected: options
+                .iter()
+                .position(|(_, key)| *key == mode)
+                .unwrap_or(0),
+            results: options
+                .into_iter()
+                .map(|(label, key)| (label.into(), key.into()))
+                .collect(),
+            filter: String::new(),
+        });
+    }
+
+    fn save_remote_address(
+        &mut self,
+        mode: &str,
+        domain: Option<&str>,
+        proxy_port: Option<u16>,
+        service_port: Option<u16>,
+    ) {
+        match config::Config::save_remote_address(mode, domain, proxy_port, service_port) {
+            Ok(()) => self.history.push((
+                "ⓘ ".into(),
+                "Address saved for the next remote-control listener.".into(),
+            )),
+            Err(error) => self.history.push(("! ".into(), error.to_string())),
+        }
+    }
+
+    fn submit_remote_input(&mut self, text: &str) {
+        let Some(input) = self.remote_input.clone() else {
+            return;
+        };
+        let port = || {
+            text.parse::<u16>()
+                .ok()
+                .filter(|&port| port != 0)
+                .ok_or_else(|| io::Error::other("Enter a port from 1 to 65535."))
+        };
+        let result = match input {
+            RemoteInput::Domain => crate::remote_control::domain_name(text).map(|name| {
+                self.remote_input = None;
+                self.save_remote_address("domain", Some(&name), None, None);
+            }),
+            RemoteInput::ProxyDomain => crate::remote_control::domain_name(text).map(|name| {
+                self.remote_input = Some(RemoteInput::ProxyPort(name));
+            }),
+            RemoteInput::ProxyPort(name) => port().map(|public_port| {
+                self.remote_input = Some(RemoteInput::ProxyServicePort(name, public_port));
+            }),
+            RemoteInput::ProxyServicePort(name, public_port) => port().map(|service_port| {
+                self.remote_input = None;
+                self.save_remote_address(
+                    "proxy",
+                    Some(&name),
+                    Some(public_port),
+                    Some(service_port),
+                );
+            }),
+            RemoteInput::Port => port().map(|port| {
+                self.remote_input = None;
+                self.save_remote_port(Some(port));
+            }),
+            RemoteInput::Path => crate::remote_control::pairing_path(text).map(|path| {
+                self.remote_input = None;
+                self.save_remote_path(Some(&path));
+            }),
+        };
+        if let Err(error) = result {
+            self.history.push(("! ".into(), error.to_string()));
+        }
+    }
+
     fn save_remote_path(&mut self, path: Option<&str>) {
         match config::Config::save_remote_path(path) {
             Ok(()) => {
@@ -8208,19 +8203,34 @@ impl Chat {
                 }
                 let remote = self.remote.as_ref().unwrap();
                 if let Some(ca) = &remote.ca {
-                    self.history.push(("ⓘ ".into(), format!(
-                        "For local HTTPS, install and trust this certificate on the phone first:\n{}",
-                        ca.display(),
-                    )));
+                    self.history.push((
+                        "ⓘ ".into(),
+                        format!(
+                            "Trust the local CA on the connecting device: {}",
+                            ca.display()
+                        ),
+                    ));
                 }
+                let mut results = vec![
+                    (remote.link.clone(), "open".into()),
+                    ("Copy pairing link".into(), "copy".into()),
+                ];
+                if let Some(target) = &remote.proxy_target {
+                    self.history.push((
+                        "ⓘ ".into(),
+                        format!(
+                            "Proxy upstream {target}. Forward the public Host header unchanged."
+                        ),
+                    ));
+                }
+                results.extend([
+                    ("Listener setup".into(), "setup".into()),
+                    ("Stop remote control".into(), "stop".into()),
+                ]);
                 self.picker = Some(Picker {
                     kind: PickKind::RemoteLink,
                     title: "Remote control · pairing link".into(),
-                    results: vec![
-                        (remote.link.clone(), "open".into()),
-                        ("Copy link".into(), "copy".into()),
-                        ("Close".into(), "close".into()),
-                    ],
+                    results,
                     selected: 0,
                     filter: String::new(),
                 });
@@ -8318,9 +8328,7 @@ impl Chat {
                 Action::Send { text, file }
                     if self.updates.is_none()
                         && self.picker.is_none()
-                        && !self.entering_remote_domain
-                        && !self.entering_remote_port
-                        && !self.entering_remote_path
+                        && self.remote_input.is_none()
                         && self.connection_prompt.is_none()
                         && self.mcp_input.is_none()
                         && self.freeform_answer.is_none()
@@ -8418,7 +8426,7 @@ impl Chat {
             .as_ref()
             .is_none_or(|picker| matches!(picker.kind, PickKind::RemoteLink))
             && self.freeform_answer.is_none()
-            && !self.entering_remote_domain
+            && self.remote_input.is_none()
             && let Some((code, title)) = pairing
         {
             self.picker = Some(Picker {
@@ -9296,6 +9304,13 @@ impl Chat {
                 }
                 display.visible(input_width, max_rows)
             }
+        } else if let Some(prompt) = &self.remote_input
+            && self.input.is_empty()
+        {
+            placeholder = true;
+            let mut rows = wrap_notice(prompt.placeholder(), input_width);
+            rows.truncate(max_rows);
+            (rows, 0, 0)
         } else if self.input.is_empty() && self.picker.is_none() && !self.suggestion.is_empty() {
             placeholder = true;
             let mut rows = wrap_notice(&self.suggestion, input_width);

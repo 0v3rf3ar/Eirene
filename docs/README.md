@@ -1,4 +1,4 @@
-# Eirene 0.2.0 documentation
+# Eirene 0.2.1 documentation
 
 Eirene is an AI agent that runs in your terminal and works on a project through conversation. It can read files, make edits, run commands and use installed plugins. A provider of your choice supplies the model, while Eirene supplies the tools, approvals and sandbox around it.
 
@@ -23,7 +23,7 @@ New to Eirene? Follow [Installation](getting-started/installation.md), then [You
 
 - [Terminal interface](guides/terminal-interface.md): compose messages, keyboard shortcuts, attachments, copying and SSH.
 - [Remote control](guides/terminal-interface.md#remote-control) explains pairing a browser with the current session using `/rc`.
-- [Eirene 0.2.0 release notes](releases/0.2.0.md) cover the changes in this version.
+- [Eirene 0.2.1 release notes](releases/0.2.1.md) cover the changes in this version.
 - [Modes and permissions](guides/modes-and-permissions.md): what Eirene may do without asking, and the sandbox.
 - [Appearance and accessibility](guides/appearance.md): themes, reduced motion, colors and the companion.
 - [Notifications](guides/notifications.md): desktop alerts when work finishes.

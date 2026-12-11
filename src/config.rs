@@ -23,9 +23,19 @@ impl Config {
     }
 
     #[cfg(unix)]
-    pub fn save_remote_domain(domain: Option<&str>) -> io::Result<()> {
+    pub fn save_remote_address(
+        mode: &str,
+        domain: Option<&str>,
+        proxy_port: Option<u16>,
+        service_port: Option<u16>,
+    ) -> io::Result<()> {
         Self::update(|config| {
+            *section_setting(&mut config.data, "remote_control", "mode")? = json!(mode);
             *section_setting(&mut config.data, "remote_control", "domain")? = json!(domain);
+            *section_setting(&mut config.data, "remote_control", "proxy_port")? = json!(proxy_port);
+            if let Some(port) = service_port {
+                *section_setting(&mut config.data, "remote_control", "port")? = json!(port);
+            }
             Ok(())
         })
     }

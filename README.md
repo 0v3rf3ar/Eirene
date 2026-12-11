@@ -1,8 +1,8 @@
-# Eirene 0.2.0
+# Eirene 0.2.1
 
 Eirene is a terminal coding agent that works in your project with the model you choose. It can read and edit files, run commands, review changes, and create interactive HTML artifacts. Execution modes control when Eirene asks for approval.
 
-[Documentation](docs/README.md) · [Installation](docs/getting-started/installation.md) · [Release notes](docs/releases/0.2.0.md) · [Downloads](https://github.com/0v3rf3ar/Eirene/releases)
+[Documentation](docs/README.md) · [Installation](docs/getting-started/installation.md) · [Release notes](docs/releases/0.2.1.md) · [Downloads](https://github.com/0v3rf3ar/Eirene/releases)
 
 ## Install
 
@@ -51,6 +51,6 @@ The executable is `target/release/eirene` on Unix and `target/release/eirene.exe
 
 ## Releases
 
-A Git tag matching the Cargo version, such as `v0.2.0`, runs the release workflow. GitHub Actions tests and packages all eight platform builds, checks their executable formats, and publishes the archives, both installers, and `SHA256SUMS`.
+A Git tag matching the Cargo version, such as `v0.2.1`, runs the release workflow. GitHub Actions tests and packages all eight platform builds, checks their executable formats, and publishes the archives, both installers, and `SHA256SUMS`.
 
 See the [security policy](SECURITY.md) for reporting issues and the [Apache 2.0 license](LICENSE) for licensing.

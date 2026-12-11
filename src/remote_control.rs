@@ -51,6 +51,7 @@ pub struct Remote {
     pub session: String,
     pub link: String,
     pub title: String,
+    pub proxy_target: Option<String>,
     pub ca: Option<std::path::PathBuf>,
     pub actions: mpsc::Receiver<Action>,
     state: Arc<Mutex<State>>,
@@ -93,34 +94,102 @@ pub fn pairing_path(path: &str) -> io::Result<String> {
     Ok(format!("/{path}/"))
 }
 
+pub fn domain_name(input: &str) -> io::Result<String> {
+    let domain = input.trim().trim_end_matches('.').to_ascii_lowercase();
+    if domain.len() > 253
+        || !domain.contains('.')
+        || domain.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(io::Error::other(
+            "Enter a hostname such as eirene.example.com.",
+        ));
+    }
+    Ok(domain)
+}
+
 impl Remote {
     pub fn start(session: String, title: String) -> io::Result<Self> {
         let config = Config::load()?;
-        let (host, cert, key, ca) = match config.remote_tls()["domain"].as_str() {
-            Some(domain) => {
-                let (domain, cert, key) = remote_tls::domain_files(domain)?;
-                (domain, cert, key, None)
-            }
-            None => {
-                let address = lan_address()?;
-                let (cert, key, ca) = remote_tls::local_files(address)?;
-                (address.to_string(), cert, key, Some(ca))
-            }
-        };
-        let mut tls = acceptor(&cert, &key)?;
-        let mut modified = cert.metadata()?.modified()?;
-        let port = config.remote_tls()["port"]
+        let settings = config.remote_tls();
+        let domain = settings["domain"].as_str();
+        let mode =
+            settings["mode"]
+                .as_str()
+                .unwrap_or(if domain.is_some() { "domain" } else { "lan" });
+        let port = settings["port"]
             .as_u64()
             .and_then(|port| u16::try_from(port).ok())
             .unwrap_or(0);
-        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        let (bind, hostname, secure, tls, ca) = match mode {
+            "localhost" => (
+                Ipv4Addr::LOCALHOST,
+                "localhost".to_owned(),
+                false,
+                None,
+                None,
+            ),
+            "domain" | "proxy" => {
+                let hostname = domain_name(domain.unwrap_or_default())?;
+                let proxy = mode == "proxy";
+                let bind = if proxy {
+                    Ipv4Addr::LOCALHOST
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                };
+                (bind, hostname, proxy, None, None)
+            }
+            "lan" => {
+                let address = lan_address()?;
+                let (cert, key, ca) = remote_tls::local_files(address)?;
+                (
+                    Ipv4Addr::UNSPECIFIED,
+                    address.to_string(),
+                    true,
+                    Some(acceptor(&cert, &key)?),
+                    Some(ca),
+                )
+            }
+            _ => return Err(io::Error::other("Unknown remote-control address mode.")),
+        };
+        let listener = TcpListener::bind((bind, port))?;
         listener.set_nonblocking(true)?;
-        let host = format!("{host}:{}", listener.local_addr()?.port());
+        let service_port = listener.local_addr()?.port();
+        let public_port = if mode == "proxy" {
+            settings["proxy_port"]
+                .as_u64()
+                .and_then(|port| u16::try_from(port).ok())
+                .filter(|&port| port != 0)
+                .ok_or_else(|| {
+                    io::Error::other("Configure the proxy port in /remote-control-setup.")
+                })?
+        } else {
+            service_port
+        };
+        let scheme = if secure { "https" } else { "http" };
+        let host = if (scheme == "https" && public_port == 443)
+            || (scheme == "http" && public_port == 80)
+        {
+            hostname
+        } else {
+            format!("{hostname}:{public_port}")
+        };
         let path = match config.remote_tls()["path"].as_str() {
             Some(path) => pairing_path(path)?,
             None => format!("/{}/", Uuid::new_v4().simple()),
         };
-        let link = format!("https://{host}{path}");
+        let link = if mode == "proxy" && public_port == 443 {
+            format!("{scheme}://{host}:{public_port}{path}")
+        } else {
+            format!("{scheme}://{host}{path}")
+        };
         let state = Arc::new(Mutex::new(State {
             pairing: None,
             approved: std::collections::BTreeMap::new(),
@@ -144,29 +213,25 @@ impl Remote {
                         }
                         Err(_) => break,
                     };
-                    if let Ok(updated) = cert.metadata().and_then(|file| file.modified())
-                        && updated != modified
-                        && let Ok(reloaded) = acceptor(&cert, &key)
-                    {
-                        tls = reloaded;
-                        modified = updated;
-                    }
                     let timeout = Some(Duration::from_secs(2));
                     if stream.set_read_timeout(timeout).is_err()
                         || stream.set_write_timeout(timeout).is_err()
                     {
                         continue;
                     }
-                    if let Ok(stream) = tls.accept(stream) {
-                        let _ = serve(
-                            stream,
-                            &host,
-                            &path,
-                            &scoped_session,
-                            &peer.ip().to_string(),
-                            &shared,
-                            &send,
-                        );
+                    let peer = peer.ip().to_string();
+                    let endpoint = Endpoint {
+                        host: &host,
+                        scheme,
+                        path: &path,
+                    };
+                    if let Some(tls) = &tls {
+                        if let Ok(stream) = tls.accept(stream) {
+                            let _ =
+                                serve(stream, &endpoint, &scoped_session, &peer, &shared, &send);
+                        }
+                    } else {
+                        let _ = serve(stream, &endpoint, &scoped_session, &peer, &shared, &send);
                     }
                 }
             })?;
@@ -174,6 +239,7 @@ impl Remote {
             session,
             link,
             title,
+            proxy_target: (mode == "proxy").then(|| format!("http://127.0.0.1:{service_port}")),
             ca,
             actions,
             state,
@@ -254,15 +320,21 @@ fn reply(
     stream.write_all(bytes)
 }
 
+struct Endpoint<'a> {
+    host: &'a str,
+    scheme: &'a str,
+    path: &'a str,
+}
+
 fn serve(
     mut stream: impl Read + Write,
-    host: &str,
-    path: &str,
+    endpoint: &Endpoint<'_>,
     session: &str,
     peer: &str,
     shared: &Mutex<State>,
     actions: &mpsc::SyncSender<Action>,
 ) -> io::Result<()> {
+    let Endpoint { host, scheme, path } = *endpoint;
     let mut reader = BufReader::new(&mut stream);
     let mut header = String::new();
     {
@@ -318,7 +390,7 @@ fn serve(
         );
     }
     let route = url.strip_prefix(path);
-    let origin = format!("https://{host}");
+    let origin = format!("{scheme}://{host}");
     if field("Host") != Some(host)
         || route.is_none()
         || fields
@@ -488,8 +560,9 @@ fn serve(
                 code,
                 cookie,
             });
+            let secure = if scheme == "https" { "; Secure" } else { "" };
             let header = format!(
-                "Set-Cookie: eirene_remote={cookie}; Path={path}; Secure; HttpOnly; SameSite=Strict\r\n"
+                "Set-Cookie: eirene_remote={cookie}; Path={path}{secure}; HttpOnly; SameSite=Strict\r\n"
             );
             drop(state);
             reply(stream, "204 No Content", "text/plain", &header, b"")
