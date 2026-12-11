@@ -160,10 +160,13 @@ case "$os_name" in
         esac ;;
     Darwin)
         # uname may report x86_64 when Bash is running under Rosetta.
-        if [[ "$cpu" != arm64 && "$cpu" != aarch64 ]] && [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" != 1 ]]; then
-            fail 'the macOS release requires Apple Silicon'
-        fi
-        target=MacOS-silicon ;;
+        if [[ "$cpu" == arm64 || "$cpu" == aarch64 || "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
+            target=MacOS-silicon
+        elif [[ "$cpu" == x86_64 ]]; then
+            target=MacOS-intel
+        else
+            fail "unsupported macOS architecture: $cpu"
+        fi ;;
     MINGW*|MSYS*|CYGWIN*) fail 'on Windows, use install.ps1 from PowerShell' ;;
     *) fail "unsupported operating system: $os_name" ;;
 esac

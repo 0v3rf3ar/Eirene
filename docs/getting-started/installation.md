@@ -11,11 +11,10 @@ it for your user account. You do not need Python or administrator rights.
 | System | Processor | Installed to |
 | --- | --- | --- |
 | Linux (glibc or musl, such as Alpine) | AMD64 or ARM64 | `~/.local/bin` |
-| macOS | Apple Silicon | `~/.local/bin` |
-| Windows | AMD64 | `%LOCALAPPDATA%\Programs\eirene` |
+| macOS | Apple Silicon or Intel | `~/.local/bin` |
+| Windows | AMD64 or ARM64 | `%LOCALAPPDATA%\Programs\eirene` |
 
-Intel Macs have no build. Eirene also relies on your system's shell and sandbox;
-[Platform support](../platforms/platform-support.md) lists what each system needs.
+[Platform support](../platforms/platform-support.md) lists the optional tools and shell requirements. The release includes both installers and `SHA256SUMS`.
 
 ## Install on Linux or macOS
 
@@ -32,7 +31,7 @@ installer finishes by printing the command that refreshes yours, such as
 
 On Alpine and other musl distributions, install the prerequisites first, because
 Alpine has neither Bash nor curl (the installer picks the musl build by itself):
-`apk add bash curl libgcc libstdc++ bubblewrap`.
+`apk add bash curl bubblewrap`.
 
 On Linux, the installer also starts an empty Bubblewrap sandbox, the same kind Eirene
 uses to run commands. If that fails, it tells you why and how to fix it: usually a

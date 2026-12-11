@@ -1,0 +1,163 @@
+use crate::tui_effects::Snow;
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use crossterm::style::Color;
+use std::io::{self, Write};
+
+const SIDE: usize = 7;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct FlakePlacement {
+    index: usize,
+    row: usize,
+    column: usize,
+    x: usize,
+    y: usize,
+    sprite: usize,
+    size: usize,
+}
+
+pub fn placements(
+    snow: &Snow,
+    top: usize,
+    columns: usize,
+    rows: usize,
+    cell: (u16, u16),
+) -> Vec<FlakePlacement> {
+    let (width, height) = (usize::from(cell.0), usize::from(cell.1));
+    snow.positions(columns, rows, cell)
+        .filter_map(|(index, x, y)| {
+            let sprite = index % 3;
+            let size = 3 + 2 * sprite;
+            (x + size <= columns * width && y + size <= rows * height).then_some(FlakePlacement {
+                index,
+                row: top + y / height,
+                column: 1 + x / width,
+                x: x % width,
+                y: y % height,
+                sprite,
+                size,
+            })
+        })
+        .collect()
+}
+
+pub fn tint(accent: Color, background: Color) -> [u8; 3] {
+    if let Color::Rgb { r, g, b } = accent {
+        return [r, g, b];
+    }
+    if matches!(background, Color::Rgb { r, g, b }
+        if 299 * u32::from(r) + 587 * u32::from(g) + 114 * u32::from(b) > 160_000)
+    {
+        [55, 85, 115]
+    } else {
+        [221, 237, 255]
+    }
+}
+
+#[derive(Default)]
+pub struct SnowSprites {
+    id: Option<u32>,
+    tint: [u8; 3],
+    placements: Vec<FlakePlacement>,
+}
+
+impl SnowSprites {
+    pub fn paint(
+        &mut self,
+        next: &[FlakePlacement],
+        tint: [u8; 3],
+        output: &mut impl Write,
+    ) -> io::Result<()> {
+        if self.tint != tint {
+            self.clear(output)?;
+            self.tint = tint;
+        }
+        if self.placements == next {
+            return Ok(());
+        }
+        if next.is_empty() {
+            return self.clear(output);
+        }
+        let id = match self.id {
+            Some(id) => id,
+            None => {
+                let id = (uuid::Uuid::new_v4().as_u128() >> 96) as u32 | 0x8000_0000;
+                self.id = Some(id);
+                let atlas = atlas(tint);
+                write!(
+                    output,
+                    "\x1b_Ga=t,f=32,s={},v={SIDE},i={id},q=2;{}\x1b\\",
+                    SIDE * 3,
+                    STANDARD.encode(atlas),
+                )?;
+                id
+            }
+        };
+        output.write_all(b"\x1b7")?;
+        for old in &self.placements {
+            if !next.iter().any(|flake| flake.index == old.index) {
+                write!(output, "\x1b_Ga=d,d=i,i={id},p={},q=2\x1b\\", old.index + 1)?;
+            }
+        }
+        for flake in next {
+            if !self.placements.contains(flake) {
+                write!(
+                    output,
+                    "\x1b[{};{}H\x1b_Ga=p,i={id},p={},x={},w={},h={},X={},Y={},z=0,C=1,q=2\x1b\\",
+                    flake.row + 1,
+                    flake.column + 1,
+                    flake.index + 1,
+                    flake.sprite * SIDE,
+                    flake.size,
+                    flake.size,
+                    flake.x,
+                    flake.y,
+                )?;
+            }
+        }
+        self.placements.clear();
+        self.placements.extend_from_slice(next);
+        output.write_all(b"\x1b8")
+    }
+
+    pub fn clear(&mut self, output: &mut impl Write) -> io::Result<()> {
+        self.placements.clear();
+        if let Some(id) = self.id.take() {
+            write!(output, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\")?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SnowSprites {
+    fn drop(&mut self) {
+        if self.id.is_some() {
+            let mut output = io::stdout().lock();
+            let _ = self.clear(&mut output).and_then(|_| output.flush());
+        }
+    }
+}
+
+fn atlas([r, g, b]: [u8; 3]) -> [u8; SIDE * SIDE * 3 * 4] {
+    let mut pixels = [0; SIDE * SIDE * 3 * 4];
+    for sprite in 0_usize..3 {
+        let radius = sprite + 1;
+        for y in 0..=2 * radius {
+            for x in 0..=2 * radius {
+                let dx = x.abs_diff(radius);
+                let dy = y.abs_diff(radius);
+                let alpha = match (dx, dy) {
+                    (0, 0) => 215,
+                    (0, n) | (n, 0) if n < radius => 155,
+                    (0, _) | (_, 0) => 85,
+                    (1, 1) if radius > 1 => 78,
+                    (2, 2) if radius == 3 => 42,
+                    _ => 0,
+                };
+                let pixel = ((y * 3 + sprite) * SIDE + x) * 4;
+                pixels[pixel..pixel + 4].copy_from_slice(&[r, g, b, alpha]);
+            }
+        }
+    }
+    pixels
+}

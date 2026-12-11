@@ -2,11 +2,18 @@
 param([Parameter(Mandatory = $true)][string]$Target)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$extension = if ($Target -eq 'windows-amd64') { 'zip' } else { 'tar.gz' }
+$isWindowsTarget = $Target -like 'windows-*'
+$extension = if ($isWindowsTarget) { 'zip' } else { 'tar.gz' }
 # Use fixture-specific names: the mock also sees variables from install.ps1.
-$fixtureVersion = (& python -c "import tomllib; print(tomllib.load(open('pyproject.toml', 'rb'))['project']['version'])").Trim()
+$fixtureVersion = (& python -c "import tomllib; print(tomllib.load(open('Cargo.toml', 'rb'))['package']['version'])").Trim()
 if ($LASTEXITCODE -ne 0) { throw 'Could not read release version.' }
-$label = @{'linux-amd64' = 'Linux-amd64'; 'linux-arm64' = 'Linux-arm64'; 'macos-silicon' = 'MacOS-silicon'; 'windows-amd64' = 'Windows-amd64'}[$Target]
+$label = @{
+    'linux-amd64' = 'Linux-amd64'; 'linux-arm64' = 'Linux-arm64'
+    'linux-musl-amd64' = 'Linux-musl-amd64'; 'linux-musl-arm64' = 'Linux-musl-arm64'
+    'macos-silicon' = 'MacOS-silicon'; 'macos-intel' = 'MacOS-intel'
+    'windows-amd64' = 'Windows-amd64'; 'windows-arm64' = 'Windows-arm64'
+}[$Target]
+if (-not $label) { throw "Unknown release target: $Target" }
 $fixtureAsset = "eirene-$label-$fixtureVersion.$extension"
 $archiveFixture = Join-Path $root "release/$fixtureAsset"
 $checksumFixture = (Get-FileHash -LiteralPath $archiveFixture -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -24,14 +31,14 @@ function Start-Sleep([double]$Seconds, [int]$Milliseconds) {
     } else { $retryDelays.Add($Seconds) }
 }
 $savedProcessPath = $env:PATH
-$savedUserPath = if ($Target -eq 'windows-amd64') { [Environment]::GetEnvironmentVariable('Path', 'User') } else { $null }
+$savedUserPath = if ($isWindowsTarget) { [Environment]::GetEnvironmentVariable('Path', 'User') } else { $null }
 $savedProfile = $PROFILE
 $savedNoPath = $env:EIRENE_NO_PATH
 $savedHomeEnv = $env:HOME
 $savedConfigHome = $env:XDG_CONFIG_HOME
 $savedZdotdir = $env:ZDOTDIR
 $savedShell = $env:SHELL
-if ($Target -ne 'windows-amd64') {
+if (-not $isWindowsTarget) {
     $env:HOME = Join-Path $testRoot 'home'
     $env:XDG_CONFIG_HOME = Join-Path $testRoot 'config'
     $env:ZDOTDIR = $env:HOME
@@ -100,7 +107,7 @@ try {
     & $installer -Edge -InstallDir $installDirectory -NoPathUpdate
     & $installer -Version latest -InstallDir $installDirectory -NoPathUpdate
     & $installer -Version "v$fixtureVersion" -InstallDir $installDirectory -NoPathUpdate
-    $name = if ($Target -eq 'windows-amd64') { 'eirene.exe' } else { 'eirene' }
+    $name = if ($isWindowsTarget) { 'eirene.exe' } else { 'eirene' }
     $binary = Join-Path $installDirectory $name
     $originalHash = (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash
     & $binary --version
@@ -142,7 +149,7 @@ try {
     & $installer -Version "v$fixtureVersion" -InstallDir $installDirectory -NoPathUpdate
     if ((Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ne $originalHash) { throw 'Unknown-size download changed the fixture binary.' }
     $downloadMode = 'normal'
-    if ($Target -eq 'windows-amd64') {
+    if ($isWindowsTarget) {
         $replaceMode = 'transient'
         $replaceAttempts = 0
         & $installer -Version "v$fixtureVersion" -InstallDir $installDirectory -NoPathUpdate
@@ -171,7 +178,7 @@ try {
         }
     }
     $env:EIRENE_NO_PATH = '0'
-    if ($Target -ne 'windows-amd64') {
+    if (-not $isWindowsTarget) {
         $profileFixture = Join-Path $testRoot 'profile.ps1'
         [IO.File]::WriteAllText($profileFixture, "# existing user settings`n")
         $PROFILE = [pscustomobject]@{ CurrentUserAllHosts = $profileFixture }
@@ -182,7 +189,7 @@ try {
     if (($env:PATH -split [IO.Path]::PathSeparator) -notcontains $installDirectory) {
         throw 'Current terminal PATH was not updated.'
     }
-    if ($Target -eq 'windows-amd64') {
+    if ($isWindowsTarget) {
         $entries = [Environment]::GetEnvironmentVariable('Path', 'User') -split ';'
         if (@($entries | Where-Object { $_ -eq $installDirectory }).Count -ne 1) {
             throw 'Persistent user PATH must contain the install directory exactly once.'
@@ -213,7 +220,7 @@ try {
     $env:ZDOTDIR = $savedZdotdir
     $env:SHELL = $savedShell
     $PROFILE = $savedProfile
-    if ($Target -eq 'windows-amd64') {
+    if ($isWindowsTarget) {
         [Environment]::SetEnvironmentVariable('Path', $savedUserPath, 'User')
     }
     if (Test-Path -LiteralPath $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }

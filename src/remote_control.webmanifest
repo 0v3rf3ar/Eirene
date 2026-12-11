@@ -1,0 +1,13 @@
+{
+  "name": "Eirene Remote",
+  "short_name": "Eirene",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "theme_color": "#101318",
+  "background_color": "#101318",
+  "icons": [
+    { "src": "icon.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/eirene-touch-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
+  ]
+}

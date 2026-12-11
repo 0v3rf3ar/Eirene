@@ -38,16 +38,15 @@ Press Shift+Tab to cycle through the modes, run `/agents` for a menu, or name on
 | Mode | Reading files | Changing files | Running commands |
 | --- | --- | --- | --- |
 | **Manual** | Harmless reads in the workspace run freely. | Asks. | Asks, except for recognized read-only commands. |
-| **Accept** | Runs freely in the workspace. | Asks. | Runs, but asks for any command that can create, change, move or delete files. |
+| **Accept** | Runs freely in the workspace. | File edit tools ask. | Runs under the current sandbox settings. |
 | **Auto** | Runs freely in the workspace. | Runs in the workspace. | Runs inside the sandbox. |
 | **Plan** | Runs freely in the workspace. | Blocked. | Blocked. |
 
 Manual is the default, and your choice is saved. A [headless run](../automation/headless.md)
 uses Auto unless you pass `--mode`.
 
-**In Accept mode**, the commands that ask include `rm`, `mv`, `sed -i`, `git checkout`,
-`npm install` and anything with an output redirect. Commands Eirene cannot read clearly also
-ask.
+**In Accept mode**, shell commands can modify files within the sandbox's permissions. File
+edit tools ask for approval, and requests to run outside the sandbox still require approval.
 
 **In Plan mode**, Eirene can inspect files and run fixed read and search operations. It
 cannot edit project files, run arbitrary commands, start plugin hooks or MCP servers, or gain

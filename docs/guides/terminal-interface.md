@@ -180,3 +180,28 @@ The transcript shows the conversation, while the model works from a separate con
 is summarized when it grows long. After [compaction](context-and-usage.md#compaction), you
 can still scroll through earlier messages that the model now sees only in summary. Expanding
 a tool block changes what you see, not what the model sees.
+
+## Remote control
+
+On Linux or macOS, run `/rc` or `/remote-control` to open the pairing popup. Click the HTTPS link to open it in your browser, or choose **Copy link** to send it to a phone on the same network. Name your phone, request access, and compare the code shown on both devices before choosing **Approve device** in Eirene. The phone can read and send messages, answer questions, handle approvals, stop an active turn, and preview artifacts attached to that session.
+
+The browser uses Eirene’s terminal theme and fits the session view to its own viewport. Type `/` in the browser to see the available session commands. On the host, the approved device name appears below the mode line.
+
+Use the **＋ Attach** button beside the browser composer to attach a file to a message. The browser accepts one file per message, up to 2 MiB or your configured attachment limit, whichever is smaller.
+
+With the local address setting, Eirene prints the path to its local CA certificate. Transfer that certificate to your phone and trust it before opening the link. The pairing link accepts up to eight devices during the ten-minute pairing window. Approve each device separately. Run `/remote-control stop` to revoke access and close the listener.
+
+### Domain certificates
+
+On Unix, add your ACME account email and [lego DNS provider code](https://go-acme.github.io/lego/dns/) to `config.json` using `/config`.
+
+```json
+{
+  "remote_control": {
+    "dns_provider": "cloudflare",
+    "acme_email": "you@example.com"
+  }
+}
+```
+
+Run `/remote-control-setup` and select `0.0.0.0` for the local setting or **Custom domain** for a DNS hostname. Use **Port selection** to choose a fixed port or a random port for the next listener. Use **Path selection** to choose a fixed URL path or a random path. A fixed port and path let you reuse the same address. Each new listener still requires device approval. For a custom domain, install lego v5 and start Eirene with the environment variables required by your DNS provider. Enter a hostname that resolves to an IPv4 address on this machine. Eirene uses Let's Encrypt DNS-01 to issue the certificate and saves the hostname after issuance succeeds. Certificate files live in `tls/certificates/` beside `config.json`. Eirene checks for renewal at terminal startup and every 24 hours while it runs.

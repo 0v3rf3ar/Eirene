@@ -1,0 +1,166 @@
+@font-face {
+  font-family: Geist;
+  src: url("fonts/geist.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Geist Mono";
+  src: url("fonts/geist-mono.ttf") format("truetype");
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  color-scheme: light;
+  --page: #f4f1e9; --surface: #fffdf7; --text: #20271f; --muted: #52604e;
+  --rule: #d6dbcf; --accent: #285342; --on-accent: #fff; --danger: #a33a36;
+  --backdrop: #0e1713aa;
+  --font-interface: Geist, system-ui, sans-serif;
+  --font-display: Georgia, "Times New Roman", serif;
+  --font-metadata: "Geist Mono", ui-monospace, monospace;
+  font: 15px/1.5 var(--font-interface);
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --page: #212529; --surface: #343a40; --text: #f8f9fa; --muted: #adb5bd;
+  --rule: #6c757d; --accent: #dee2e6; --on-accent: #212529; --danger: #e9ecef;
+  --raised: #495057; --secondary: #ced4da; --backdrop: #212529cc;
+}
+:root[data-theme="dark"] button:not(.primary):hover {
+  background: var(--raised);
+}
+:root[data-theme="dark"] .theme-switch button[aria-pressed="true"]:hover {
+  background: var(--secondary);
+}
+* { box-sizing: border-box }
+body { margin: 0; color: var(--text); background: var(--page) }
+a { color: var(--accent) }
+.bar { background: var(--surface); border-bottom: 1px solid var(--rule); padding: .7rem clamp(1rem, 4vw, 3rem); display: flex; align-items: center; justify-content: space-between; gap: .75rem; flex-wrap: wrap }
+.brand { display: inline-flex; align-items: center; gap: .5rem; color: var(--text); font-weight: 700; text-decoration: none }
+.actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem }
+button, .button, select, input {
+  font: inherit; border: 1px solid var(--rule); border-radius: .55rem;
+  background: var(--surface); color: var(--text); padding: .55rem .8rem;
+}
+button, .button, select { cursor: pointer }
+.button { display: inline-block; text-decoration: none }
+:is(button,.button):hover { border-color: var(--accent) }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px }
+.primary { background: var(--accent); color: var(--on-accent); border-color: var(--accent) }
+.danger { color: var(--danger) }
+[hidden] { display: none !important }
+.viewer { min-height: 100dvh; display: grid; grid-template-rows: auto minmax(0,1fr); height: 100dvh }
+.viewer iframe { border: 0; width: 100%; height: 100%; background: var(--page) }
+.viewer .title { flex: 1; min-width: min(100%,9rem); overflow-wrap: anywhere }
+main { max-width: 84rem; margin: 0 auto; padding: clamp(1.25rem,5vw,4.5rem) clamp(1rem,4vw,3rem) }
+.library-heading { display: flex; gap: 1.25rem; align-items: end; justify-content: space-between; flex-wrap: wrap; padding-bottom: 1.25rem; border-bottom: 1px solid var(--rule); margin-bottom: 1.25rem }
+h1,h2,p { margin: 0 }
+h1,h2 { font-family: var(--font-display); font-weight: 500; letter-spacing: -.025em }
+h1 { font-size: clamp(2.5rem,7vw,5.25rem); line-height: 1.05 }
+h2 { font-size: 1.75rem; line-height: 1.12; overflow-wrap: anywhere }
+.search { display: grid; gap: .3rem; min-width: min(100%, 16rem); color: var(--muted) }
+.card h2 a { color: var(--text); text-decoration: none }
+.card h2 a:hover { text-decoration: underline }
+.meta { font-family: var(--font-metadata); color: var(--muted); overflow-wrap: anywhere; font-size: .9rem }
+dialog { width: min(28rem,calc(100% - 2rem)); padding: 1.5rem; background: var(--surface); color: var(--text); border: 1px solid var(--rule); border-radius: .8rem }
+dialog p { margin: .6rem 0 1rem }
+dialog::backdrop { background: var(--backdrop) }
+#empty { padding-block: 2rem; color: var(--muted) }
+.theme-switch { display: inline-flex; gap: .15rem; background: var(--page); padding: .2rem; border: 1px solid var(--rule); border-radius: .7rem }
+.theme-switch button { display: grid; place-items: center; width: 2.55rem; height: 2.55rem; padding: 0; border: 1px solid transparent; background: transparent; color: var(--muted) }
+.theme-switch button:hover { color: var(--accent); border-color: var(--rule) }
+.theme-switch button[aria-pressed="true"] { color: var(--on-accent); background: var(--accent) }
+.theme-switch svg { width: 1.18rem; height: 1.18rem; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+  gap: clamp(1rem, 2.2vw, 1.6rem);
+}
+.card {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: 1rem;
+  overflow: clip;
+  box-shadow: 0 2px 5px #2125290c, 0 10px 25px #2125290e;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.card:focus-within, .card:hover {
+  border-color: var(--accent);
+  box-shadow: 0 4px 10px #21252916, 0 13px 32px #21252922;
+}
+.card-media { position: relative; background: var(--page); border-bottom: 1px solid var(--rule) }
+.thumbnail {
+  display: grid;
+  position: relative;
+  aspect-ratio: 16 / 10;
+  place-items: center;
+  overflow: clip;
+}
+.thumbnail:focus-visible { outline-offset: -4px }
+.thumbnail img {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform .22s ease-out;
+}
+.thumbnail-fallback svg { display: block; width: 3rem; height: 3rem; opacity: .8 }
+.brand svg, .artifact-title svg { flex: none; width: 1.35em; height: 1.35em }
+.artifact-title { display: flex; align-items: center; gap: .42em; min-width: 0 }
+.artifact-title span { min-width: 0 }
+.card-actions {
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  width: fit-content;
+  margin: .7rem .85rem;
+  padding: .25rem;
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  border-radius: .8rem;
+  box-shadow: 0 3px 10px #21252929;
+}
+.card-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .4rem;
+  min-width: 2.65rem;
+  min-height: 2.65rem;
+  padding: .45rem;
+  border-color: transparent;
+  border-radius: .55rem;
+  line-height: 1;
+}
+.card-action.primary { padding-inline: .85rem; font-weight: 650 }
+.card-action:not(.primary):hover { background: var(--page) }
+.card-action.primary:hover { box-shadow: inset 0 0 0 2px currentColor }
+.card-action svg { width: 1.12rem; height: 1.12rem; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+.card-body { display: flex; flex: 1; flex-direction: column; gap: .55rem; padding: 1.15rem }
+.card-heading { display: flex; flex-wrap: wrap; gap: .5rem .75rem; align-items: baseline; justify-content: space-between }
+.card-heading time { font-family: var(--font-metadata); color: var(--muted); white-space: nowrap; font-size: .82rem }
+@media (hover: hover) and (pointer: fine) {
+  .card-actions {
+    position: absolute;
+    inset: auto .75rem .75rem auto;
+    margin: 0;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(.35rem);
+    transition: opacity .16s ease, transform .16s ease;
+  }
+  .card:hover .card-actions, .card:focus-within .card-actions {
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+  }
+  .card:hover .thumbnail img { transform: scale(1.035) }
+}
+@media (prefers-reduced-motion: reduce) {
+  .card, .card-actions, .thumbnail img { transition: none }
+  .card:hover .thumbnail img { transform: none }
+}

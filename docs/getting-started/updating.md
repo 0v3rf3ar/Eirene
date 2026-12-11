@@ -35,7 +35,7 @@ Windows locks a running `eirene.exe`, so Eirene cannot replace itself. On Window
 looks like this:
 
 ```powershell
-& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/0v3rf3ar/Eirene/master/install.ps1'))) -Version 'v0.2.1' -InstallDir 'C:\Users\you\AppData\Local\Programs\eirene' -NoPathUpdate
+& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/0v3rf3ar/Eirene/master/install.ps1'))) -Version 'v0.2.0' -InstallDir 'C:\Users\you\AppData\Local\Programs\eirene' -NoPathUpdate
 ```
 
 Run it in any PowerShell window, before or after you exit Eirene. It installs exactly

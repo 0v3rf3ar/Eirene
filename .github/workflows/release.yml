@@ -1,4 +1,4 @@
-name: Release binaries
+name: Release Eirene
 
 on:
   push:
@@ -20,14 +20,25 @@ jobs:
       prerelease: ${{ steps.channel.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v6
-      - name: Match the tag to the package version
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Match the tag to the Cargo package version
         id: channel
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         shell: bash
         run: |
           set -euo pipefail
-          prerelease=$(python3 scripts/release_metadata.py --tag "$RELEASE_TAG")
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo "::error::Expected tag v$version for the Cargo package version"
+            exit 1
+          fi
+          prerelease=false
+          if [[ "${version%%+*}" == *-* ]]; then
+            prerelease=true
+          fi
           echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
 
   checks:
@@ -42,6 +53,9 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - uses: actions/download-artifact@v7
         with:
           pattern: release-*
@@ -53,22 +67,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cp install.sh install.ps1 release/
+          python scripts/package-rust.py --manifest --version "${RELEASE_TAG#v}" --output release
           cd release
-          version=${RELEASE_TAG#v}
-          expected=(
-            "eirene-Linux-amd64-$version.tar.gz"
-            "eirene-Linux-arm64-$version.tar.gz"
-            "eirene-Linux-musl-amd64-$version.tar.gz"
-            "eirene-Linux-musl-arm64-$version.tar.gz"
-            "eirene-MacOS-silicon-$version.tar.gz"
-            "eirene-Windows-amd64-$version.zip"
-          )
-          for asset in "${expected[@]}"; do
-            test -s "$asset" || { echo "::error::missing or empty release archive: $asset"; exit 1; }
-          done
-          cp ../install.sh install.sh
-          sha256sum "${expected[@]}" install.sh > SHA256SUMS
-          cat SHA256SUMS
+          sha256sum --check --strict ./*.sha256
+          sha256sum --check SHA256SUMS
       - name: Publish complete GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -87,16 +90,12 @@ jobs:
           if [[ -f "$notes" ]]; then
             gh release edit "$RELEASE_TAG" --notes-file "$notes"
           fi
-          version=${RELEASE_TAG#v}
-          gh release upload "$RELEASE_TAG" --clobber \
-            "release/eirene-Linux-amd64-$version.tar.gz" \
-            "release/eirene-Linux-arm64-$version.tar.gz" \
-            "release/eirene-Linux-musl-amd64-$version.tar.gz" \
-            "release/eirene-Linux-musl-arm64-$version.tar.gz" \
-            "release/eirene-MacOS-silicon-$version.tar.gz" \
-            "release/eirene-Windows-amd64-$version.zip" \
-            release/install.sh \
-            release/SHA256SUMS
+          cd release
+          assets=()
+          while read -r _ filename; do
+            assets+=("$filename")
+          done < SHA256SUMS
+          gh release upload "$RELEASE_TAG" --clobber "${assets[@]}" SHA256SUMS
           if [[ "$IS_PRERELEASE" == true ]]; then
             gh release edit "$RELEASE_TAG" --prerelease --draft=false --latest=false
           else

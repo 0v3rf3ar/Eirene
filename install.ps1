@@ -105,9 +105,12 @@ try {
 $onWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
 if ($onWindows) {
     $cpu = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    if ($cpu -ne 'AMD64') { throw "Unsupported Windows architecture: $cpu. The Windows release requires AMD64." }
-    $target = 'Windows-amd64'
-    $systemLabel = "Windows $middleDot x64"
+    switch ($cpu) {
+        'AMD64' { $target = 'Windows-amd64' }
+        'ARM64' { $target = 'Windows-arm64' }
+        default { throw "Unsupported Windows architecture: $cpu" }
+    }
+    $systemLabel = "Windows $middleDot $cpu"
     $binaryName = 'eirene.exe'
     $extension = 'zip'
     if (-not $InstallDir) {
@@ -121,18 +124,24 @@ if ($onWindows) {
     $cpu = (& uname -m).Trim()
     switch ($osName) {
         'Linux' {
+            $libc = ''
+            if (Get-ChildItem -Path '/lib/ld-musl-*.so.1', '/usr/lib/ld-musl-*.so.1' -ErrorAction SilentlyContinue) {
+                $libc = 'musl-'
+            }
             switch ($cpu) {
-                { $_ -in 'x86_64', 'amd64' } { $target = 'Linux-amd64'; break }
-                { $_ -in 'aarch64', 'arm64' } { $target = 'Linux-arm64'; break }
+                { $_ -in 'x86_64', 'amd64' } { $target = "Linux-${libc}amd64"; break }
+                { $_ -in 'aarch64', 'arm64' } { $target = "Linux-${libc}arm64"; break }
                 default { throw "Unsupported Linux architecture: $cpu" }
             }
         }
         'Darwin' {
-            if ($cpu -notin 'arm64', 'aarch64') {
-                $silicon = & sysctl -n hw.optional.arm64 2>$null
-                if ($silicon -ne '1') { throw 'The macOS release requires Apple Silicon.' }
+            if ($cpu -in 'arm64', 'aarch64' -or (& sysctl -n hw.optional.arm64 2>$null) -eq '1') {
+                $target = 'MacOS-silicon'
+            } elseif ($cpu -eq 'x86_64') {
+                $target = 'MacOS-intel'
+            } else {
+                throw "Unsupported macOS architecture: $cpu"
             }
-            $target = 'MacOS-silicon'
         }
         default { throw "Unsupported operating system: $osName" }
     }
@@ -159,7 +168,7 @@ function Open-ReleaseDownload([string]$Uri) {
 }
 
 function Install-StagedExecutable([string]$Source, [string]$Destination) {
-    # PyInstaller cleanup and antivirus scans can briefly retain a handle after
+    # Antivirus scans can briefly retain a handle after
     # --version/--help return. Retry sharing/lock violations for at most 10 seconds;
     # permission failures and other errors remain immediate failures.
     for ($attempt = 0; $attempt -lt 51; $attempt++) {

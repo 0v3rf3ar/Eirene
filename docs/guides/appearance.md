@@ -16,9 +16,9 @@ These settings change only how Eirene looks. They have no effect on your project
 | Style | Themes |
 | --- | --- |
 | Terminal colors | `default`, which uses your terminal's own palette and works with transparent backgrounds |
-| High intensity | `matrix`, `hacker-red` |
+| High intensity | `matrix` |
 | Dark | `gruvbox`, `catppuccin`, `dracula`, `nord`, `tokyo-night`, `solarized-dark`, `monokai`, `one-dark`, `rose-pine`, `ayu-dark`, `everforest`, `kanagawa`, `night-owl` |
-| Light | `solarized-light`, `gruvbox-light`, `latte` |
+| Light | `solarized-light`, `gruvbox-light`, `latte`, `vantawhit` |
 
 Your terminal controls the font and background; Eirene cannot set them.
 

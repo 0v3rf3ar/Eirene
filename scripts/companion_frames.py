@@ -17,7 +17,7 @@ from pathlib import Path
 
 from PIL import Image, PngImagePlugin
 
-ASSETS = Path(__file__).resolve().parents[1] / "eirene" / "ui" / "companion_assets"
+ASSETS = Path(__file__).resolve().parents[1] / "assets" / "companion"
 
 DARK = (15, 12, 15, 252)
 WHITE = (250, 247, 246, 253)

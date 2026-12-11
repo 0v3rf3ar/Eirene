@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Eirene Remote</title>
+<link rel="icon" type="image/png" sizes="512x512" href="icon.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/eirene-touch-180.png">
+<link rel="manifest" href="app.webmanifest">
+<meta name="apple-mobile-web-app-title" content="Eirene">
+<meta name="theme-color" content="#101318">
+<style>
+:root { color-scheme: dark; font: 14px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#101318; color:#e7edf5; --line:19px; --cell:1ch; }
+* { box-sizing:border-box; }
+body { touch-action:pan-x pan-y; display:flex; flex-direction:column; width:100%; height:var(--viewport-height, 100dvh); margin:0; overflow:hidden; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+#pairing { padding:1rem; }
+#pairing h1 { font:inherit; white-space:pre; }
+#pair label { display:block; margin-bottom:.35rem; }
+main { display:flex; flex:1; min-height:0; flex-direction:column; overflow:hidden; }
+#chat { position:relative; flex:1; min-height:0; overflow:hidden; touch-action:none; }
+.row { position:relative; height:var(--line); white-space:pre; overflow:hidden; }
+.row[data-border]::before,.row[data-border]::after { position:absolute; color:var(--border); content:"│"; }
+.row[data-border]::before { left:0; }
+.row[data-border]::after { right:0; }
+.row[data-reverse] > span { background:var(--foreground,#e7edf5); color:var(--background,#101318); }
+.row[data-reverse] > span span { color:inherit !important; }
+.overlay { position:absolute; z-index:1; margin:0; max-width:100%; overflow:hidden; padding:0 1ch; border:1px solid; white-space:pre; font:inherit; }
+#footer { flex:none; }
+#artifacts { display:flex; overflow-x:auto; white-space:nowrap; max-height:3rem; }
+#artifact-links { display:flex; }
+@media (pointer:coarse) {
+  input, textarea { font-size:16px; }
+  #compose button { min-height:42px; }
+  #prompt, #commands { max-height:22%; overscroll-behavior:contain; }
+}
+@media (max-width:480px) { :root { font-size:12px; line-height:17px; --line:17px; } }
+#prompt,#compose,#artifacts,#attachment { margin:0; padding:.2rem .55rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#notice { flex:none; }
+#prompt { max-height:30dvh; overflow:auto; border:1px solid currentColor; padding:.25rem .6rem; }
+#prompt p { white-space:pre-wrap; margin:.25rem 0; }
+#compose { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; column-gap:.35rem; padding:0 .55rem; }
+.composer-actions { display:flex; align-items:center; gap:.15rem; }
+.composer-actions button { border:0; color:var(--accent,#a5c9ff); padding:.3rem .25rem; white-space:nowrap; }
+.composer-actions button:hover,.composer-actions button:focus-visible { text-decoration:underline; }
+#message:focus { outline:none; }
+#compose .prompt-marker { color:var(--accent,#a5c9ff); }
+textarea,input,button { font:inherit; color:inherit; background:transparent; }
+textarea,input { min-width:0; border:1px solid currentColor; border-radius:0; padding:.35rem; }
+textarea { width:100%; height:1.75rem; border:0; resize:none; padding:0; line-height:1.75rem; white-space:pre; overflow:auto; scrollbar-width:none; }
+button { border:1px solid currentColor; padding:.35rem; cursor:pointer; }
+button:disabled { opacity:.45; cursor:default; }
+#prompt button,#artifacts button { margin:.25rem; }
+#attachment { margin:0; padding:.2rem .55rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#notice { margin:0; padding:.2rem .55rem; }
+#commands { z-index:2; max-height:26dvh; overflow:auto; border:1px solid currentColor; background:var(--background,#101318); }
+#commands button { display:block; width:100%; text-align:left; border:0; white-space:normal; }
+dialog { width:min(98vw, 75rem); height:90dvh; padding:.5rem; color:inherit; background:var(--background,#101318); }
+iframe { width:100%; height:calc(100% - 2.5rem); border:0; }
+[hidden] { display:none !important; }
+</style>
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="pairing">
+<h1>┏━╸╻┏━┓┏━╸┏┓╻┏━╸
+┣╸ ┃┣┳┛┣╸ ┃┗┫┣╸
+┗━╸╹╹┗╸┗━╸╹ ╹┗━╸</h1>
+<p id="status" role="status">Connecting…</p>
+<form id="pair" hidden>
+<label for="device">Device name</label>
+<input id="device" maxlength="64" required>
+<button>Request access</button>
+</form>
+</div>
+<main id="session" hidden>
+<div id="chat" aria-label="Terminal output" tabindex="0"></div>
+<p id="notice" role="status" hidden></p>
+<section id="prompt" hidden aria-label="Pending terminal action"></section>
+<div id="commands" aria-label="Commands" hidden></div>
+<form id="compose">
+<label class="prompt-marker" for="message" aria-label="Message">❯</label>
+<textarea id="message" rows="1" maxlength="16000" aria-label="Message or command" autocomplete="off"></textarea>
+<div class="composer-actions">
+<button type="button" id="attach" aria-label="Attach file">＋ Attach</button><input id="file" type="file" hidden><button id="send">↵ Send</button><button type="button" id="stop" hidden>Stop</button>
+<button type="button" id="dismiss" hidden>Close</button>
+</div>
+</form>
+<p id="attachment" hidden></p>
+<div id="footer"></div>
+<section id="artifacts" hidden aria-label="Session artifacts"><div id="artifact-links"></div></section>
+</main>
+<dialog id="artifact-dialog"><form method="dialog"><button>Close artifact</button></form><iframe title="Artifact preview" id="artifact-preview" sandbox="allow-scripts"></iframe></dialog>
+</body>
+</html>

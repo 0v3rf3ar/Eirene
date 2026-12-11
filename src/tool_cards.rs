@@ -1,0 +1,589 @@
+use serde_json::{Value, json};
+
+const PREVIEW_LINES: usize = 14;
+const COMMAND_PREVIEW_LINES: usize = 3;
+
+pub fn label(name: &str, args: &Value, workspace: &std::path::Path) -> String {
+    let get = |key| args[key].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let relative = |path: &str| {
+        std::path::Path::new(path)
+            .strip_prefix(workspace)
+            .ok()
+            .and_then(|path| path.to_str())
+            .filter(|path| !path.is_empty())
+            .unwrap_or(path)
+            .to_owned()
+    };
+    match name {
+        "run_command" | "start_process" => get("command").unwrap_or("(empty)").into(),
+        "ask_user" => get("question").unwrap_or(name).into(),
+        "web_search" => get("query").unwrap_or("(empty search)").into(),
+        "web_fetch" | "browser_inspect" | "browser_interact" => {
+            get("url").unwrap_or("(empty URL)").into()
+        }
+        "browser_screenshot" => format!(
+            "{} → {}",
+            get("url").unwrap_or("(empty URL)"),
+            get("path").unwrap_or("(no path)")
+        ),
+        "http_request" => format!(
+            "{} {}",
+            get("method").unwrap_or("GET").to_ascii_uppercase(),
+            get("url").unwrap_or("(empty URL)")
+        ),
+        "glob" => format!(
+            "{} in {}",
+            get("pattern").unwrap_or(""),
+            get("path").unwrap_or(".")
+        ),
+        "remember" => get("fact")
+            .unwrap_or("(empty note)")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        "write_stdin" => get("process_id").unwrap_or(name).into(),
+        "manage_agent" => get("name")
+            .or_else(|| get("agent_id"))
+            .or_else(|| get("action"))
+            .unwrap_or(name)
+            .into(),
+        "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource" => {
+            get("uri").or_else(|| get("server")).unwrap_or(name).into()
+        }
+        "edit_files" => {
+            let mut paths = Vec::new();
+            for item in args["edits"].as_array().into_iter().flatten() {
+                if let Some(path) = item["path"].as_str() {
+                    let path = relative(path);
+                    if !paths.contains(&path) {
+                        paths.push(path);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                name.into()
+            } else {
+                let more = paths.len().saturating_sub(3);
+                paths.truncate(3);
+                let mut label = paths.join(", ");
+                if more != 0 {
+                    label.push_str(&format!(" +{more} more"));
+                }
+                label
+            }
+        }
+        _ if name.starts_with("mcp__") => name.into(),
+        _ => get("path")
+            .or_else(|| get("pattern"))
+            .map_or_else(|| name.into(), relative),
+    }
+}
+
+pub fn hidden(name: &str) -> bool {
+    matches!(
+        name,
+        "poll_process" | "read_output" | "plan" | "plan_update" | "plan_set_status" | "plan_clear"
+    )
+}
+
+struct Appearance {
+    verb: String,
+    group: Option<&'static str>,
+    quiet: bool,
+    command: bool,
+}
+
+impl Appearance {
+    fn new(name: &str) -> Self {
+        let base = name
+            .strip_prefix("mcp__")
+            .and_then(|name| name.rsplit_once("__"))
+            .map_or(name, |(_, tool)| tool);
+        let (verb, group) = match base {
+            "read_file" | "read_attachment" | "Read" | "NotebookRead" => ("Read", Some("files")),
+            "read_image" => ("View", Some("files")),
+            "list_dir" | "list_files" | "LS" => ("List", Some("folders")),
+            "glob" | "Glob" => ("Find", Some("searches")),
+            "search_text" | "file_search" | "Grep" => ("Search", Some("searches")),
+            "find_symbol" => ("Symbol", Some("searches")),
+            "find_references" => ("References", Some("searches")),
+            "symbol_info" => ("Symbol", Some("other")),
+            "project_info" => ("Inspect", Some("other")),
+            "list_processes" => ("Processes", Some("other")),
+            "web_search" | "WebSearch" => ("Web search", Some("web")),
+            "web_fetch" | "WebFetch" => ("Fetch", Some("web")),
+            "load_skill" => ("Skill", None),
+            "language_diagnostics" => ("Diagnostics", None),
+            "remember" => ("Remember", None),
+            "browser_inspect" => ("Inspect", None),
+            "browser_interact" => ("Browse", None),
+            "browser_screenshot" => ("Screenshot", None),
+            "http_request" => ("Request", None),
+            "stop_process" => ("Stop", None),
+            "delegate_tasks" | "manage_agent" => ("Delegate", None),
+            "write_stdin" => ("Send input", None),
+            "apply_patch" => ("Patch", None),
+            "request_full_access" => ("Access", None),
+            "ask_user" => ("Ask", None),
+            "write_file" | "Write" => ("Write", None),
+            "edit_file" | "edit_files" | "Edit" | "MultiEdit" | "NotebookEdit" => ("Edit", None),
+            _ => (base, None),
+        };
+        let mcp = name.starts_with("mcp__") || name.starts_with("mcp_") || name == "MCP";
+        let verb = name
+            .strip_prefix("mcp__")
+            .and_then(|name| name.split_once("__"))
+            .map_or_else(
+                || if mcp { "MCP".into() } else { verb.into() },
+                |(server, tool)| format!("{server} · {tool}"),
+            );
+        Self {
+            verb,
+            group,
+            quiet: group.is_some() || mcp || base == "load_skill",
+            command: matches!(
+                name,
+                "run_command" | "start_process" | "Bash" | "BashOutput" | "KillShell"
+            ),
+        }
+    }
+}
+
+// Use the original before/after snapshots captured by the recovery journal.
+// Limit the edit-distance table so large rewrites remain responsive.
+pub fn file_change(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Option<Value> {
+    let before: Vec<_> = std::str::from_utf8(old.unwrap_or_default())
+        .ok()?
+        .lines()
+        .collect();
+    let after: Vec<_> = std::str::from_utf8(new).ok()?.lines().collect();
+    let prefix = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = before[prefix..]
+        .iter()
+        .rev()
+        .zip(after[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let left = &before[prefix..before.len() - suffix];
+    let right = &after[prefix..after.len() - suffix];
+    let columns = right.len() + 1;
+    let size = (left.len() + 1).saturating_mul(columns);
+    let mut scores = if size <= 250_000 {
+        vec![0u32; size]
+    } else {
+        Vec::new()
+    };
+    if !scores.is_empty() {
+        for i in (0..left.len()).rev() {
+            for j in (0..right.len()).rev() {
+                scores[i * columns + j] = if left[i] == right[j] {
+                    1 + scores[(i + 1) * columns + j + 1]
+                } else {
+                    scores[(i + 1) * columns + j].max(scores[i * columns + j + 1])
+                };
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let (mut added, mut removed) = (0, 0);
+    let mut record = |sign, number, text: &str| {
+        added += usize::from(sign == '+');
+        removed += usize::from(sign == '-');
+        if rows.len() < 120 {
+            rows.push(json!([sign, number, crate::tui::safe_paste(text)]));
+        }
+    };
+    let leading = prefix.saturating_sub(3);
+    for (index, line) in after[leading..prefix].iter().enumerate() {
+        record(' ', leading + index + 1, line);
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < left.len() || j < right.len() {
+        if i < left.len() && j < right.len() && left[i] == right[j] {
+            record(' ', prefix + j + 1, right[j]);
+            i += 1;
+            j += 1;
+        } else if i < left.len()
+            && (j == right.len()
+                || scores.is_empty()
+                || scores[(i + 1) * columns + j] >= scores[i * columns + j + 1])
+        {
+            record('-', prefix + i + 1, left[i]);
+            i += 1;
+        } else {
+            record('+', prefix + j + 1, right[j]);
+            j += 1;
+        }
+    }
+    for (index, line) in after[after.len() - suffix..].iter().take(3).enumerate() {
+        record(' ', after.len() - suffix + index + 1, line);
+    }
+    let total = prefix.min(3) + i + added + suffix.min(3);
+    Some(json!({
+        "path": path.to_string_lossy(), "action": if old.is_some() { "Update" } else { "Create" },
+        "added": added, "removed": removed, "hidden": total.saturating_sub(rows.len()), "rows": rows,
+    }))
+}
+
+pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
+    static HUNK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("diff hunk")
+    });
+    let unified = diff.lines().any(|line| HUNK.is_match(line));
+    let (mut old, mut new, mut added, mut removed, mut total) = (0u64, 0u64, 0, 0, 0);
+    let mut started = !unified;
+    let mut rows = Vec::new();
+    for line in diff.lines() {
+        if let Some(hunk) = HUNK.captures(line) {
+            old = hunk[1].parse().unwrap_or_default();
+            new = hunk[2].parse().unwrap_or_default();
+            started = true;
+            continue;
+        }
+        if !started || (unified && line.starts_with('\\')) {
+            continue;
+        }
+        let (sign, number, content) = match line.as_bytes().first() {
+            Some(b'+') if unified || line.starts_with("+ ") => {
+                let row = ('+', new, &line[if unified { 1 } else { 2 }..]);
+                new += u64::from(unified);
+                added += 1;
+                row
+            }
+            Some(b'-') if unified || line.starts_with("- ") => {
+                let row = ('-', old, &line[if unified { 1 } else { 2 }..]);
+                old += u64::from(unified);
+                removed += 1;
+                row
+            }
+            _ => {
+                let row = (
+                    ' ',
+                    new,
+                    if unified {
+                        line.strip_prefix(' ').unwrap_or(line)
+                    } else {
+                        line
+                    },
+                );
+                old += u64::from(unified);
+                new += u64::from(unified);
+                row
+            }
+        };
+        total += 1;
+        if rows.len() < 120 {
+            rows.push(json!([sign, number, crate::tui::safe_paste(content)]));
+        }
+    }
+    json!({"path": path, "action": action, "added": added, "removed": removed,
+        "rows": rows, "hidden": total - rows.len()})
+}
+
+fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Value {
+    let bullet = if accessible { "*" } else { "•" };
+    let corner = if accessible { "`" } else { "└" };
+    let mut text = Vec::new();
+    let mut paint = Vec::new();
+    let plain = |line: String| (line, json!({"sign": " ", "spans": []}));
+    for change in changes {
+        let path = crate::tui::safe_paste(change["path"].as_str().unwrap_or_default());
+        let action = change["action"].as_str().unwrap_or("Update");
+        text.push(format!("{bullet} {action}({path})"));
+        let start = bullet.len() + 1;
+        let label = start + action.len() + 1;
+        paint.push(json!({"sign": " ", "spans": [
+            [0, bullet.len(), 0x55ff55u32, "bold"],
+            [start, start + action.len(), null, "bold"],
+            [label, label + path.len(), null, "underline"]
+        ]}));
+        let added = format!("+{}", change["added"]);
+        let removed = format!("-{}", change["removed"]);
+        let offset = 4 + corner.len();
+        text.push(format!("  {corner} ({added} {removed})"));
+        paint.push(json!({"sign":" ", "spans":[
+            [offset, offset + added.len(), 0x55ff55u32, "bold"],
+            [offset + added.len() + 1, offset + added.len() + 1 + removed.len(), 0xff5555u32, "bold"]
+        ]}));
+        let mut highlighter = crate::diff_syntax::DiffHighlighter::new(&path);
+        for row in change["rows"].as_array().into_iter().flatten() {
+            let number = row[1].as_u64().unwrap_or_default();
+            let sign = row[0].as_str().unwrap_or(" ");
+            let code = crate::diff_syntax::display_code(row[2].as_str().unwrap_or_default());
+            let number = if number == 0 {
+                String::new()
+            } else {
+                number.to_string()
+            };
+            let prefix = format!(" {number:>3} {sign} ");
+            let color = match sign {
+                "+" => Some(0x55ff55u32),
+                "-" => Some(0xff5555u32),
+                _ => None,
+            };
+            let mut spans = vec![json!([0, prefix.len(), color, "dim"])];
+            spans.extend(
+                highlighter
+                    .spans(sign.chars().next().unwrap_or(' '), &code)
+                    .into_iter()
+                    .map(|(range, color)| {
+                        json!([
+                            prefix.len() + range.start,
+                            prefix.len() + range.end,
+                            color,
+                            "reset"
+                        ])
+                    }),
+            );
+            paint.push(json!({"sign": sign, "spans": spans}));
+            text.push(format!("{prefix}{code}"));
+        }
+        if let Some(hidden) = change["hidden"].as_u64().filter(|count| *count > 0) {
+            let (line, style) = plain(format!("  … {hidden} more lines"));
+            text.push(line);
+            paint.push(style);
+        }
+    }
+    if let Some(error) = error {
+        for line in crate::tui::safe_paste(error).lines().take(4) {
+            let (line, style) = plain(format!("  {} {line}", if accessible { "x" } else { "✗" }));
+            text.push(line);
+            paint.push(style);
+        }
+    }
+    json!({"collapsed": text.join("\n"), "diff_rows": paint, "error": error.is_some()})
+}
+
+pub fn presentation(event: &Value, completed: bool, accessible: bool) -> Option<Value> {
+    let name = event["display_name"]
+        .as_str()
+        .or_else(|| event["name"].as_str())?;
+    if event["auto_group"] != true && hidden(name) {
+        return None;
+    }
+    if let Some(changes) = event["changes"].as_array().filter(|rows| !rows.is_empty()) {
+        let error = (event["error"] == true).then(|| event["result"].as_str().unwrap_or_default());
+        return Some(change_card(changes, error, accessible));
+    }
+    let kind = Appearance::new(name);
+    let target = crate::tui::safe_paste(event["label"].as_str().unwrap_or_default());
+    let detail = crate::tui::safe_paste(event["result"].as_str().unwrap_or_default());
+    let failed = event["error"] == true;
+    let pending = kind.command
+        && completed
+        && (detail.starts_with("Process started:")
+            || detail.starts_with("Still running as managed process"));
+    let seconds = event["seconds"].as_f64().unwrap_or_default();
+    let bullet = if accessible { "*" } else { "•" };
+    let corner = if accessible { "`" } else { "└" };
+    let fail = if accessible { "x" } else { "✗" };
+    let render = |prefix: &str, grouped: bool, expanded: bool| {
+        let mut line = prefix.to_owned();
+        line.push_str(if kind.command {
+            if !completed || pending {
+                "Running"
+            } else if failed {
+                "Failed"
+            } else {
+                "Ran"
+            }
+        } else {
+            &kind.verb
+        });
+        if kind.command || (!target.is_empty() && target != name) {
+            line.push(' ');
+            if kind.command && !expanded {
+                let compact = target.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut chars = compact.chars();
+                line.extend(chars.by_ref().take(78));
+                if chars.next().is_some() {
+                    line.push('…');
+                }
+            } else {
+                line.push_str(if target.is_empty() {
+                    "(empty)"
+                } else {
+                    &target
+                });
+            }
+        }
+        if completed && seconds >= 1.0 {
+            line.push_str(&format!("  {seconds:.0}s"));
+        }
+        if failed && !kind.command {
+            line.push_str(&format!("  {fail}"));
+        }
+        if !completed && grouped {
+            line.push_str("  …");
+        }
+        if kind.quiet {
+            line.push(' ');
+            line.push(match (accessible, expanded) {
+                (true, true) => '^',
+                (true, false) => 'v',
+                (false, true) => '▴',
+                (false, false) => '▾',
+            });
+        }
+        if kind.quiet && !expanded && !failed {
+            return line;
+        }
+        let detail = detail.trim_end_matches(['\n', '\r']);
+        let lines: Vec<_> = detail
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| kind.command || (kind.quiet && expanded) || !line.is_empty())
+            .collect();
+        let mut rows = Vec::new();
+        if kind.command && lines.len() > COMMAND_PREVIEW_LINES + 1 {
+            if expanded {
+                rows.extend(lines.iter().map(|line| (*line).to_owned()));
+                rows.push("(click to collapse)".into());
+            } else {
+                let hidden = lines.len() - COMMAND_PREVIEW_LINES;
+                rows.push(format!("… +{hidden} lines (click to expand)"));
+                rows.extend(lines[hidden..].iter().map(|line| (*line).to_owned()));
+            }
+        } else if !kind.command && !(kind.quiet && expanded) && lines.len() > PREVIEW_LINES {
+            rows.extend(lines[..4].iter().map(|line| (*line).to_owned()));
+            rows.push(format!("… {} lines hidden …", lines.len() - PREVIEW_LINES));
+            rows.extend(
+                lines[lines.len() - (PREVIEW_LINES - 5)..]
+                    .iter()
+                    .map(|line| (*line).to_owned()),
+            );
+        } else {
+            rows.extend(lines.iter().map(|line| (*line).to_owned()));
+        }
+        for (index, row) in rows.iter().enumerate() {
+            line.push('\n');
+            if grouped {
+                line.push_str("      ");
+            } else if index == 0 {
+                line.push_str(&format!("  {corner} "));
+            } else {
+                line.push_str("    ");
+            }
+            line.push_str(row);
+        }
+        line
+    };
+    let card = |prefix: &str, grouped| {
+        json!({
+            "collapsed": render(prefix, grouped, false),
+            "expanded": (kind.quiet || kind.command).then(|| render(prefix, grouped, true)),
+        })
+    };
+    let mut value = card(&format!("{bullet} "), false);
+    value["error"] = json!(failed);
+    value["pending"] = json!(pending);
+    if let Some(group) = kind.group {
+        value["group_kind"] = json!(group);
+        value["first"] = card(&format!("  {corner} "), true);
+        value["following"] = card("    ", true);
+    }
+    Some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn php_update_card_highlights_code_after_the_opening_tag() {
+        let change = file_change(
+            std::path::Path::new("phpinfo.php"),
+            Some(b"<?php\n$ip = $_SERVER['REMOTE_ADDR'] ?? 'Unknown';\necho 'Your IP address is: ' . htmlspecialchars($ip, ENT_QUOTES, 'UTF-8');\n"),
+            b"<?php\nphpinfo();\n",
+        )
+        .unwrap();
+        let event = json!({"name": "edit_file", "changes": [change]});
+        let card = presentation(&event, true, false).unwrap();
+        let text = card["collapsed"].as_str().unwrap();
+        for (index, token) in [(3, "Unknown"), (4, "echo"), (5, "phpinfo")] {
+            let line = text.lines().nth(index).unwrap();
+            let spans = card["diff_rows"][index]["spans"].as_array().unwrap();
+            assert!(
+                spans[1..].iter().any(|span| {
+                    let start = span[0].as_u64().unwrap() as usize;
+                    let end = span[1].as_u64().unwrap() as usize;
+                    line[start..end].contains(token)
+                }),
+                "missing color for {token}: {spans:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_card_highlights_rust_tokens_on_both_sides() {
+        let change = file_change(
+            std::path::Path::new("src/example.rs"),
+            Some("\tfn greet() { println!(\"café\"); }\n".as_bytes()),
+            "\tfn greet() { println!(\"bonjour\"); }\n".as_bytes(),
+        )
+        .unwrap();
+        let event = json!({"name": "edit_file", "changes": [change]});
+        let card = presentation(&event, true, false).unwrap();
+        let text = card["collapsed"].as_str().unwrap();
+        let paint = card["diff_rows"].as_array().unwrap();
+        for (index, sign) in [(2, "-"), (3, "+")] {
+            let line = text.lines().nth(index).unwrap();
+            assert!(line.contains("     fn"));
+            assert!(!line.contains('\t'));
+            assert_eq!(paint[index]["sign"], sign);
+            let spans = paint[index]["spans"].as_array().unwrap();
+            let colors: Vec<_> = spans[1..]
+                .iter()
+                .map(|span| {
+                    let start = span[0].as_u64().unwrap() as usize;
+                    let end = span[1].as_u64().unwrap() as usize;
+                    (&line[start..end], span[2].as_u64().unwrap())
+                })
+                .collect();
+            let keyword = colors.iter().find(|(token, _)| *token == "fn").unwrap();
+            let string = colors
+                .iter()
+                .find(|(token, _)| token.contains("café") || token.contains("bonjour"))
+                .unwrap();
+            assert_ne!(keyword.1, string.1);
+        }
+    }
+
+    #[test]
+    fn read_rows_fold_and_show_failures() {
+        let event = json!({"name":"read_file","label":"sample.txt","result":"private line\nmore","seconds":1.1});
+        let card = presentation(&event, true, false).unwrap();
+        assert_eq!(card["group_kind"], "files");
+        assert_eq!(card["collapsed"], "• Read sample.txt  1s ▾");
+        assert_eq!(
+            card["first"]["expanded"],
+            "  └ Read sample.txt  1s ▴\n      private line\n      more"
+        );
+        let failed = presentation(
+            &json!({"name":"read_file", "result":"missing", "error":true}),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(failed["collapsed"], "* Read  x v\n  ` missing");
+    }
+
+    #[test]
+    fn command_rows_use_the_python_tail_preview() {
+        let card = presentation(&json!({"name":"run_command","label":"printf rows","result":"one\ntwo\nthree\nfour\nfive"}), true, false).unwrap();
+        assert_eq!(
+            card["collapsed"],
+            "• Ran printf rows\n  └ … +2 lines (click to expand)\n    three\n    four\n    five"
+        );
+        assert!(
+            card["expanded"]
+                .as_str()
+                .unwrap()
+                .ends_with("(click to collapse)")
+        );
+    }
+}

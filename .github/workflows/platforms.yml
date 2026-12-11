@@ -1,4 +1,4 @@
-name: Native binary builds
+name: Rust platform builds
 
 on:
   push:
@@ -11,179 +11,169 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  group: platforms-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  test:
-    name: Tests (Python 3.14)
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
+  build:
+    name: Build and test ${{ matrix.asset }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset: Linux-amd64
+            executable: eirene
+            alpine: false
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: Linux-arm64
+            executable: eirene
+            alpine: false
+          - runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+            asset: Linux-musl-amd64
+            executable: eirene
+            alpine: true
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+            asset: Linux-musl-arm64
+            executable: eirene
+            alpine: true
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            asset: MacOS-silicon
+            executable: eirene
+            alpine: false
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: MacOS-intel
+            executable: eirene
+            alpine: false
+          - runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            asset: Windows-amd64
+            executable: eirene.exe
+            alpine: false
+          - runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: Windows-arm64
+            executable: eirene.exe
+            alpine: false
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: bash
     env:
-      UV_PYTHON: '3.14'
+      RUST_TARGET: ${{ matrix.target }}
+      ASSET_TARGET: ${{ matrix.asset }}
+      EXECUTABLE: ${{ matrix.executable }}
     steps:
       - uses: actions/checkout@v6
-      - name: Install Linux sandbox dependencies
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Read Cargo package version
+        run: |
+          version=$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "EIRENE_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install Rust toolchain
+        if: ${{ !matrix.alpine }}
+        run: rustup toolchain install stable --profile minimal --target "$RUST_TARGET"
+      - name: Set up OpenSSL for Linux glibc
+        if: runner.os == 'Linux' && !matrix.alpine
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bubblewrap
-          bwrap --unshare-all --ro-bind / / --proc /proc --dev /dev -- /bin/true
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.2
-        with:
-          version: '0.13.1'
-          enable-cache: true
-      - name: Install locked development dependencies
-        run: uv sync --locked
-      - name: Lint
-        run: uv run --no-sync ruff check .
-      - name: Check types
-        run: uv run --no-sync mypy
-      - name: Run tests
-        run: uv run --no-sync pytest -q
-
-  windows-sandbox:
-    name: Windows default sandbox (Python 3.14)
-    runs-on: windows-2022
-    timeout-minutes: 15
-    env:
-      UV_PYTHON: '3.14'
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.2
-        with:
-          version: '0.13.1'
-          enable-cache: true
-      - name: Install locked development dependencies
-        run: uv sync --locked
-      - name: Verify native test runner
-        run: uv run --no-sync python -c "import os, sys; assert os.name == 'nt'; assert sys.version_info[:2] == (3, 14), sys.version"
-      - name: Verify Eirene default execution uses kernel isolation
-        run: uv run --no-sync pytest -q tests/test_windows_default_sandbox.py tests/test_windows_appcontainer.py
-
-  test-platforms:
-    # The whole suite on the other two systems. Failures recorded in tests/known-failures/
-    # run as expected failures, so only a new failure turns this red.
-    name: Tests (${{ matrix.runner }}, full suite)
-    # Not required yet: the first runs establish each platform's known-failure list.
-    continue-on-error: true
-    env:
-      UV_PYTHON: '3.14'
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-15, windows-2022]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.2
-        with:
-          version: '0.13.1'
-          enable-cache: true
-      - name: Install locked development dependencies
-        run: uv sync --locked
-      - name: Run tests
-        run: uv run --no-sync pytest -q -rf --junitxml=test-results.xml
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: test-results-${{ matrix.runner }}
-          path: test-results.xml
-          if-no-files-found: warn
-          retention-days: 14
-
-  build:
-    name: Build ${{ matrix.target }} (Python 3.14)
-    needs: [test, windows-sandbox]
-    env:
-      UV_PYTHON: '3.14'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: linux-amd64
-          - runner: ubuntu-22.04-arm
-            target: linux-arm64
-          - runner: macos-15
-            target: macos-silicon
-          - runner: windows-2022
-            target: windows-amd64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.14'
-      - uses: astral-sh/setup-uv@v10.3.2
-        with:
-          version: '0.13.1'
-          enable-cache: true
-      - name: Install build dependencies
-        run: uv sync --locked --no-dev --group build
-      - name: Verify build interpreter
-        run: uv run --no-sync python -c "import sys; assert sys.version_info[:2] == (3, 14), sys.version; print(sys.version)"
-      - name: Build and smoke-test the executable
-        run: uv run --no-sync python build.py --no-install --skip-tests
-      - name: Package and smoke-test the release archive
-        run: uv run --no-sync python scripts/package_release.py --target ${{ matrix.target }}
-      - uses: actions/upload-artifact@v6
-        with:
-          name: release-${{ matrix.target }}
-          path: release/*
-          compression-level: 0
-          if-no-files-found: error
-          retention-days: 7
-
-  build-musl:
-    name: Build ${{ matrix.target }} (Alpine, Python 3.14)
-    needs: [test, windows-sandbox]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-22.04
-            target: linux-musl-amd64
-          - runner: ubuntu-22.04-arm
-            target: linux-musl-arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v6
-      # Run inside Alpine by hand: the JavaScript actions cannot run in a musl container.
-      - name: Build, smoke-test and package on Alpine
+          sudo apt-get install -y libssl-dev pkg-config
+          echo 'OPENSSL_INCLUDE_DIR=/usr/include' >> "$GITHUB_ENV"
+          echo "OPENSSL_LIB_DIR=/usr/lib/$(gcc -print-multiarch)" >> "$GITHUB_ENV"
+          echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
+      - name: Set up OpenSSL for macOS
+        if: runner.os == 'macOS'
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TARGET=${{ matrix.target }} \
-            python:3.14-alpine sh -euc '
-              apk add --no-cache bash binutils build-base git curl libffi-dev
-              pip install --quiet uv==0.13.1
-              export UV_PROJECT_ENVIRONMENT=/tmp/venv UV_PYTHON=/usr/local/bin/python
-              uv sync --locked --no-dev --group build
-              uv run --no-sync python build.py --no-install --skip-tests
-              uv run --no-sync python scripts/package_release.py --target "$TARGET"
+          if ! brew list --versions openssl@3; then brew install openssl@3; fi
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
+      - name: Check formatting and lint
+        if: matrix.asset == 'Linux-amd64'
+        run: |
+          rustup component add --toolchain stable rustfmt clippy
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets
+      - name: Test and build
+        if: ${{ !matrix.alpine }}
+        run: |
+          cargo +stable test --locked --target "$RUST_TARGET"
+          cargo +stable build --locked --release --target "$RUST_TARGET"
+      - name: Test and build on native musl
+        if: matrix.alpine
+        run: |
+          docker run --rm -v "$PWD:/workspace" -w /workspace \
+            -e RUST_TARGET -e OPENSSL_STATIC=1 -e OPENSSL_DIR=/usr \
+            -e 'RUSTFLAGS=-C target-feature=+crt-static' \
+            rust:alpine sh -euc '
+              apk add --no-cache build-base openssl-dev openssl-libs-static pkgconf
+              cargo test --locked --target "$RUST_TARGET"
+              cargo build --locked --release --target "$RUST_TARGET"
             '
-      - name: Run the release archive on a bare Alpine image
+      - name: Package the Rust executable
         run: |
-          docker run --rm -v "$PWD/release:/release:ro" alpine:3.21 sh -euc '
-            apk add --no-cache libgcc libstdc++ bubblewrap
-            mkdir /t && tar -xzf /release/eirene-Linux-musl-*.tar.gz -C /t
-            /t/eirene --version
-            /t/eirene --help >/dev/null
-          '
+          python scripts/package-rust.py "target/$RUST_TARGET/release/$EXECUTABLE" \
+            --target "$ASSET_TARGET" --version "$EIRENE_BUILD_VERSION" --output release
+      - name: Extract and run the packaged executable
+        if: ${{ !matrix.alpine }}
+        run: |
+          if [[ "$EXECUTABLE" == eirene.exe ]]; then
+            python -m zipfile -e "release/eirene-$ASSET_TARGET-$EIRENE_BUILD_VERSION.zip" smoke
+          else
+            mkdir smoke
+            tar -xzf "release/eirene-$ASSET_TARGET-$EIRENE_BUILD_VERSION.tar.gz" -C smoke
+          fi
+          version=$("smoke/$EXECUTABLE" --version)
+          [[ "${version%$'\r'}" == "eirene $EIRENE_BUILD_VERSION" ]]
+          "smoke/$EXECUTABLE" --help >/dev/null
+      - name: Verify the embedded Windows icon
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Add-Type @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class EireneIcons {
+              [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+              public static extern uint ExtractIconEx(string path, int index, IntPtr large, IntPtr small, uint count);
+          }
+          '@
+          $exe = (Resolve-Path 'smoke/eirene.exe').Path
+          $count = [EireneIcons]::ExtractIconEx($exe, -1, [IntPtr]::Zero, [IntPtr]::Zero, 0)
+          if ($count -eq 0 -or $count -eq [uint32]::MaxValue) {
+            throw 'Windows could not read an icon resource in eirene.exe'
+          }
+      - name: Verify the macOS Finder bundle
+        if: runner.os == 'macOS'
+        run: |
+          bundle=smoke/Eirene.app/Contents
+          /usr/bin/plutil -lint "$bundle/Info.plist"
+          /usr/bin/sips -g format "$bundle/Resources/Eirene.icns" | grep -q 'format: icns'
+          [[ -x "$bundle/MacOS/Eirene" && -x "$bundle/Resources/Eirene.command" ]]
+          "$bundle/Resources/eirene" --version | grep -Fx "eirene $EIRENE_BUILD_VERSION"
+      - name: Run the packaged executable on a bare Alpine image
+        if: matrix.alpine
+        run: |
+          docker run --rm -v "$PWD/release:/release:ro" -e EIRENE_BUILD_VERSION \
+            alpine:3.21 sh -euc '
+              mkdir /tmp/eirene-release
+              tar -xzf /release/eirene-Linux-musl-*.tar.gz -C /tmp/eirene-release
+              version=$(/tmp/eirene-release/eirene --version)
+              test "$version" = "eirene $EIRENE_BUILD_VERSION"
+              /tmp/eirene-release/eirene --help >/dev/null
+            '
       - uses: actions/upload-artifact@v6
         with:
-          name: release-${{ matrix.target }}
-          path: release/*
+          name: release-${{ matrix.asset }}
+          path: release/eirene-*
           compression-level: 0
           if-no-files-found: error
           retention-days: 7

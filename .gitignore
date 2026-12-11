@@ -1,28 +1,31 @@
+# Rust builds, release packages, and local smoke-test output
+/target/
+/release/
+/smoke/
+/release-state.txt
+
+# Python packaging and verification tools
 .venv/
-.venv-build-*/
 __pycache__/
 *.py[cod]
 *.egg-info/
-
-build/work/
-dist/
-*.spec.bak
-
 .pytest_cache/
-.coverage
-htmlcov/
-
-.eirene/
-.DS_Store
-*-old.*
-
-release/
+.mypy_cache/
+.ruff_cache/
 .coverage
 coverage.xml
 htmlcov/
-.mypy_cache/
-.ruff_cache/
 
-# Local recovery artifacts
+# Local Eirene state, TLS keys, and environment credentials
+.eirene/
+/tls/
+/config.json
+/config.lock
+.env
+.env.*
+!.env.example
+
+# Editor and recovery files
+.DS_Store
+*-old.*
 .recovery/
-

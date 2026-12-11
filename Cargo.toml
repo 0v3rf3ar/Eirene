@@ -1,0 +1,32 @@
+[package]
+name = "eirene-rust"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "eirene"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+flate2 = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "use-dev-tty"] }
+libc = "0.2"
+png = "0.18"
+regex = "1.11.1"
+signal-hook = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+fontdue = "0.9"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+openssl = "0.10.82"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography"] }

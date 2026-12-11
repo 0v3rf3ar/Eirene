@@ -1,0 +1,533 @@
+use crate::{artifacts, config::Config, remote_tls};
+use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVersion};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+const PAGE: &str = include_str!("remote_control.html");
+const SCRIPT: &str = include_str!("remote_control.js");
+const PAIR_LIFETIME: Duration = Duration::from_secs(600);
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum Action {
+    Resize { columns: u16, rows: u16 },
+    Scroll { lines: i16 },
+    Dismiss,
+    Send { text: String, file: Option<Upload> },
+    StopTurn,
+    Choose { prompt: String, choice: String },
+    Answer { prompt: String, text: String },
+}
+
+#[derive(Deserialize)]
+pub struct Upload {
+    pub name: String,
+    pub data: String,
+}
+
+pub struct Pairing {
+    pub code: String,
+    pub device: String,
+    pub peer: String,
+    pub browser: String,
+    cookie: Uuid,
+}
+
+struct State {
+    pairing: Option<Pairing>,
+    approved: std::collections::BTreeMap<Uuid, String>,
+    snapshot: Arc<[u8]>,
+    revision: u64,
+    started: Instant,
+    offline: bool,
+}
+
+pub struct Remote {
+    pub session: String,
+    pub link: String,
+    pub title: String,
+    pub ca: Option<std::path::PathBuf>,
+    pub actions: mpsc::Receiver<Action>,
+    state: Arc<Mutex<State>>,
+}
+
+fn lan_address() -> io::Result<Ipv4Addr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.connect(("192.0.2.1", 9))?;
+    match socket.local_addr()?.ip() {
+        std::net::IpAddr::V4(address) if !address.is_loopback() => Ok(address),
+        _ => Err(io::Error::other(
+            "Could not find this machine's LAN address",
+        )),
+    }
+}
+
+fn acceptor(cert: &std::path::Path, key: &std::path::Path) -> io::Result<SslAcceptor> {
+    let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
+    tls.set_min_proto_version(Some(SslVersion::TLS1_2))?;
+    tls.set_private_key_file(key, SslFiletype::PEM)?;
+    tls.set_certificate_chain_file(cert)?;
+    tls.check_private_key()?;
+    Ok(tls.build())
+}
+
+pub fn pairing_path(path: &str) -> io::Result<String> {
+    let path = path.trim().trim_matches('/');
+    if path.len() > 128
+        || path.split('/').any(|segment| {
+            segment.is_empty()
+                || !segment
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+    {
+        return Err(io::Error::other(
+            "Use a path like /remote or /eirene/remote with letters, digits, hyphens, or underscores.",
+        ));
+    }
+    Ok(format!("/{path}/"))
+}
+
+impl Remote {
+    pub fn start(session: String, title: String) -> io::Result<Self> {
+        let config = Config::load()?;
+        let (host, cert, key, ca) = match config.remote_tls()["domain"].as_str() {
+            Some(domain) => {
+                let (domain, cert, key) = remote_tls::domain_files(domain)?;
+                (domain, cert, key, None)
+            }
+            None => {
+                let address = lan_address()?;
+                let (cert, key, ca) = remote_tls::local_files(address)?;
+                (address.to_string(), cert, key, Some(ca))
+            }
+        };
+        let mut tls = acceptor(&cert, &key)?;
+        let mut modified = cert.metadata()?.modified()?;
+        let port = config.remote_tls()["port"]
+            .as_u64()
+            .and_then(|port| u16::try_from(port).ok())
+            .unwrap_or(0);
+        let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))?;
+        listener.set_nonblocking(true)?;
+        let host = format!("{host}:{}", listener.local_addr()?.port());
+        let path = match config.remote_tls()["path"].as_str() {
+            Some(path) => pairing_path(path)?,
+            None => format!("/{}/", Uuid::new_v4().simple()),
+        };
+        let link = format!("https://{host}{path}");
+        let state = Arc::new(Mutex::new(State {
+            pairing: None,
+            approved: std::collections::BTreeMap::new(),
+            snapshot: Arc::from(&b"null"[..]),
+            revision: 0,
+            started: Instant::now(),
+            offline: false,
+        }));
+        let (send, actions) = mpsc::sync_channel(8);
+        let shared = state.clone();
+        let scoped_session = session.clone();
+        std::thread::Builder::new()
+            .name("eirene-remote-control".into())
+            .spawn(move || {
+                while !shared.lock().unwrap().offline {
+                    let (stream, peer) = match listener.accept() {
+                        Ok(connection) => connection,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
+                    if let Ok(updated) = cert.metadata().and_then(|file| file.modified())
+                        && updated != modified
+                        && let Ok(reloaded) = acceptor(&cert, &key)
+                    {
+                        tls = reloaded;
+                        modified = updated;
+                    }
+                    let timeout = Some(Duration::from_secs(2));
+                    if stream.set_read_timeout(timeout).is_err()
+                        || stream.set_write_timeout(timeout).is_err()
+                    {
+                        continue;
+                    }
+                    if let Ok(stream) = tls.accept(stream) {
+                        let _ = serve(
+                            stream,
+                            &host,
+                            &path,
+                            &scoped_session,
+                            &peer.ip().to_string(),
+                            &shared,
+                            &send,
+                        );
+                    }
+                }
+            })?;
+        Ok(Self {
+            session,
+            link,
+            title,
+            ca,
+            actions,
+            state,
+        })
+    }
+
+    pub fn pairing(&self) -> Option<(String, String)> {
+        let state = self.state.lock().unwrap();
+        let request = state.pairing.as_ref()?;
+        Some((
+            request.code.clone(),
+            format!(
+                "Pair device · code {} · {} · {} · {}",
+                request.code,
+                crate::plain(&request.device),
+                request.peer,
+                crate::plain(&request.browser),
+            ),
+        ))
+    }
+
+    pub fn decide(&self, code: &str, approve: bool) {
+        let mut state = self.state.lock().unwrap();
+        if state
+            .pairing
+            .as_ref()
+            .is_some_and(|request| request.code == code)
+        {
+            let request = state.pairing.take().unwrap();
+            if approve && state.started.elapsed() < PAIR_LIFETIME {
+                state.approved.insert(request.cookie, request.device);
+            }
+        }
+    }
+
+    pub fn publish(&self, snapshot: Value) {
+        let Ok(bytes) = serde_json::to_vec(&snapshot) else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap();
+        if *state.snapshot != bytes {
+            state.snapshot = bytes.into();
+            state.revision += 1;
+        }
+    }
+
+    pub fn device(&self) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        (!state.approved.is_empty()).then(|| {
+            state
+                .approved
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        })
+    }
+}
+
+impl Drop for Remote {
+    fn drop(&mut self) {
+        self.state.lock().unwrap().offline = true;
+    }
+}
+
+fn reply(
+    mut stream: impl Write,
+    status: &str,
+    content_type: &str,
+    headers: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n{headers}\r\n",
+        bytes.len()
+    )?;
+    stream.write_all(bytes)
+}
+
+fn serve(
+    mut stream: impl Read + Write,
+    host: &str,
+    path: &str,
+    session: &str,
+    peer: &str,
+    shared: &Mutex<State>,
+    actions: &mpsc::SyncSender<Action>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(&mut stream);
+    let mut header = String::new();
+    {
+        let mut limited = (&mut reader).take(8192);
+        while !header.ends_with("\r\n\r\n") {
+            if limited.read_line(&mut header)? == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let mut lines = header.lines();
+    let mut request = lines.next().unwrap_or("").split_ascii_whitespace();
+    let method = request.next().unwrap_or("");
+    let url = request.next().unwrap_or("");
+    let fields = lines
+        .filter_map(|line| line.split_once(':'))
+        .collect::<Vec<_>>();
+    let field = |name: &str| {
+        let mut values = fields
+            .iter()
+            .filter(|(key, _)| key.eq_ignore_ascii_case(name));
+        let (_, value) = values.next()?;
+        values.next().is_none().then_some(value.trim())
+    };
+    if matches!(method, "GET" | "HEAD")
+        && field("Host") == Some(host)
+        && matches!(
+            url,
+            "/eirene-touch-180.png"
+                | "/apple-touch-icon.png"
+                | "/apple-touch-icon-precomposed.png"
+                | "/apple-touch-icon-180x180.png"
+                | "/apple-touch-icon-180x180-precomposed.png"
+        )
+    {
+        let icon = include_bytes!("../img/eirene-apple-touch-180.png");
+        if method == "HEAD" {
+            return write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+                icon.len()
+            );
+        }
+        return reply(stream, "200 OK", "image/png", "", icon);
+    }
+    if method == "GET" && field("Host") == Some(host) && path.strip_suffix('/') == Some(url) {
+        return reply(
+            stream,
+            "308 Permanent Redirect",
+            "text/plain",
+            &format!("Location: {path}\r\n"),
+            b"",
+        );
+    }
+    let route = url.strip_prefix(path);
+    let origin = format!("https://{host}");
+    if field("Host") != Some(host)
+        || route.is_none()
+        || fields
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("Transfer-Encoding"))
+        || (method == "POST" && field("Origin") != Some(origin.as_str()))
+    {
+        return reply(stream, "404 Not Found", "text/plain", "", b"Not found");
+    }
+    let cookie = field("Cookie")
+        .and_then(|cookies| {
+            cookies
+                .split(';')
+                .find_map(|cookie| cookie.trim().strip_prefix("eirene_remote="))
+        })
+        .and_then(|id| Uuid::parse_str(id).ok());
+    let max_body = if method == "POST" && route == Some("action") {
+        let state = shared.lock().unwrap();
+        if !state.offline && cookie.is_some_and(|id| state.approved.contains_key(&id)) {
+            3 * 1024 * 1024
+        } else {
+            65536
+        }
+    } else {
+        65536
+    };
+    let mut body = Vec::new();
+    if method == "POST" {
+        let Some(length) = field("Content-Length")
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|&n| n <= max_body)
+        else {
+            return reply(stream, "400 Bad Request", "text/plain", "", b"Invalid body");
+        };
+        body.resize(length, 0);
+        reader.read_exact(&mut body)?;
+    }
+    let route = route.unwrap();
+    let csp = "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'\r\n";
+    if method == "GET" && route.is_empty() {
+        return reply(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            csp,
+            PAGE.as_bytes(),
+        );
+    }
+    if method == "GET" && route == "app.webmanifest" {
+        return reply(
+            stream,
+            "200 OK",
+            "application/manifest+json",
+            "",
+            include_bytes!("remote_control.webmanifest"),
+        );
+    }
+    if method == "GET" && route == "apple-touch-icon.png" {
+        return reply(
+            stream,
+            "200 OK",
+            "image/png",
+            "",
+            include_bytes!("../img/eirene-apple-touch-180.png"),
+        );
+    }
+    if method == "GET" && route == "icon.png" {
+        return reply(
+            stream,
+            "200 OK",
+            "image/png",
+            "",
+            include_bytes!("../img/Eirene.png"),
+        );
+    }
+    if method == "GET" && route == "app.js" {
+        return reply(
+            stream,
+            "200 OK",
+            "text/javascript; charset=utf-8",
+            "",
+            SCRIPT.as_bytes(),
+        );
+    }
+    let mut state = shared.lock().unwrap();
+    if state.offline {
+        drop(state);
+        return reply(
+            stream,
+            "410 Gone",
+            "text/plain",
+            "",
+            b"Remote control stopped",
+        );
+    }
+    let approved = cookie.is_some_and(|id| state.approved.contains_key(&id));
+    match (method, route) {
+        ("GET", "state") => {
+            if approved {
+                let tag = format!("\"{}\"", state.revision);
+                let bytes = state.snapshot.clone();
+                drop(state);
+                return if field("If-None-Match") == Some(tag.as_str()) {
+                    reply(stream, "304 Not Modified", "application/json", "", b"")
+                } else {
+                    reply(
+                        stream,
+                        "200 OK",
+                        "application/json",
+                        &format!("ETag: {tag}\r\n"),
+                        &bytes,
+                    )
+                };
+            }
+            let value = if let Some(pairing) = &state.pairing
+                && Some(pairing.cookie) == cookie
+                && state.started.elapsed() < PAIR_LIFETIME
+            {
+                json!({"status":"waiting","code":pairing.code})
+            } else {
+                let available = state.started.elapsed() < PAIR_LIFETIME && state.approved.len() < 8;
+                json!({"status":match (available, state.pairing.is_some()) {
+                    (true, false) => "pair",
+                    (true, true) => "occupied",
+                    _ => "closed",
+                }})
+            };
+            drop(state);
+            reply(
+                stream,
+                "200 OK",
+                "application/json",
+                "",
+                &serde_json::to_vec(&value)?,
+            )
+        }
+        ("POST", "pair")
+            if !approved
+                && state.approved.len() < 8
+                && state.pairing.is_none()
+                && state.started.elapsed() < PAIR_LIFETIME =>
+        {
+            let value: Value = serde_json::from_slice(&body)?;
+            let device: String = value["device"]
+                .as_str()
+                .unwrap_or("Phone")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(64)
+                .collect();
+            let browser: String = field("User-Agent")
+                .unwrap_or("Unknown browser")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(180)
+                .collect();
+            let cookie = Uuid::new_v4();
+            let bytes = *Uuid::new_v4().as_bytes();
+            let code = format!(
+                "{:06}",
+                u32::from_be_bytes(bytes[..4].try_into().unwrap()) % 1_000_000
+            );
+            state.pairing = Some(Pairing {
+                device,
+                peer: peer.into(),
+                browser,
+                code,
+                cookie,
+            });
+            let header = format!(
+                "Set-Cookie: eirene_remote={cookie}; Path={path}; Secure; HttpOnly; SameSite=Strict\r\n"
+            );
+            drop(state);
+            reply(stream, "204 No Content", "text/plain", &header, b"")
+        }
+        ("POST", "action") if approved => {
+            let action = serde_json::from_slice::<Action>(&body)?;
+            drop(state);
+            if actions.try_send(action).is_ok() {
+                reply(stream, "204 No Content", "text/plain", "", b"")
+            } else {
+                reply(stream, "409 Conflict", "text/plain", "", b"Try again")
+            }
+        }
+        ("GET", asset) if approved && asset.starts_with("artifact/") => {
+            drop(state);
+            let id = asset.trim_start_matches("artifact/");
+            if let Ok(html) = artifacts::remote_html(id, session) {
+                let sandbox = "Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline' https:; style-src 'unsafe-inline' https:; img-src data: https:; font-src data: https:; connect-src https:; base-uri 'none'; form-action 'none'\r\n";
+                reply(
+                    stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    sandbox,
+                    html.as_bytes(),
+                )
+            } else {
+                reply(
+                    stream,
+                    "404 Not Found",
+                    "text/plain",
+                    "",
+                    b"Artifact unavailable",
+                )
+            }
+        }
+        _ => {
+            drop(state);
+            reply(stream, "403 Forbidden", "text/plain", "", b"Access denied")
+        }
+    }
+}

@@ -38,7 +38,8 @@ Type `/` to browse commands, or run `/help`. Commands that open a menu expect yo
 | `/clear` | [Delete](../guides/sessions.md#clear-a-conversation) the current conversation, plan and usage counters. |
 | `/bg` | [Close the window and keep running](../guides/background-sessions.md) in the background, with nothing stopped. |
 | `/btw QUESTION` | [Ask a side question](../guides/side-questions.md) that is not saved. |
-| `/webui [port\|stop\|status]` | [Open Eirene in your browser](../guides/web-ui.md), on a free port or the one you give. |
+| `/rc [stop]` or `/remote-control [stop]` | [Pair a browser with the active session](../guides/web-ui.md) or stop remote control. |
+| `/remote-control-setup` | Configure the remote address, port, and URL path. |
 | `/usage` | [Show](../guides/context-and-usage.md#see-your-usage) tokens, context estimate, model breakdown and cost estimate. |
 
 ## Skills, plugins and external tools

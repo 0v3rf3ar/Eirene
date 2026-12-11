@@ -17,7 +17,7 @@ Your terminal goes back to how it was before you started Eirene, and your shell 
 Eirene writes nothing into the terminal; use `eirene ls` to see the session and its id.
 
 It is the same program, with the same session, model, mode and settings. Only the terminal is gone.
-The [web interface](web-ui.md) keeps working if you had started it.
+Use [remote control](web-ui.md) to pair a browser with the current session from the terminal.
 
 Closing a terminal that Eirene is attached to has the same effect: the session carries on in the
 background instead of ending.

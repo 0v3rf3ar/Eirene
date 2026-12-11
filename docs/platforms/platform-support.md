@@ -7,8 +7,8 @@ Eirene uses your system's shell and installed tools. Installing it does not inst
 | System | Builds | Shell for commands | Command sandbox |
 | --- | --- | --- | --- |
 | Linux (glibc or musl, including Alpine) | AMD64, ARM64 | Bash, falling back to POSIX `sh` | Bubblewrap with user namespaces |
-| macOS | Apple Silicon | System Bash or `sh` | `sandbox-exec` (Seatbelt) |
-| Windows | AMD64 | PowerShell, with CMD for batch syntax | [AppContainer](windows-sandbox.md) |
+| macOS | Apple Silicon, Intel | System Bash or `sh` | `sandbox-exec` (Seatbelt) |
+| Windows | AMD64, ARM64 | PowerShell, with CMD for batch syntax | [AppContainer](windows-sandbox.md) |
 
 Run `/sandbox` to see the state of the sandbox on your machine, and `eirene --doctor` for a summary of your setup.
 
@@ -18,10 +18,10 @@ Commands need the `bwrap` program and a system that permits user namespaces. Roo
 
 ### Alpine and other musl systems
 
-Alpine, and any distribution built on musl, gets its own build (`Linux-musl-amd64` or `Linux-musl-arm64`); the installer picks it automatically. The installer script needs `bash` and `curl`, which Alpine does not include, and the binary needs `libgcc` and `libstdc++`:
+Alpine, and any distribution built on musl, gets its own build (`Linux-musl-amd64` or `Linux-musl-arm64`); the installer picks it automatically. The installer script needs `bash` and `curl`, which Alpine does not include,:
 
 ```sh
-apk add bash curl libgcc libstdc++ bubblewrap
+apk add bash curl bubblewrap
 ```
 
 Commands run through `sh` (BusyBox ash) when Bash is absent. [Routines](../automation/routines.md#linux-without-systemd) use cron instead of systemd.

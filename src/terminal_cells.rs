@@ -1,0 +1,63 @@
+use std::io;
+
+unsafe extern "C" {
+    fn wcwidth(character: libc::wchar_t) -> libc::c_int;
+}
+
+// Keep the locale change on the terminal thread. The provider workers and
+// process environment retain their own locale.
+pub struct Utf8Locale {
+    locale: libc::locale_t,
+    previous: libc::locale_t,
+}
+
+impl Utf8Locale {
+    pub fn enter() -> io::Result<Self> {
+        for name in [c"C.UTF-8", c"UTF-8", c"en_US.UTF-8"] {
+            let locale = unsafe {
+                libc::newlocale(libc::LC_CTYPE_MASK, name.as_ptr(), std::ptr::null_mut())
+            };
+            if locale.is_null() {
+                continue;
+            }
+            let previous = unsafe { libc::uselocale(locale) };
+            if !previous.is_null() {
+                return Ok(Self { locale, previous });
+            }
+            unsafe { libc::freelocale(locale) };
+        }
+        Err(io::Error::other("could not select a UTF-8 terminal locale"))
+    }
+}
+
+impl Drop for Utf8Locale {
+    fn drop(&mut self) {
+        unsafe {
+            libc::uselocale(self.previous);
+            libc::freelocale(self.locale);
+        }
+    }
+}
+
+pub fn width(character: char) -> usize {
+    match character {
+        ' '..='~' => 1,
+        ch if ch.is_control() => 0,
+        // POSIX returns -1 for nonprinting or unassigned scalar values.
+        ch => usize::try_from(unsafe { wcwidth(ch as libc::wchar_t) }).unwrap_or(1),
+    }
+}
+
+pub fn clip(text: &str, limit: usize) -> (String, usize) {
+    let mut output = String::new();
+    let mut cells = 0;
+    for ch in text.chars().filter(|ch| !ch.is_control()) {
+        let next = cells + width(ch);
+        if next > limit {
+            break;
+        }
+        cells = next;
+        output.push(ch);
+    }
+    (output, cells)
+}
