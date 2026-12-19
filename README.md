@@ -2,7 +2,7 @@
   <img src="img/eirene.png" alt="eirene" width="160">
 </p>
 
-<h1 align="center">eirene</h1>
+<h1 align="center">Eirene</h1>
 
 <p align="center"><em>lightweight automation and coding AI agent</em></p>
 
