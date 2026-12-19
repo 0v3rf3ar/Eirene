@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 250" preserveAspectRatio="xMaxYMax meet" aria-hidden="true">
+  <defs>
+    <linearGradient id="pigment" x2="1" y2=".35">
+      <stop stop-color="#3876b0"/><stop offset="1" stop-color="#264188"/>
+    </linearGradient>
+    <linearGradient id="brass" x2="0" y2="1">
+      <stop stop-color="#885427"/><stop offset=".23" stop-color="#ffdc8a"/><stop offset=".36" stop-color="#fff5c3"/><stop offset=".64" stop-color="#d79846"/><stop offset="1" stop-color="#784021"/>
+    </linearGradient>
+    <filter id="bristle" x="-10%" y="-20%" width="120%" height="140%">
+      <feTurbulence type="fractalNoise" baseFrequency=".07 .45" numOctaves="3" seed="12"/>
+      <feDisplacementMap in="SourceGraphic" scale="15" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <path id="glint" d="M0-16Q1-1 12 0Q1 1 0 16Q-1 1-12 0Q-1-1 0-16"/>
+  </defs>
+  <g filter="url(#bristle)">
+    <path fill="#edb34d" d="M87 129Q199 34 419-31L350 9 455-12 477 59 160 157 199 134 114 163 145 137Z"/>
+    <path fill="url(#pigment)" d="M37 226Q199 90 552 30L514 45 623 30 589 41 638 37 632 104Q401 141 189 252L155 248 116 262 132 241 74 260 107 233 55 255 90 218Z"/>
+    <path fill="#579f90" d="M418 160L666 65 625 85 654 79 659 219 341 262Z"/>
+    <path fill="#d95239" d="M52 274Q201 165 487 132L445 145 567 130 505 144 561 141 536 175 516 176 539 179 521 193Q309 213 167 291Z"/>
+  </g>
+  <g fill="none" stroke-linecap="round">
+    <path stroke="#e29b29" stroke-width="2" d="M69 121Q196 32 358-6M112 108Q223 29 378-8"/>
+    <path stroke="#365797" stroke-width="2" d="M16 220Q211 65 633 25M50 204Q220 68 611 29M139 245Q391 112 607 85"/>
+    <path stroke="#ef7654" stroke-width="3" d="M82 249Q230 163 537 132M108 247Q267 163 527 147"/>
+    <path stroke="#f8dfa7" d="M452 93Q521 69 670 55M461 97Q531 72 643 62M85 219Q154 165 259 144"/>
+  </g>
+  <g fill="#cc4b32"><circle cx="94" cy="83" r="4"/><circle cx="106" cy="70" r="1.7"/><circle cx="89" cy="73" r="1.3"/><circle cx="560" cy="213" r="5"/><circle cx="574" cy="222" r="2"/></g>
+  <g fill="#355695"><circle cx="56" cy="158" r="5"/><circle cx="69" cy="161" r="2"/><circle cx="42" cy="172" r="1.7"/><circle cx="177" cy="14" r="3"/></g>
+  <image href="portrait.png" x="39" y="6" width="510" height="680"/>
+  <g fill="#fff5d4"><use href="#glint" x="148" y="163"/><use href="#glint" x="457" y="83"/><use href="#glint" transform="translate(479 69) scale(.5)"/></g>
+  <g transform="translate(385 219) rotate(-35)">
+    <path fill="#1c2537" d="M102-10Q289-6 304 0Q295 6 102 10Z"/>
+    <path fill="#728299" d="M120-7L283-1 123-3Z"/>
+    <path fill="#50271b" d="M65-12Q31-29 0 0Q22-6 35 6Q49 17 65 12Z"/>
+    <path fill="#e55137" d="M0 0Q16-18 50-16L31-11 45-10 23-5 34 4Q13-6 0 0Z"/>
+    <path fill="url(#brass)" d="M62-13L122-10V10L62 13Z"/>
+    <path stroke="#6b4225" fill="none" d="M66-13V13M70-13V13M111-10V10M115-10V10"/>
+  </g>
+  <path fill="none" stroke="#dc4f37" stroke-width="5" filter="url(#bristle)" d="M153 258Q253 232 387 218"/>
+  <path fill="none" stroke="#ffb54c" stroke-width="2" d="M161 247Q233 216 329 220T379 239Q362 244 359 235Q359 226 384 219"/>
+</svg>

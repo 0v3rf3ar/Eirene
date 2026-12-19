@@ -1,0 +1,20 @@
+name: macOS sandbox
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - run: cargo test --locked --bin eirene sandbox::seatbelt::tests
+      - run: cargo test --locked --test doctor
+      - run: cargo build --locked
+      - run: python3 scripts/check-rust-sandbox.py target/debug/eirene /private/tmp

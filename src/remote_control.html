@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>eirene Remote</title>
+<link rel="icon" type="image/png" sizes="512x512" href="icon.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/eirene-touch-180.png">
+<link rel="manifest" href="app.webmanifest">
+<meta name="apple-mobile-web-app-title" content="eirene">
+<meta name="theme-color" content="#000000">
+<style>
+@font-face {
+  font-family:Geist;
+  src:url("fonts/geist.ttf") format("truetype");
+  font-weight:100 900;
+  font-display:swap;
+}
+@font-face {
+  font-family:"Geist Mono";
+  src:url("fonts/geist-mono.ttf") format("truetype");
+  font-weight:100 900;
+  font-display:swap;
+}
+:root { color-scheme: dark; font: 14px/19px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background:#101318; color:#e7edf5; --line:19px; --cell:1ch; }
+* { box-sizing:border-box; }
+body { display:flex; flex-direction:column; width:100%; height:var(--viewport-height, 100dvh); margin:0; overflow:hidden; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+:root { --accent:#9eead4; --panel:color-mix(in srgb,currentColor 7%,transparent); --edge:color-mix(in srgb,currentColor 16%,transparent); --ui:system-ui,sans-serif; }
+#pairing {
+  --accent:#fff;
+  --ui:Geist,system-ui,sans-serif;
+  flex:1;
+  overflow:auto;
+  display:flex;
+  padding:clamp(20px,6vw,36px);
+  background:#000;
+  color:#fff;
+  font:16px/1.5 var(--ui);
+}
+.card { width:min(100%,372px); min-width:0; margin:auto; }
+.brand { display:flex; align-items:center; gap:10px; font-weight:600; letter-spacing:-.025em; }
+.brand img { border-radius:11px; filter:grayscale(1); }
+h1 { margin:clamp(20px,5dvh,44px) 0 10px; font-size:clamp(29px,8.5vw,36px); font-weight:600; letter-spacing:-.045em; line-height:1.12; }
+#status { margin:0 0 28px; color:#b3b3b3; overflow-wrap:anywhere; }
+#code {
+  display:block;
+  margin:20px 0 16px;
+  padding:18px 0;
+  border:1px solid #333;
+  border-radius:14px;
+  background:#111;
+  font:550 clamp(26px,9vw,38px)/1.25 "Geist Mono",monospace;
+  text-align:center;
+  letter-spacing:.12em;
+  text-indent:.12em;
+}
+#pair label { display:block; font-size:14px; font-weight:550; }
+#pair input,#pair button { width:100%; min-height:54px; letter-spacing:-.015em; }
+#pair input { margin:8px 0 16px; padding:14px 16px; background:#111; border-color:#444; font-size:17px; font-weight:450; caret-color:#fff; }
+#pair input::placeholder { color:#949494; opacity:1; }
+#pair input:focus { border-color:#fff; }
+#pair button { background:#fff; color:#000; border:0; font-size:16px; font-weight:600; }
+#pair button:focus-visible { outline-offset:3px; }
+main { display:flex; flex:1; min-height:0; flex-direction:column; overflow:hidden; padding:0 10px 8px; gap:6px; }
+header { display:flex; align-items:center; gap:10px; border-bottom:1px solid var(--edge); padding:10px 2px; font:600 15px var(--ui); }
+header img { border-radius:8px; }
+#title,#filename { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; flex:1; }
+#activity { color:var(--accent); font-size:12px; }
+#activity::before { content:"●"; margin-right:5px; }
+#chat { position:relative; flex:1; min-height:0; overflow:hidden; touch-action:pinch-zoom; }
+.row { position:relative; height:var(--line); white-space:pre; overflow:hidden; }
+.row[data-border]::before,.row[data-border]::after { position:absolute; color:var(--border); content:"│"; }
+.row[data-border]::before { left:0; }
+.row[data-border]::after { right:0; }
+.row[data-reverse] > span { background:var(--foreground,#e7edf5); color:var(--background,#101318); }
+.row[data-reverse] > span span { color:inherit !important; }
+.overlay { position:absolute; z-index:1; margin:0; max-width:100%; overflow:hidden; padding:0 1ch; border:1px solid; white-space:pre; font:inherit; }
+#footer { flex:none; }
+#chat.local { overflow-y:auto; overscroll-behavior:contain; touch-action:pan-y pinch-zoom; overflow-anchor:none; scrollbar-width:thin; }
+#older,#newer { display:block; margin:6px auto; }
+#latest { min-height:32px; padding:4px 9px; white-space:nowrap; }
+#chat.local .row { contain:layout paint; }
+#rows:empty::after { content:"Waiting for the terminal…"; display:block; margin-top:20vh; text-align:center; opacity:.7; font:14px var(--ui); }
+@media (max-width:480px) { :root { font-size:13px; line-height:19px; } }
+button,input,textarea { font:500 16px/22px var(--ui); background:var(--panel); color:inherit; border:1px solid var(--edge); border-radius:13px; min-width:0; padding:10px 12px; }
+button { min-height:44px; cursor:pointer; font-size:14px; font-weight:600; touch-action:manipulation; }
+button:active { opacity:.7; }
+button:disabled { opacity:.45; cursor:default; }
+:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
+#send { background:var(--accent); color:var(--background,#101318); border:none; }
+#prompt,#commands,#compose,#attachment,#error { border:1px solid var(--edge); border-radius:16px; background:var(--panel); font:14px/1.45 var(--ui); }
+#prompt,#commands { overflow:auto; max-height:min(30dvh,calc(var(--viewport-height,100dvh) * .32)); min-height:48px; overscroll-behavior:contain; padding:6px; }
+#prompt p { white-space:pre-wrap; overflow-wrap:anywhere; margin:4px 6px 10px; }
+#prompt button { margin:2px; max-width:98%; overflow-wrap:anywhere; }
+#prompt form,#attachment,#error,#artifact-links { display:flex; gap:6px; align-items:center; }
+#prompt input { flex:1; }
+#commands button { display:block; width:100%; text-align:left; border:none; background:none; }
+#commands button:hover { background:var(--panel); }
+#compose { flex:none; display:flex; align-items:flex-end; padding:4px; gap:3px; border-radius:21px; }
+#compose:focus-within { border-color:var(--accent); }
+textarea { flex:1; resize:none; height:44px; padding:11px 4px; border:none; background:none; font-weight:400; max-height:max(44px,min(22dvh,132px)); }
+textarea:focus { outline:none; }
+textarea::placeholder { color:inherit; opacity:.57; }
+#compose button { width:44px; padding:0; border-radius:17px; }
+#attach,#slash { border:none; background:none; font-size:23px; }
+#stop { background:#ffc6bc; color:#531b14; }
+svg { vertical-align:middle; }
+#notice,#error,#attachment { margin:0; font:14px/1.4 var(--ui); padding:0 8px; overflow-wrap:anywhere; max-height:20dvh; overflow:auto; }
+#error span { flex:1; }
+#artifacts { overflow-x:auto; white-space:nowrap; flex:none; }
+#attachment { background:#111; color:#fff; border-color:#383838; padding-left:14px; }
+#filename { font:500 14px/1.5 "Geist Mono",ui-monospace,monospace; }
+#remove { background:transparent; border:0; font-size:21px; }
+dialog { width:min(98vw,75rem); height:90dvh; padding:8px; border:1px solid var(--edge); border-radius:18px; color:inherit; background:var(--background,#101318); }
+iframe { width:100%; height:calc(100% - 48px); border:0; }
+@media (max-height:450px) { #footer,header img { display:none; } header { padding:3px; } main { gap:3px; } }
+[hidden] { display:none !important; }
+</style>
+<script src="app.js" defer></script>
+</head>
+<body>
+<div id="pairing">
+<div class="card">
+<div class="brand"><img src="icon.png" width="38" height="38" alt="">eirene Remote</div>
+<h1 id="heading">Connect to eirene</h1>
+<output id="code" hidden></output>
+<p id="status" role="status">Connecting…</p>
+<form id="pair" hidden>
+<label for="device">Device name</label>
+<input id="device" placeholder="My phone" autocomplete="off" maxlength="64" required>
+<button>Request access</button>
+</form>
+</div>
+</div>
+<main id="session" hidden>
+<header><img src="icon.png" width="28" height="28" alt=""><span id="title"></span><span id="activity"></span><button id="latest" hidden>↓ Latest</button><button type="button" id="dismiss" hidden>Close</button></header>
+<div id="chat" aria-label="Terminal output" tabindex="0">
+<button id="older" hidden>↑ Earlier messages</button>
+<div id="rows"></div>
+<button id="newer" hidden>Newer messages ↓</button>
+</div>
+<p id="notice" role="status" hidden></p>
+<section id="prompt" hidden aria-label="Pending terminal action"></section>
+<div id="commands" aria-label="Commands" hidden></div>
+<div id="error" role="alert" hidden><span id="problem"></span><button id="clear" aria-label="Dismiss error">×</button></div>
+<div id="attachment" hidden><span id="filename"></span><button id="remove" aria-label="Remove file">×</button></div>
+<form id="compose">
+<button type="button" id="attach" aria-label="Attach file">＋</button>
+<input id="file" type="file" hidden>
+<button type="button" id="slash" aria-label="Slash commands">/</button>
+<textarea id="message" rows="1" maxlength="16000" aria-label="Message or command" placeholder="Message eirene" autocomplete="off"></textarea>
+<button id="send" aria-label="Send message"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20V4m-7 7 7-7 7 7"/></svg></button>
+<button type="button" id="stop" hidden>Stop</button>
+</form>
+<div id="footer"></div>
+<section id="artifacts" hidden aria-label="Session artifacts"><div id="artifact-links"></div></section>
+</main>
+<dialog id="artifact-dialog"><form method="dialog"><button>Close artifact</button></form><iframe title="Artifact preview" id="artifact-preview" sandbox="allow-scripts"></iframe></dialog>
+</body>
+</html>

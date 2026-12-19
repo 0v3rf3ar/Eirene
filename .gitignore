@@ -1,0 +1,20 @@
+# Rust builds and release packages
+/target/
+/release/
+
+# Machine-local build environment (OpenSSL 3 prefix on this host)
+/.cargo/config.toml
+
+# Python bytecode and caches from repo and bundled-plugin scripts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local eirene workspace state
+.eirene/
+
+# macOS metadata
+.DS_Store
+
+# Hidden local notes
+/.hidden/

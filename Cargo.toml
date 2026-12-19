@@ -1,0 +1,42 @@
+[package]
+name = "eirene"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "eirene"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1.11.1"
+base64 = "0.22"
+flate2 = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+zstd = { version = "0.13", default-features = false }
+
+# GitHub Copilot provider: the SDK hosts the Copilot runtime in-process, so
+# no GitHub Copilot CLI installation is required. Its build script downloads
+# and caches the platform runtime archive once per toolchain/target. The SDK
+# requires dynamic OpenSSL 3 on Linux, which fully static musl binaries
+# cannot use, so musl builds exclude the provider (src/providers/copilot_unsupported.rs).
+[target.'cfg(not(target_env = "musl"))'.dependencies]
+copilot-sdk = "2.0"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "bracketed-paste", "use-dev-tty"] }
+libc = "0.2"
+png = "0.18"
+signal-hook = "0.3"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+openssl = "0.10.82"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }

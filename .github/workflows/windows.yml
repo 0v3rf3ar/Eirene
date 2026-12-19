@@ -1,0 +1,21 @@
+name: Windows runtime
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  sandbox:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      EIRENE_HOME: ${{ github.workspace }}\.test-eirene
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --bin eirene sandbox::windows::tests
+      - run: cargo test --locked --test doctor
+      - run: cargo run --locked -- --version
+      - run: cargo run --locked -- --sandbox read-only -p "/sandbox"
