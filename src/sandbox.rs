@@ -853,7 +853,7 @@ pub fn check_write(workspace: &Path, path: &Path) -> io::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Windows: workspace file tools and explicitly approved host commands.
+// Windows: AppContainer sandbox and explicitly approved host commands.
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -1030,8 +1030,20 @@ pub fn unix_shell(
         cmd
     };
     command.current_dir(working);
+    // PowerShell module discovery may try to enumerate ancestors of the
+    // workspace. Load the built-in Windows cmdlets directly from the GAC.
+    let modules = if full {
+        ""
+    } else {
+        r#"
+foreach ($assemblyName in 'Microsoft.PowerShell.Commands.Management','Microsoft.PowerShell.Commands.Utility') {
+    $assembly = [Reflection.Assembly]::LoadWithPartialName($assemblyName)
+    if ($null -ne $assembly) { Import-Module -Assembly $assembly -ErrorAction SilentlyContinue }
+}
+"#
+    };
     let script = format!(
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$ErrorActionPreference = 'Stop'\n{script}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n{modules}\n$ErrorActionPreference = 'Stop'\n{script}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
     );
     use base64::Engine;
     let encoded = base64::engine::general_purpose::STANDARD.encode(

@@ -77,7 +77,10 @@ fn no_saved_config() {
     assert!(report["sandbox_ready"].is_boolean());
     assert!(!fixture.run(&["doctor", "--bogus"]).status.success());
     #[cfg(windows)]
-    assert_eq!(report["execution_isolation"], "AppContainer");
+    {
+        assert_eq!(report["execution_isolation"], "AppContainer");
+        assert_eq!(report["appcontainer_available"], true);
+    }
 }
 
 #[cfg(unix)]
@@ -211,14 +214,31 @@ fn windows_appcontainer() {
 #[test]
 fn windows_writeback() {
     let f = Fixture::new();
-    let result=Command::new(env!("CARGO_BIN_EXE_eirene"))
+    fs::write(f.0.join("original.txt"), "before").unwrap();
+    fs::write(f.0.join("remove.txt"), "obsolete").unwrap();
+    let policy = serde_json::json!({
+        "workspace":f.0,"writable":true,"reads":[],"writes":[],"environment":{},"network":false
+    });
+    let result = Command::new(env!("CARGO_BIN_EXE_eirene"))
         .current_dir(&f.0)
-        .env("EIRENE_HOME",f.0.join("data"))
-        .env("EIRENE_APPCONTAINER_POLICY",serde_json::json!({"workspace":f.0,"writable":true,"reads":[],"writes":[],"environment":{},"network":false}).to_string())
+        .env("EIRENE_HOME", f.0.join("data"))
+        .env("EIRENE_APPCONTAINER_POLICY", policy.to_string())
         .arg("--internal-appcontainer")
         .arg(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"))
-        .args(["/d","/c","echo written>result.txt"]).output().unwrap();
+        .args([
+            "/d",
+            "/c",
+            "echo written>result.txt && echo changed>original.txt && del remove.txt && mkdir empty",
+        ])
+        .output()
+        .unwrap();
     assert!(result.status.success(), "{result:?}");
+    assert!(!f.0.join("remove.txt").exists());
+    assert!(f.0.join("empty").is_dir());
+    assert_eq!(
+        fs::read_to_string(f.0.join("original.txt")).unwrap().trim(),
+        "changed"
+    );
     assert_eq!(
         fs::read_to_string(f.0.join("result.txt")).unwrap().trim(),
         "written"
@@ -229,18 +249,26 @@ fn windows_writeback() {
 #[test]
 fn windows_stdio_mcp() {
     let f = Fixture::new();
-    fs::write(f.0.join("server.js"),r#"
+    fs::create_dir(f.0.join("allowed")).unwrap();
+    let script = r#"
 const fs = require('fs');
 if (process.env.EIRENE_HOME || process.env.DEMO !== 'yes' || fs.existsSync('data/config.json')) process.exit(1);
 try { fs.writeFileSync('blocked', 'bad'); process.exit(2); } catch (e) { if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e; }
 require('readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method}=JSON.parse(line);
   if (id == null) return;
+  if (method === 'tools/list') fs.writeFileSync('allowed/proof','ok');
   const result=method==='initialize'?{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'demo',version:'1'}}:{tools:[{name:'example',inputSchema:{type:'object'}}]};
   console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
 });
-"#).unwrap();
-    fs::write(f.0.join("data/config.json"),serde_json::json!({"mcp_servers":{"demo":{"command":"node","args":["server.js"],"env":{"DEMO":"yes"}}},"mcp_enabled":{"demo":true}}).to_string()).unwrap();
+"#;
+    fs::write(f.0.join("server.js"), script).unwrap();
+    let config = serde_json::json!({
+        "mcp_servers":{"demo":{"command":"node","args":["server.js"],
+            "env":{"DEMO":"yes"},"write_paths":["allowed"]}},
+        "mcp_enabled":{"demo":true}
+    });
+    fs::write(f.0.join("data/config.json"), config.to_string()).unwrap();
     let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
         .map(|dir| dir.join("node.exe"))
         .find(|path| path.is_file())
@@ -255,11 +283,15 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
         .arg("--internal-appcontainer")
         .arg(node)
         .arg("server.js")
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+        .wait_with_output()
         .unwrap();
     assert!(direct.status.success(), "{direct:?}");
     let report = f.report(&["doctor", "--live-mcp", "--json"]);
     assert_eq!(report["mcp_servers"][0]["status"], "connected", "{report}");
     assert_eq!(report["mcp_servers"][0]["tools"], 1);
     assert!(!f.0.join("blocked").exists());
+    assert_eq!(fs::read_to_string(f.0.join("allowed/proof")).unwrap(), "ok");
 }

@@ -20,6 +20,10 @@ pub(super) fn platform_checks(
     if ready {
         report["execution_isolation"] = json!("AppContainer");
     }
+    report["appcontainer_available"] = json!(ready);
+    report["sandbox_launcher_available"] = json!(ready);
+    report["native_windows_approval_required"] = json!(!ready);
+    report["scheduler_tools"] = json!({});
     report["sandbox_ready"] = json!(ready);
     checks.require(
         "Sandbox",

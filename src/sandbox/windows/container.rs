@@ -145,6 +145,10 @@ impl Profile {
 }
 
 fn quote(s: &str) -> String {
+    // cmd.exe parses its own switches and treats quoted switches as commands.
+    if !s.is_empty() && !s.contains([' ', '\t', '\n', '\r', '"']) {
+        return s.to_owned();
+    }
     let mut out = String::from("\"");
     let mut slashes = 0;
     for ch in s.chars() {
@@ -349,6 +353,21 @@ pub(crate) fn run() -> io::Result<i32> {
         "PATH".into(),
         format!(r"{root}\System32;{root};{root}\System32\WindowsPowerShell\v1.0"),
     );
+    vars.insert(
+        "PSMODULEPATH".into(),
+        format!(r"{root}\System32\WindowsPowerShell\v1.0\Modules"),
+    );
+    // Node's default realpath traversal inspects the drive root, which
+    // AppContainer cannot enumerate. Snapshots contain no symlinks.
+    if Path::new(&args[0])
+        .file_name()
+        .is_some_and(|s| s.eq_ignore_ascii_case("node.exe"))
+    {
+        vars.insert(
+            "NODE_OPTIONS".into(),
+            "--preserve-symlinks --preserve-symlinks-main".into(),
+        );
+    }
     for (key, value) in policy.environment {
         if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
             return Err(denied());
@@ -371,9 +390,10 @@ pub(crate) fn probe() -> io::Result<()> {
     let dir = fixture.root.join("probe");
     fs::create_dir(&dir)?;
     fs::write(dir.join("marker"), "ok")?;
-    let output=unix_shell(&dir,&dir,r#"if ((Get-Content marker) -ne 'ok' -or $env:EIRENE_APPCONTAINER_POLICY) { exit 91 }
-try { [IO.File]::WriteAllText((Join-Path $pwd 'denied'), 'bad'); exit 92 } catch [UnauthorizedAccessException] {}
-Write-Output 'isolated'"#,false,false,false)?.output()?;
+    let script = r#"if ((Get-Content -LiteralPath 'marker') -ne 'ok' -or $env:EIRENE_APPCONTAINER_POLICY) { exit 91 }
+try { [IO.File]::WriteAllText('denied', 'bad'); exit 92 } catch [UnauthorizedAccessException] {}
+[Console]::WriteLine('isolated')"#;
+    let output = unix_shell(&dir, &dir, script, false, false, false)?.output()?;
     if !output.status.success() || !String::from_utf8_lossy(&output.stdout).contains("isolated") {
         return Err(io::Error::other(format!(
             "AppContainer probe {}: {}",

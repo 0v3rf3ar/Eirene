@@ -168,7 +168,6 @@ impl<'a> InteractiveTools<'a> {
         if task.tools.iter().any(|group| group == "commands") {
             if task.access != "full-access" {
                 shell.push_str(crate::sandbox::scope_guidance());
-                #[cfg(unix)]
                 if !network {
                     shell.push_str(" Shell networking is disabled in this sandbox.");
                 }

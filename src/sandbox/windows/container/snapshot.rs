@@ -3,11 +3,14 @@ use std::{
     hash::{BuildHasher, RandomState},
     os::windows::fs::MetadataExt,
 };
-type Index = BTreeMap<PathBuf, u64>;
+// None records a directory, including empty directories.
+type Index = BTreeMap<PathBuf, Option<u64>>;
+const LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+type Grant = (PathBuf, PathBuf, Index, Vec<PathBuf>);
 pub(super) struct Snapshot {
     pub root: PathBuf,
     mappings: Vec<(PathBuf, PathBuf)>,
-    writable: Vec<(PathBuf, PathBuf, Index)>,
+    writable: Vec<Grant>,
     hash: RandomState,
     remaining: u64,
 }
@@ -32,7 +35,7 @@ impl Snapshot {
             mappings: Vec::new(),
             writable: Vec::new(),
             hash: RandomState::new(),
-            remaining: 1024 * 1024 * 1024,
+            remaining: LIMIT_BYTES,
         })
     }
     fn scan(
@@ -47,7 +50,8 @@ impl Snapshot {
             return Err(denied());
         }
         if meta.is_dir() {
-            let _guard = open(&src.canonicalize()?, true, false)?;
+            let _guard = checked_open(src, true)?;
+            index.insert(dest.unwrap_or(src).to_owned(), None);
             if let Some(dir) = dest {
                 fs::create_dir(dir)?;
             }
@@ -68,7 +72,7 @@ impl Snapshot {
                 )?;
             }
         } else {
-            let file = open(&src.canonicalize()?, false, false)?;
+            let file = checked_open(src, false)?;
             let mut data = Vec::new();
             file.take(self.remaining + 1).read_to_end(&mut data)?;
             self.remaining = self
@@ -78,7 +82,10 @@ impl Snapshot {
             if let Some(to) = dest {
                 fs::write(to, &data)?;
             }
-            index.insert(dest.unwrap_or(src).to_owned(), self.hash.hash_one(&data));
+            index.insert(
+                dest.unwrap_or(src).to_owned(),
+                Some(self.hash.hash_one(&data)),
+            );
         }
         Ok(())
     }
@@ -93,12 +100,19 @@ impl Snapshot {
         } else {
             protected_paths(&src)?
         };
-        if src.components().any(|c|matches!(c,Component::Normal(s) if s.eq_ignore_ascii_case(".ssh")||s.eq_ignore_ascii_case(".aws"))){return Err(denied())}
+        if src.components().any(|part| match part {
+            Component::Normal(name) => [".ssh", ".aws", ".codex", ".git", ".agents"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n)),
+            _ => false,
+        }) {
+            return Err(denied());
+        }
         let mut index = Index::new();
         let dest = if let Some((from, to)) =
             self.mappings.iter().find(|(from, _)| src.starts_with(from))
         {
-            if !write || self.writable.iter().any(|(p, _, _)| src.starts_with(p)) {
+            if !write || self.writable.iter().any(|(p, _, _, _)| src.starts_with(p)) {
                 return Ok(());
             }
             validate_path(from, &src)?;
@@ -118,7 +132,7 @@ impl Snapshot {
         };
         profile.grant(&dest, write)?;
         if write {
-            self.writable.push((src, dest, index));
+            self.writable.push((src, dest, index, protected));
         }
         Ok(())
     }
@@ -147,52 +161,92 @@ impl Snapshot {
     // Never follow a child-created reparse point, overwrite a concurrent
     // host edit, or replay a change outside a writable grant.
     pub fn sync(&mut self) -> io::Result<()> {
-        self.remaining = 1024 * 1024 * 1024;
-        for (root, stage, mut before) in std::mem::take(&mut self.writable) {
+        self.remaining = LIMIT_BYTES;
+        for (root, stage, mut before, protected) in std::mem::take(&mut self.writable) {
             let mut after = Index::new();
             self.scan(&stage, None, &[], &mut after)?;
+            // BTreeMap orders parents before children. Remove in reverse.
             for (file, hash) in after {
                 let old = before.remove(&file);
                 if old == Some(hash) {
                     continue;
                 }
-                let mut path = root.clone();
-                let mut pins = Vec::new();
-                for part in file
-                    .strip_prefix(&stage)
-                    .map_err(|_| denied())?
-                    .components()
-                {
-                    if !path.exists() {
-                        fs::create_dir(&path)?;
-                    }
-                    pins.push(open(&path, true, false)?);
-                    validate(part.as_os_str().to_str().ok_or_else(denied)?)?;
-                    path.push(part);
-                }
-                let mut out = if let Some(expected) = old {
-                    if !path.try_exists()? {
+                let (path, _pins) = pin(&root, &stage, &file, &protected)?;
+                if hash.is_none() {
+                    if old.is_some() {
                         return Err(denied());
                     }
-                    let mut handle = open(&path, false, true)?;
-                    let mut bytes = Vec::new();
-                    handle.read_to_end(&mut bytes)?;
-                    if self.hash.hash_one(&bytes) != expected {
-                        return Err(io::Error::other("Concurrent workspace edit"));
-                    }
-                    use std::io::Seek;
-                    handle.rewind()?;
-                    handle.set_len(0)?;
-                    handle
+                    fs::create_dir(&path)?;
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                checked_open(&file, false)?
+                    .take(LIMIT_BYTES + 1)
+                    .read_to_end(&mut bytes)?;
+                if Some(self.hash.hash_one(&bytes)) != hash {
+                    return Err(denied());
+                }
+                if let Some(expected) = old {
+                    crate::storage::replace(&path, &bytes, || {
+                        self.unchanged(&path, expected.ok_or_else(denied)?)
+                    })?;
                 } else {
-                    OpenOptions::new()
+                    let mut out = OpenOptions::new()
                         .create_new(true)
                         .write(true)
-                        .open(&path)?
-                };
-                io::copy(&mut open(&file.canonicalize()?, false, false)?, &mut out)?;
+                        .open(&path)?;
+                    out.write_all(&bytes)?;
+                }
+            }
+            for (file, hash) in before.into_iter().rev() {
+                let (path, _pins) = pin(&root, &stage, &file, &protected)?;
+                if let Some(expected) = hash {
+                    self.unchanged(&path, expected)?;
+                    fs::remove_file(path)?;
+                } else if path != root {
+                    open(&path, true, false)?;
+                    fs::remove_dir(path)?;
+                }
             }
         }
         Ok(())
     }
+    fn unchanged(&self, path: &Path, expected: u64) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        open(path, false, false)?
+            .take(LIMIT_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if self.hash.hash_one(&bytes) != expected {
+            return Err(io::Error::other("Concurrent workspace edit"));
+        }
+        Ok(())
+    }
+}
+
+// Use the original name with OPEN_REPARSE_POINT. Canonicalizing a child
+// before opening it could follow a junction substituted since enumeration.
+fn checked_open(path: &Path, dir: bool) -> io::Result<File> {
+    let s = path.to_str().ok_or_else(denied)?;
+    if s.starts_with(r"\\?\") {
+        open(path, dir, false)
+    } else {
+        open(Path::new(&format!(r"\\?\{s}")), dir, false)
+    }
+}
+
+fn pin(
+    root: &Path,
+    stage: &Path,
+    file: &Path,
+    protected: &[PathBuf],
+) -> io::Result<(PathBuf, Vec<File>)> {
+    let mut path = root.to_owned();
+    let mut pins = Vec::new();
+    for part in file.strip_prefix(stage).map_err(|_| denied())?.components() {
+        pins.push(open(&path, true, false)?);
+        validate(part.as_os_str().to_str().ok_or_else(denied)?)?;
+        path.push(part);
+        check_protected(&path, protected)?;
+    }
+    Ok((path, pins))
 }

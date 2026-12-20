@@ -50,6 +50,19 @@ irm https://raw.githubusercontent.com/0v3rf3ar/eirene/master/install.ps1 | iex
 
 Open a new terminal after installing.
 
+Windows runs sandboxed PowerShell commands and stdio MCP servers in an
+AppContainer. Run `/sandbox` to check isolation or `eirene doctor --live-mcp`
+to check enabled servers. Sandboxed processes see a private copy of the
+workspace and configured path grants, limited to 1 GiB in total. Use relative
+paths. Changes to writable files are applied when the process exits, so
+long-running servers do not see live workspace edits. Forced termination can
+discard pending edits. Protected metadata and credentials are excluded.
+Use a native executable such as `node.exe` with a script argument for stdio
+MCP. Enable network access only for servers that need it.
+
+On Windows, `/ps` manages running commands. Detached sessions (`/bg`) and
+scheduled routines (`/schedule` and `/routines`) are Unix-only.
+
 ## Usage
 
 ```sh
