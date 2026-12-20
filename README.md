@@ -7,8 +7,8 @@
 <p align="center"><em>lightweight automation and coding AI agent</em></p>
 
 <p align="center">
-  <a href="https://github.com/0v3rf3ar/eirene/releases/latest"><img src="https://img.shields.io/github/v/release/0v3rf3ar/eirene?label=version" alt="version"></a>
-  <a href="https://github.com/0v3rf3ar/eirene/releases"><img src="https://img.shields.io/github/downloads/0v3rf3ar/eirene/total?label=release%20files" alt="release files"></a>
+  <a href="https://github.com/0v3rf3ar/eirene/releases/latest"><img src="https://img.shields.io/github/v/release/0v3rf3ar/Eirene?label=latest%20release&amp;sort=date" alt="Latest release"></a>
+  <a href="https://github.com/0v3rf3ar/eirene/releases"><img src="https://img.shields.io/github/downloads/0v3rf3ar/eirene/total?label=downloads" alt="Total downloads"></a>
   <a href="https://github.com/0v3rf3ar/eirene"><img src="https://img.shields.io/badge/repo-0v3rf3ar%2Feirene-lightgrey?logo=github" alt="repo"></a>
 </p>
 
