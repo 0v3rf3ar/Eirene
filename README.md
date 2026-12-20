@@ -8,7 +8,8 @@
 
 <p align="center">
   <a href="https://github.com/0v3rf3ar/eirene/releases/latest"><img src="https://img.shields.io/github/v/release/0v3rf3ar/Eirene?label=latest%20release&amp;sort=date" alt="Latest release"></a>
-  <a href="https://github.com/0v3rf3ar/eirene/releases"><img src="https://img.shields.io/github/downloads/0v3rf3ar/eirene/total?label=downloads" alt="Total downloads"></a>
+  <a href="https://github.com/0v3rf3ar/Eirene/releases/latest"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-blue" alt="Supported platforms: Linux, macOS, Windows"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-green" alt="Apache License 2.0"></a>
   <a href="https://github.com/0v3rf3ar/eirene"><img src="https://img.shields.io/badge/repo-0v3rf3ar%2Feirene-lightgrey?logo=github" alt="repo"></a>
 </p>
 
