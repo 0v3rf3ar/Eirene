@@ -1,20 +1,18 @@
 use crate::terminal_cells::cells;
 use std::sync::LazyLock;
 
+use crate::syntax::SYNTAX;
 use crossterm::style::{Attribute, Color};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use regex::Regex;
 use syntect::easy::HighlightLines;
 use syntect::highlighting::ThemeSet;
-use syntect::parsing::SyntaxSet;
 use syntect::util::LinesWithEndings;
 
 use crate::aside_markup::{CopyText, Line, Style, clean, wrap_line};
 use crate::{terminal_cells, tui_theme};
 
 type Wrap = fn(&str, usize) -> Vec<String>;
-
-pub(crate) static SYNTAX: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
 
 pub(crate) fn syntax_theme() -> &'static syntect::highlighting::Theme {
     syntax_theme_for("base16-ocean.dark")
@@ -321,7 +319,7 @@ fn code_block(
     };
     let accent = palette.reply_accent();
     let mut highlighter = (!language.is_empty() && accent != Color::Reset)
-        .then(|| SYNTAX.find_syntax_by_token(language))
+        .then(|| crate::syntax::for_label(language))
         .flatten()
         .map(|syntax| HighlightLines::new(syntax, syntax_theme));
     let border = Style {

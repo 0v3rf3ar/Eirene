@@ -41,6 +41,7 @@ mod search_api;
 mod server_address;
 mod sessions;
 mod storage;
+mod syntax;
 mod terminal_cells;
 mod terminal_paste;
 mod tool_cards;

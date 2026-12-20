@@ -2,11 +2,11 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::LazyLock;
 
+use crate::syntax::{SYNTAX, grammar, is_config};
 use regex::Regex;
 use syntect::easy::HighlightLines;
-use syntect::parsing::SyntaxReference;
 
-use crate::chat_markdown::{SYNTAX, syntax_theme};
+use crate::chat_markdown::syntax_theme;
 
 const BLUE: u32 = 0x5555ff;
 const GREEN: u32 = 0x55ff55;
@@ -39,7 +39,7 @@ impl DiffHighlighter {
         let config = is_config(path, filename, &language);
         let syntax = match (config, language.as_str()) {
             (true, _) | (_, "py" | "pyi" | "json" | "jsonc") => None,
-            _ => grammar(filename, &language),
+            _ => grammar(path, filename, &language),
         };
         let highlighter = || syntax.map(|syntax| HighlightLines::new(syntax, syntax_theme()));
         Self {
@@ -90,107 +90,6 @@ impl DiffHighlighter {
             highlight(&mut self.new, &mut self.new_started)
         }
     }
-}
-
-fn grammar(filename: &str, extension: &str) -> Option<&'static SyntaxReference> {
-    SYNTAX
-        .find_syntax_by_extension(filename)
-        .or_else(|| SYNTAX.find_syntax_by_extension(extension))
-        .or_else(|| {
-            let fallback = match (filename.to_ascii_lowercase().as_str(), extension) {
-                (
-                    ".bashrc" | ".bash_profile" | ".bash_login" | ".profile" | ".zshrc" | ".zshenv"
-                    | ".zprofile" | ".zlogin" | "bashrc" | "profile" | "zshrc" | "zshenv"
-                    | "pkgbuild",
-                    _,
-                ) => "sh",
-                ("gnumakefile" | "makefile", _) => "make",
-                (_, extension) => match extension {
-                    "ts" | "tsx" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => "js",
-                    "kt" | "kts" => "java",
-                    "scss" => "css",
-                    "zsh" | "bash" | "ksh" => "sh",
-                    _ => return None,
-                },
-            };
-            SYNTAX.find_syntax_by_extension(fallback)
-        })
-}
-
-fn is_config(path: &Path, filename: &str, extension: &str) -> bool {
-    let filename = filename.to_ascii_lowercase();
-    matches!(
-        extension,
-        "conf"
-            | "cfg"
-            | "cnf"
-            | "ini"
-            | "toml"
-            | "env"
-            | "properties"
-            | "desktop"
-            | "service"
-            | "socket"
-            | "timer"
-            | "target"
-            | "mount"
-            | "automount"
-            | "path"
-            | "slice"
-            | "scope"
-            | "swap"
-            | "network"
-            | "netdev"
-            | "link"
-            | "rules"
-            | "list"
-            | "sources"
-            | "sysctl"
-            | "repo"
-            | "tf"
-            | "tfvars"
-            | "hcl"
-    ) || matches!(
-        filename.as_str(),
-        "fstab"
-            | "crypttab"
-            | "hosts"
-            | "hostname"
-            | "nsswitch"
-            | "resolvconf"
-            | "passwd"
-            | "group"
-            | "shadow"
-            | "gshadow"
-            | "services"
-            | "protocols"
-            | "sudoers"
-            | "crontab"
-            | "environment"
-            | "os-release"
-            | "lsb-release"
-            | "ssh_config"
-            | "sshd_config"
-            | "config"
-            | "interfaces"
-            | "exports"
-            | ".gitconfig"
-            | ".gitmodules"
-            | ".editorconfig"
-            | ".env"
-            | "dockerfile"
-            | "containerfile"
-    ) || filename.starts_with(".env.")
-        || filename.starts_with("dockerfile.")
-        || filename.starts_with("containerfile.")
-        || path.parent().is_some_and(|parent| {
-            parent.components().any(|component| {
-                matches!(
-                    component.as_os_str().to_str(),
-                    Some("pam.d" | "sudoers.d" | "cron.d" | "sites-available" | "sites-enabled")
-                )
-            })
-        })
 }
 
 fn config_spans(code: &str) -> Vec<(Range<usize>, u32)> {
@@ -458,6 +357,42 @@ mod tests {
     #[test]
     fn linux_config_diffs_color_directives_and_values_separately() {
         let cases = [
+            (".htaccess", "RewriteEngine On", "On", MAGENTA),
+            (
+                "public/.HTACCESS",
+                "RewriteRule ^old$ /new [L]",
+                "/new",
+                GREEN,
+            ),
+            (
+                "/etc/apache2/mods-enabled/alias.load",
+                "LoadModule alias_module modules/mod_alias.so",
+                "alias_module",
+                GREEN,
+            ),
+            (
+                "/etc/nginx/fastcgi_params",
+                "fastcgi_param QUERY_STRING $query_string;",
+                "$query_string",
+                GREEN,
+            ),
+            ("/etc/logrotate.d/nginx", "rotate 14", "14", MAGENTA),
+            (
+                "/etc/apt/apt.conf.d/20auto-upgrades",
+                "APT::Periodic \"1\";",
+                "\"1\"",
+                YELLOW,
+            ),
+            ("/etc/hosts.allow", "sshd: LOCAL", "LOCAL", GREEN),
+            ("/etc/default/grub", "GRUB_TIMEOUT=5", "5", MAGENTA),
+            ("~/.ssh/config", "Port 2222", "2222", MAGENTA),
+            (
+                "~/.config/systemd/user/test.nspawn",
+                "Boot=yes",
+                "yes",
+                MAGENTA,
+            ),
+            ("~/.config/hypr/hyprland.conf", "gaps_in = 5", "5", MAGENTA),
             ("/etc/fstab", "UUID=abc / ext4 defaults 0 1", "ext4", GREEN),
             ("/etc/hosts", "127.0.0.1 localhost", "localhost", GREEN),
             (
