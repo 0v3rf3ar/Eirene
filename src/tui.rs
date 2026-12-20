@@ -8,6 +8,7 @@ mod usage;
 use crate::LOGO as STARTUP_ART;
 use crate::after_turn::{self, Feature};
 use crate::aside_markup::CopyText;
+use crate::search_api::Provider as SearchProvider;
 use crate::tui_companion::{Companion, Placement};
 use crate::tui_effects::{Effect, Snow};
 use crate::tui_image_preview::{self, DraftImages, ImagePlacement};
@@ -264,6 +265,7 @@ enum Update {
         result: io::Result<Option<providers::FastTier>>,
     },
     SearchKeyChecked {
+        provider: SearchProvider,
         key: String,
         attempts_left: u8,
         result: Result<&'static str, crate::search_api::CheckError>,
@@ -479,8 +481,8 @@ enum PickKind {
     ChatGptAccount(Vec<crate::providers::chatgpt::auth::AccountAction>),
     CopilotAccount(Vec<crate::providers::copilot::AccountAction>),
     SavedKey(providers::Protocol),
-    SearchProvider(bool),
-    SearchAction,
+    SearchProvider(Vec<SearchProvider>),
+    SearchAction(SearchProvider),
     AfterTurnSwitch {
         feature: Feature,
         hints: HashMap<String, String>,
@@ -542,7 +544,7 @@ impl PickKind {
                 | PickKind::CopilotAccount(_)
                 | PickKind::SavedKey(_)
                 | PickKind::SearchProvider(_)
-                | PickKind::SearchAction
+                | PickKind::SearchAction(_)
                 | PickKind::Mcp { .. }
                 | PickKind::AfterTurnSwitch { .. }
                 | PickKind::Model { .. }
@@ -608,8 +610,14 @@ struct McpPrompt {
     input: Composer,
 }
 
+#[derive(Clone, Copy)]
+enum KeyProvider {
+    Model(providers::Protocol),
+    Search(SearchProvider),
+}
+
 struct ConnectionPrompt {
-    provider: Option<providers::Protocol>,
+    provider: KeyProvider,
     draft: config::ConnectionDraft,
     input: String,
     attempts_left: u8,
@@ -658,8 +666,11 @@ impl ConnectionPrompt {
     }
 
     fn key(&self) -> Result<String, &'static str> {
-        let Some(provider) = self.provider else {
-            return crate::search_api::validate_key(&self.input).map(str::to_owned);
+        let provider = match self.provider {
+            KeyProvider::Model(p) => p,
+            KeyProvider::Search(p) => {
+                return crate::search_api::validate_key(p, &self.input).map(str::to_owned);
+            }
         };
         let key: String = self
             .input
@@ -685,8 +696,12 @@ impl ConnectionPrompt {
 
     fn placeholder(&self) -> String {
         use providers::Protocol;
-        let Some(provider) = self.provider else {
-            return "Enter your API key".into();
+        let provider = match self.provider {
+            KeyProvider::Model(p) => p,
+            KeyProvider::Search(SearchProvider::Tavily) => return "Enter your API key".into(),
+            KeyProvider::Search(SearchProvider::Exa) => {
+                return "Enter your API key for Exa (uses one test search)".into();
+            }
         };
         let label = provider.label();
         if self.entering_url {
@@ -3357,7 +3372,7 @@ pub fn run(
                 }
                 Event::Paste(text) if chat.connection_prompt.is_some() => {
                     if let Some(prompt) = &mut chat.connection_prompt {
-                        if prompt.provider.is_none() {
+                        if matches!(prompt.provider, KeyProvider::Search(_)) {
                             let text = text.replace("\r\n", "\n").replace('\r', "\n");
                             prompt.input.extend(
                                 text.chars()
@@ -4922,6 +4937,7 @@ impl Chat {
                     return true;
                 }
                 Update::SearchKeyChecked {
+                    provider,
                     key,
                     attempts_left,
                     result,
@@ -4933,10 +4949,11 @@ impl Chat {
                         return true;
                     }
                     match result {
-                        Ok(note) => match config::Config::save_search_api(Some(&key)) {
-                            Ok(()) => self
-                                .history
-                                .push(("ⓘ ".into(), format!("Tavily API configured ({note})"))),
+                        Ok(note) => match config::Config::save_search_api(provider, Some(&key)) {
+                            Ok(()) => self.history.push((
+                                "ⓘ ".into(),
+                                format!("{} configured ({note})", provider.label()),
+                            )),
                             Err(restore_failed) => {
                                 if restore_failed {
                                     self.history.push(("! ".into(),
@@ -4947,7 +4964,7 @@ impl Chat {
                             }
                         },
                         Err(error) if error.rejected_key => {
-                            self.retry_search_key(error.message, attempts_left)
+                            self.retry_search_key(provider, error.message, attempts_left)
                         }
                         Err(error) => self.history.push(("! ".into(), error.message.into())),
                     }
@@ -5918,12 +5935,21 @@ impl Chat {
                     }
 
                     PickKind::Mcp { .. } => self.send_mcp(serde_json::json!({"answer": id})),
-                    PickKind::SearchProvider(true) => self.open_search_actions(),
-                    PickKind::SearchProvider(false) => self.prompt_search_key(3),
-                    PickKind::SearchAction => match id.as_str() {
-                        "replace" => self.prompt_search_key(3),
+                    PickKind::SearchProvider(configured) => {
+                        if let Some(provider) =
+                            SearchProvider::ALL.into_iter().find(|p| p.id() == id)
+                        {
+                            if configured.contains(&provider) {
+                                self.open_search_actions(provider);
+                            } else {
+                                self.prompt_search_key(provider, 3);
+                            }
+                        }
+                    }
+                    PickKind::SearchAction(provider) => match id.as_str() {
+                        "replace" => self.prompt_search_key(provider, 3),
                         "remove" => {
-                            let notice = match config::Config::save_search_api(None) {
+                            let notice = match config::Config::save_search_api(provider, None) {
                                 Ok(()) => ("ⓘ ", "search API removed"),
                                 Err(_) => ("! ", crate::search_api::REMOVE_ERROR),
                             };
@@ -6309,7 +6335,7 @@ impl Chat {
             .or_else(|| provider.setup_url())
             .map(str::to_owned);
         self.connection_prompt = Some(ConnectionPrompt {
-            provider: Some(provider),
+            provider: KeyProvider::Model(provider),
             draft: config::ConnectionDraft::default(),
             input: String::new(),
             attempts_left: 3,
@@ -6579,7 +6605,10 @@ impl Chat {
 
     fn open_search_api(&mut self) {
         let configured = match config::Config::load() {
-            Ok(config) => config.search_api_configured(),
+            Ok(config) => SearchProvider::ALL
+                .into_iter()
+                .filter(|p| config.search_configured(*p))
+                .collect(),
             Err(_) => {
                 self.history.push((
                     "! ".into(),
@@ -6591,16 +6620,19 @@ impl Chat {
         self.picker = Some(Picker {
             kind: PickKind::SearchProvider(configured),
             title: "search API".into(),
-            results: vec![("Tavily API".into(), "tavily".into())],
+            results: SearchProvider::ALL
+                .into_iter()
+                .map(|p| (p.label().into(), p.id().into()))
+                .collect(),
             selected: 0,
             filter: String::new(),
         });
     }
 
-    fn open_search_actions(&mut self) {
+    fn open_search_actions(&mut self, provider: SearchProvider) {
         self.picker = Some(Picker {
-            kind: PickKind::SearchAction,
-            title: "Tavily API".into(),
+            kind: PickKind::SearchAction(provider),
+            title: provider.label().into(),
             results: crate::search_api::ACTIONS
                 .iter()
                 .map(|(id, label, _)| ((*label).into(), (*id).into()))
@@ -6610,9 +6642,9 @@ impl Chat {
         });
     }
 
-    fn prompt_search_key(&mut self, attempts_left: u8) {
+    fn prompt_search_key(&mut self, provider: SearchProvider, attempts_left: u8) {
         self.connection_prompt = Some(ConnectionPrompt {
-            provider: None,
+            provider: KeyProvider::Search(provider),
             draft: config::ConnectionDraft::default(),
             input: String::new(),
             attempts_left,
@@ -6622,7 +6654,7 @@ impl Chat {
         });
     }
 
-    fn retry_search_key(&mut self, error: &str, attempts_left: u8) {
+    fn retry_search_key(&mut self, provider: SearchProvider, error: &str, attempts_left: u8) {
         self.history.push(("! ".into(), error.into()));
         if attempts_left == 0 {
             self.history.push((
@@ -6630,13 +6662,13 @@ impl Chat {
                 "key was not saved; run /search-api to try again".into(),
             ));
         } else {
-            self.prompt_search_key(attempts_left);
+            self.prompt_search_key(provider, attempts_left);
         }
     }
 
-    fn check_search_key(&mut self, key: String, attempts_left: u8) {
+    fn check_search_key(&mut self, provider: SearchProvider, key: String, attempts_left: u8) {
         self.history
-            .push(("ⓘ ".into(), "checking Tavily API…".into()));
+            .push(("ⓘ ".into(), format!("checking {}…", provider.label())));
         let (send, receiver) = mpsc::channel();
         let cancellation = Arc::new(Cancellation::default());
         self.updates = Some(ActiveTurn {
@@ -6644,8 +6676,9 @@ impl Chat {
             cancellation: Arc::clone(&cancellation),
         });
         std::thread::spawn(move || {
-            let result = crate::search_api::check_key(&key, &cancellation);
+            let result = crate::search_api::check_key(provider, &key, &cancellation);
             let _ = send.send(Update::SearchKeyChecked {
+                provider,
                 key,
                 attempts_left,
                 result,
@@ -6683,17 +6716,23 @@ impl Chat {
                             .connection_prompt
                             .take()
                             .expect("connection prompt is open");
-                        if let Some(provider) = prompt.provider {
-                            prompt.draft.key = Some(value);
-                            self.open_models_for(Some(provider.key().to_owned()), prompt.draft);
-                        } else {
-                            self.check_search_key(value, prompt.attempts_left - 1);
+                        match prompt.provider {
+                            KeyProvider::Model(provider) => {
+                                prompt.draft.key = Some(value);
+                                self.open_models_for(Some(provider.key().to_owned()), prompt.draft);
+                            }
+                            KeyProvider::Search(provider) => {
+                                self.check_search_key(provider, value, prompt.attempts_left - 1)
+                            }
                         }
                     }
-                    Err(error) if prompt.provider.is_none() => {
+                    Err(error) if matches!(prompt.provider, KeyProvider::Search(_)) => {
+                        let KeyProvider::Search(provider) = prompt.provider else {
+                            unreachable!()
+                        };
                         let attempts_left = prompt.attempts_left - 1;
                         self.connection_prompt = None;
-                        self.retry_search_key(error, attempts_left);
+                        self.retry_search_key(provider, error, attempts_left);
                     }
                     Err(error) => {
                         prompt.attempts_left -= 1;
@@ -11214,9 +11253,9 @@ impl Chat {
                     PickKind::SearchProvider(configured) => (
                         head,
                         2,
-                        crate::search_api::provider_option(*configured).2.into(),
+                        crate::search_api::detail(configured.iter().any(|p| p.id() == id)).into(),
                     ),
-                    PickKind::SearchAction => {
+                    PickKind::SearchAction(_) => {
                         let hint = crate::search_api::ACTIONS
                             .iter()
                             .find(|(key, _, _)| id == key)

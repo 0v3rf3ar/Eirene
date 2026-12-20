@@ -9,19 +9,59 @@ pub const REMOVE_ERROR: &str = "could not save search API settings; check the co
 pub const ACTIONS: &[(&str, &str, &str)] = &[
     ("keep", "keep saved key", ""),
     ("replace", "replace key", "enter a new key"),
-    ("remove", "remove key", "use normal search only"),
+    ("remove", "remove key", "remove this provider's saved key"),
 ];
 
-pub fn provider_option(configured: bool) -> (&'static str, &'static str, &'static str) {
-    (
-        "tavily",
-        "Tavily API",
-        if configured {
-            "configured"
-        } else {
-            "optional web search"
-        },
-    )
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Tavily,
+    Exa,
+}
+
+impl Provider {
+    pub const ALL: [Self; 2] = [Self::Tavily, Self::Exa];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Tavily => "tavily",
+            Self::Exa => "exa",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tavily => "Tavily API",
+            Self::Exa => "Exa API",
+        }
+    }
+
+    pub fn url(self) -> &'static str {
+        match self {
+            Self::Tavily => "https://api.tavily.com/search",
+            Self::Exa => "https://api.exa.ai/search",
+        }
+    }
+
+    pub fn env_key(self) -> Option<String> {
+        std::env::var(match self {
+            Self::Tavily => "TAVILY_API_KEY",
+            Self::Exa => "EXA_API_KEY",
+        })
+        .ok()
+        .filter(|key| !key.trim().is_empty())
+    }
+
+    pub fn credential(self, action: &str, key: Option<&str>) -> io::Result<Option<String>> {
+        crate::credentials::credential(&format!("search:{}", self.id()), action, key)
+    }
+}
+
+pub fn detail(configured: bool) -> &'static str {
+    if configured {
+        "configured"
+    } else {
+        "optional web search"
+    }
 }
 
 pub fn command_args(text: &str) -> Option<&str> {
@@ -39,25 +79,20 @@ pub fn headless(
 ) -> io::Result<()> {
     use crate::config::Config;
 
-    let configured = Config::load()?.search_api_configured();
+    let config = Config::load()?;
+    let options = Provider::ALL.map(|p| (p.id(), p.label(), detail(config.search_configured(p))));
     let mut choices = choices.into_iter();
-    if choose(
-        "search API",
-        &[provider_option(configured)],
-        choices.next(),
-        output,
-        data,
-    )?
-    .is_some()
-    {
-        let action = if configured {
-            choose("Tavily API", ACTIONS, choices.next(), output, data)?
+    if let Some(id) = choose("search API", &options, choices.next(), output, data)? {
+        let provider = Provider::ALL.into_iter().find(|p| p.id() == id).unwrap();
+        let action = if config.search_configured(provider) {
+            choose(provider.label(), ACTIONS, choices.next(), output, data)?
         } else {
             Some("replace".into())
         };
         match action.as_deref() {
             Some("remove") => {
-                Config::save_search_api(None).map_err(|_| io::Error::other(REMOVE_ERROR))?;
+                Config::save_search_api(provider, None)
+                    .map_err(|_| io::Error::other(REMOVE_ERROR))?;
                 output.push_str("search API removed\n");
             }
             Some("replace") => {
@@ -112,13 +147,19 @@ fn choose(
     Ok(None)
 }
 
-pub fn validate_key(raw: &str) -> Result<&str, &'static str> {
+pub fn validate_key(provider: Provider, raw: &str) -> Result<&str, &'static str> {
     let key = raw.trim();
     if key.is_empty() {
         return Err("API key is empty");
     }
     if raw.chars().count() > 512 {
-        return Err("API key is too long; paste only the key from the Tavily dashboard");
+        return Err("API key is too long; paste only the key from the dashboard");
+    }
+    if provider == Provider::Exa {
+        if key.starts_with("tvly-") || key.len() < 8 || !key.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("Expected an Exa key containing no spaces");
+        }
+        return Ok(key);
     }
     if key.strip_prefix("tvly-").is_some_and(|suffix| {
         suffix.len() >= 8
@@ -137,7 +178,11 @@ pub struct CheckError {
     pub rejected_key: bool,
 }
 
-pub fn check_key(key: &str, cancellation: &Cancellation) -> Result<&'static str, CheckError> {
+pub fn check_key(
+    provider: Provider,
+    key: &str,
+    cancellation: &Cancellation,
+) -> Result<&'static str, CheckError> {
     const MAX_BODY: usize = 2_000_000;
     const STATUS_BYTES: usize = 4;
 
@@ -156,9 +201,18 @@ pub fn check_key(key: &str, cancellation: &Cancellation) -> Result<&'static str,
         "@-",
         "--write-out",
         "\n%{http_code}",
-        "--url",
-        "https://api.tavily.com/usage",
     ]);
+    match provider {
+        Provider::Tavily => command.args(["--url", "https://api.tavily.com/usage"]),
+        Provider::Exa => command.args([
+            "--header",
+            "Content-Type: application/json",
+            "--data-binary",
+            r#"{"query":"Exa","numResults":1,"type":"lite"}"#,
+            "--url",
+            provider.url(),
+        ]),
+    };
     // Keep the key out of the child process arguments and suppress provider diagnostics.
     let error = |message| CheckError {
         message,
@@ -246,6 +300,12 @@ pub fn check_key(key: &str, cancellation: &Cancellation) -> Result<&'static str,
     if !data.is_object() || has_error {
         return Err(error("Search API returned an unexpected response"));
     }
+    if provider == Provider::Exa {
+        return data["results"]
+            .as_array()
+            .map(|_| "key verified")
+            .ok_or_else(|| error("Search API returned an unexpected response"));
+    }
     let info = data["key"]
         .as_object()
         .ok_or_else(|| error("Search API returned unexpected usage information"))?;
@@ -259,8 +319,4 @@ pub fn check_key(key: &str, cancellation: &Cancellation) -> Result<&'static str,
     } else {
         Ok("key verified")
     }
-}
-
-pub fn credential(action: &str, key: Option<&str>) -> io::Result<Option<String>> {
-    crate::credentials::credential("search:tavily", action, key)
 }

@@ -340,62 +340,104 @@ impl Config {
 
     #[cfg(unix)]
     pub fn search_api_configured(&self) -> bool {
-        self.search_api()["provider"].as_str() == Some("tavily")
+        crate::search_api::Provider::ALL
+            .into_iter()
+            .any(|p| self.search_configured(p))
     }
 
     #[cfg(unix)]
-    pub fn search_tool_available(&self) -> bool {
-        let search = self.search_api();
-        std::env::var("TAVILY_API_KEY").is_ok_and(|key| !key.trim().is_empty())
+    pub fn search_configured(&self, provider: crate::search_api::Provider) -> bool {
+        let search = self.search_api(provider);
+        search["provider"] == provider.id()
+            || search["api_key"].is_string()
+            || search["api_key_ref"] == "keyring"
+    }
+
+    #[cfg(unix)]
+    pub fn search_available(&self, provider: crate::search_api::Provider) -> bool {
+        let search = self.search_api(provider);
+        provider.env_key().is_some()
             || text(&search["api_key"]).is_some()
             || search["api_key_ref"] == "keyring"
     }
 
     #[cfg(unix)]
-    fn search_api(&self) -> &Value {
-        self.data
-            .get("search_api")
-            .unwrap_or(&self.data["extensions"]["search_api"])
+    pub fn search_tool_available(&self) -> bool {
+        crate::search_api::Provider::ALL
+            .into_iter()
+            .any(|p| self.search_available(p))
     }
 
     #[cfg(unix)]
-    pub fn save_search_api(key: Option<&str>) -> Result<(), bool> {
-        use crate::search_api::credential;
+    pub fn search_api(&self, provider: crate::search_api::Provider) -> &Value {
+        let search = self.extension("search_api");
+        if search["providers"].is_object() {
+            &search["providers"][provider.id()]
+        } else if search["provider"].as_str().unwrap_or("tavily") == provider.id() {
+            search
+        } else {
+            &Value::Null
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn save_search_api(
+        provider: crate::search_api::Provider,
+        key: Option<&str>,
+    ) -> Result<(), bool> {
+        use crate::search_api::Provider;
 
         let mut restore_failed = false;
         Self::update_with_save(|config, save| {
-            let old_keyring = config.search_api()["api_key_ref"].as_str() == Some("keyring");
+            let old_keyring = config.search_api(provider)["api_key_ref"] == "keyring";
             let use_keyring = key.is_some()
                 && config
                     .setting("credential_store")
                     .as_str()
                     .is_some_and(|store| store.eq_ignore_ascii_case("keyring"));
             let old_key = if old_keyring && use_keyring {
-                credential("get", None)?
+                provider.credential("get", None)?
             } else {
                 None
             };
+            let mut entries = serde_json::Map::new();
+            for other in Provider::ALL {
+                if other != provider && config.search_configured(other) {
+                    let mut entry = config.search_api(other).clone();
+                    entry["provider"] = json!(other.id());
+                    entries.insert(other.id().into(), entry);
+                }
+            }
+            if let Some(key) = key {
+                let entry = if use_keyring {
+                    json!({"provider": provider.id(), "api_key_ref": "keyring"})
+                } else {
+                    json!({"provider": provider.id(), "api_key": key})
+                };
+                entries.insert(provider.id().into(), entry);
+            }
             object(&mut config.data, "root")?.remove("search_api");
-            *section_setting(&mut config.data, "extensions", "search_api")? = match key {
-                Some(_) if use_keyring => json!({"provider": "tavily", "api_key_ref": "keyring"}),
-                Some(key) => json!({"provider": "tavily", "api_key": key}),
-                None => json!({}),
+            // Keep the original on-disk format for single-provider installations.
+            *section_setting(&mut config.data, "extensions", "search_api")? = match entries.len() {
+                0 => json!({}),
+                1 => entries.into_iter().next().unwrap().1,
+                _ => json!({"providers": entries}),
             };
             let result = if use_keyring {
-                credential("set", key).and_then(|_| save(config))
+                provider.credential("set", key).and_then(|_| save(config))
             } else {
                 save(config)
             };
             if result.is_err() && use_keyring {
                 restore_failed = match old_key.as_deref() {
-                    Some(key) => credential("set", Some(key)),
-                    None => credential("delete", None),
+                    Some(key) => provider.credential("set", Some(key)),
+                    None => provider.credential("delete", None),
                 }
                 .is_err();
             }
             result?;
             if old_keyring && !use_keyring {
-                let _ = credential("delete", None);
+                let _ = provider.credential("delete", None);
             }
             Ok(())
         })

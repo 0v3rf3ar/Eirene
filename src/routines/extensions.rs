@@ -3,18 +3,6 @@ use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
-fn config() -> io::Result<Value> {
-    match fs::read(home()?.join("config.json")) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Value::Null),
-        Err(err) => Err(err),
-    }
-}
-
-fn setting<'a>(value: &'a Value, key: &str) -> &'a Value {
-    value.get(key).unwrap_or(&value["extensions"][key])
-}
-
 /// The config key a workspace's local-scope servers live under.
 pub fn workspace_key(workspace: &Path) -> String {
     workspace
@@ -1427,25 +1415,70 @@ impl Mcp {
 }
 
 pub fn web_search(query: &str, remaining: Duration) -> io::Result<String> {
-    use std::os::fd::OwnedFd;
-    use std::os::unix::net::UnixStream;
+    use crate::search_api::Provider;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
 
     if query.is_empty() || query.len() > 4_096 {
         return Err(error("search query must contain 1 to 4096 bytes"));
     }
-    let config = config()?;
-    let search = setting(&config, "search_api");
-    let key = std::env::var("TAVILY_API_KEY")
-        .ok()
+    let start = Instant::now();
+    let config = crate::config::Config::load()?;
+    let mut providers: Vec<_> = Provider::ALL
+        .into_iter()
+        .filter(|p| config.search_available(*p))
+        .collect();
+    if providers.is_empty() {
+        return Err(error(
+            "configure /search-api or set TAVILY_API_KEY or EXA_API_KEY",
+        ));
+    }
+    let count = providers.len();
+    if count > 1 {
+        providers.rotate_left(NEXT.fetch_add(1, Ordering::Relaxed) % count);
+    }
+    let mut failures = Vec::new();
+    for (index, provider) in providers.into_iter().enumerate() {
+        // Reserve time for fallback without extending the original tool deadline.
+        let budget = remaining.saturating_sub(start.elapsed()) / (count - index) as u32;
+        if budget.is_zero() {
+            return Err(error("web search timed out"));
+        }
+        match search_provider(provider, config.search_api(provider), query, budget) {
+            Ok(results) => return Ok(results),
+            Err(err) => failures.push(format!("{}: {err}", provider.label())),
+        }
+    }
+    Err(error(failures.join("; ")))
+}
+
+fn search_provider(
+    provider: crate::search_api::Provider,
+    search: &Value,
+    query: &str,
+    remaining: Duration,
+) -> io::Result<String> {
+    use crate::search_api::Provider;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    let start = Instant::now();
+    let key = provider
+        .env_key()
         .or_else(|| search["api_key"].as_str().map(str::to_owned))
         .or_else(|| {
             if search["api_key_ref"] != "keyring" {
                 return None;
             }
-            crate::search_api::credential("get", None).ok().flatten()
+            provider.credential("get", None).ok().flatten()
         })
-        .ok_or_else(|| error("configure Tavily with /search-api or set TAVILY_API_KEY"))?;
-    let key = crate::search_api::validate_key(&key).map_err(error)?;
+        .ok_or_else(|| error("key unavailable; check /search-api"))?;
+    let key = crate::search_api::validate_key(provider, &key).map_err(error)?;
+    let payload = match provider {
+        Provider::Tavily => json!({"query": query, "max_results": 5}),
+        Provider::Exa => {
+            json!({"query": query, "type": "auto", "numResults": 5, "contents": {"highlights": true}})
+        }
+    };
     let (read, mut write) = UnixStream::pair()?;
     writeln!(write, "Authorization: Bearer {key}")?;
     drop(write);
@@ -1463,36 +1496,53 @@ pub fn web_search(query: &str, remaining: Duration) -> io::Result<String> {
         "--header",
         "Content-Type: application/json",
         "--data-binary",
-        &json!({"query": query, "max_results": 5}).to_string(),
+        &payload.to_string(),
         "--url",
-        "https://api.tavily.com/search",
+        provider.url(),
     ]);
     let body = scheduler::checked_with_input(
         &mut command,
-        remaining.min(Duration::from_secs(25)),
+        remaining
+            .saturating_sub(start.elapsed())
+            .min(Duration::from_secs(25)),
         Stdio::from(OwnedFd::from(read)),
-    )?;
+    )
+    .map_err(|_| error("search request failed or timed out"))?;
     let response: Value = serde_json::from_str(&body)?;
-    Ok(response["results"]
+    let results = response["results"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|row| {
+            row["url"]
+                .as_str()
+                .is_some_and(|url| !url.trim().is_empty())
+        })
         .take(5)
         .map(|row| {
+            let content = match provider {
+                Provider::Tavily => row["content"].as_str().unwrap_or_default().to_owned(),
+                Provider::Exa => row["highlights"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            };
             format!(
                 "{}\n{}\n{}",
                 row["title"].as_str().unwrap_or(""),
                 row["url"].as_str().unwrap_or(""),
-                row["content"]
-                    .as_str()
-                    .unwrap_or("")
-                    .chars()
-                    .take(4000)
-                    .collect::<String>()
+                content.chars().take(4000).collect::<String>()
             )
         })
         .collect::<Vec<_>>()
-        .join("\n\n"))
+        .join("\n\n");
+    if results.is_empty() {
+        return Err(error("no usable results"));
+    }
+    Ok(results)
 }
 
 #[derive(Default)]

@@ -2261,6 +2261,12 @@ def check_search_api(binary, store):
         curl.write_text(f"#!{sys.executable}\n" + r"""
 import json, sys
 
+if sys.argv[-1] == "https://api.exa.ai/search":
+    assert sys.stdin.read().strip() == "Authorization: Bearer exa-test-secret"
+    assert "exa-test-secret" not in " ".join(sys.argv)
+    assert json.loads(sys.argv[sys.argv.index("--data-binary")+1])["numResults"] == 1
+    print('{"results":[]}\n200', end="")
+    sys.exit(0)
 assert sys.argv[-2:] == ["--url", "https://api.tavily.com/usage"]
 assert "--location" not in sys.argv and "tvly-" not in " ".join(sys.argv)
 header = sys.stdin.read()
@@ -2283,15 +2289,16 @@ else:
 import os, sys
 from pathlib import Path
 
-assert sys.argv[-4:] == ["service", "eirene", "username", "search:tavily"]
+assert sys.argv[-4:-1] == ["service", "eirene", "username"]
+assert sys.argv[-1] in {"search:tavily", "search:exa"}
 assert "tvly-" not in " ".join(sys.argv)
-secret = Path(os.environ["EIRENE_HOME"]) / "keyring"
+secret = Path(os.environ["EIRENE_HOME"]) / ("keyring" if sys.argv[-1] == "search:tavily" else "exa-keyring")
 if sys.argv[1] == "store":
     secret.write_text(sys.stdin.read())
 elif sys.argv[1] == "lookup":
     sys.stdout.write(secret.read_text() if secret.exists() else "")
 elif sys.argv[1] == "clear":
-    assert '"api_key_ref"' not in secret.with_name("config.json").read_text()
+    assert '"provider": "' + sys.argv[-1].split(":")[1] + '"' not in secret.with_name("config.json").read_text()
     secret.unlink(missing_ok=True)
 """)
         keyring.chmod(0o755)
@@ -2378,6 +2385,24 @@ elif sys.argv[1] == "clear":
             wait_for(terminal, b"Enter your API key")
             write(b"tvly-test-second\r")
             wait_for(terminal, b"Tavily API configured (key verified)")
+            saved("tvly-test-second")
+
+            write(b"/search-api\r")
+            wait_for(terminal, b"Exa API")
+            write(b"\x1b[B\r")
+            wait_for(terminal, b"uses one test search")
+            write(b"exa-test-secret\r")
+            verified = wait_for(terminal, b"Exa API configured (key verified)")
+            assert b"exa-test-secret" not in verified
+            entries = json.loads(config.read_text())["extensions"]["search_api"]["providers"]
+            assert set(entries) == {"tavily", "exa"}
+            if store == "file":
+                assert entries["exa"]["api_key"] == "exa-test-secret"
+            else:
+                assert "exa-test-secret" not in config.read_text()
+                assert (home / "exa-keyring").read_text() == "exa-test-secret"
+            code, result = headless("--choice", "exa", "--choice", "remove")
+            assert code == 0 and not (home / "exa-keyring").exists()
             saved("tvly-test-second")
 
             code, result = headless()

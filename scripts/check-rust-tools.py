@@ -35,6 +35,9 @@ EXAMPLES=[
  ("delegate_tasks",{"tasks":[{"name":"Checker","prompt":"child fixture","read_only":True}]},"child responded"),
  ("mcp_0_0",{},"MCP fixture output"),
  ("web_search",{"query":"safe fixture"},"Tavily fixture"),
+ ("web_search",{"query":"second fixture"},"Exa evidence"),
+ ("web_search",{"query":"tavily fails"},"Exa evidence"),
+ ("web_search",{"query":"exa empty"},"Tavily fixture"),
  ("web_fetch",{"url":URL},"fetch fixture"),
  ("http_request",{"url":URL,"method":"GET"},"HTTP fixture"),
  ("browser_inspect",{"url":URL},"browser fixture"),
@@ -64,7 +67,18 @@ def curl():
     args=sys.argv[1:]
     raw=sys.stdin.read()
     url=args[args.index("--url")+1] if "--url" in args else ""
-    if url.startswith("https://api.tavily.com"):
+    if url in {"https://api.tavily.com/search", "https://api.exa.ai/search"}:
+        payload=json.loads(args[args.index("--data-binary")+1])
+        with Path(os.environ["EIRENE_HOME"],"search-order").open("a") as log:
+            print(url.split(".")[1], file=log)
+        if url=="https://api.exa.ai/search":
+            assert raw.strip()=="Authorization: Bearer exa-fixture-value"
+            assert payload["numResults"]==5 and payload["contents"]["highlights"]
+            if payload["query"]=="exa empty":
+                print('{"results":[]}'); return
+            print(json.dumps({"results":[{"title":"Exa fixture","url":URL,"highlights":["one","Exa evidence"]}]})); return
+        assert raw.strip()=="Authorization: Bearer tvly-fixture-value"
+        if payload["query"]=="tavily fails": sys.exit(22)
         print(json.dumps({"results":[{"title":"Tavily fixture","url":URL,"content":"evidence"}]})); return
     if url==URL:
         print("<body>fetch fixture</body>"); return
@@ -183,7 +197,7 @@ def main(binary):
                 "resources":{"command":[str(root/"mcp-fixture"),"--resources-only"]},
             },
             "mcp_enabled":{"fixture":True,"resources":True}}))
-        env=dict(os.environ,EIRENE_HOME=str(home),TAVILY_API_KEY="tvly-fixture-value",
+        env=dict(os.environ,EIRENE_HOME=str(home),TAVILY_API_KEY="tvly-fixture-value",EXA_API_KEY="exa-fixture-value",
                  PATH=f"{root}:{workspace}:{os.environ['PATH']}")
         result=subprocess.run([binary,"--tools","read,edit,commands,web,mcp,agents","--resume","audit","--mode","auto","--access","full-access","--mcp","fixture,resources","--max-steps","64","--timeout","75","-p","audit fixture","--json"],
                               cwd=workspace,env=env,capture_output=True,text=True,timeout=85)
@@ -193,6 +207,7 @@ def main(binary):
             print(result.stderr); print((home/"fixture-error").read_text() if (home/"fixture-error").exists() else "no fixture assertion"); raise SystemExit(1)
         report=json.loads(result.stdout)
         assert report["output"]=="all fixture tools returned",result.stdout
+        assert (home/"search-order").read_text().split()==["tavily","exa","tavily","exa","exa","tavily"]
         assert report["invalid_tool_calls"]==1, report
         assert {"write.txt", "new.txt", "nested folder/created.txt", "nested folder/moved.txt",
                 "transient.txt"}.issubset(report["files_edited"]), report["files_edited"]

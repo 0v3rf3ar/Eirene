@@ -201,7 +201,7 @@ impl<'a> Tools<'a> {
         if self.allowed("web") {
             specs.push(spec(
                 "web_search",
-                "Search the web using the configured Tavily account.",
+                "Search the web using the configured search providers.",
                 &["query"],
             ));
         }
