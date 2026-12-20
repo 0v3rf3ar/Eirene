@@ -15,6 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests
       - run: cargo test --locked --test doctor
       - run: cargo run --locked -- --version

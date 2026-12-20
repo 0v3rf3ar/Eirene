@@ -553,7 +553,7 @@ fn server_link(artifact: Option<Uuid>) -> io::Result<String> {
             Ipv4Addr::LOCALHOST
         };
         let listener = if let Some(port) = configured_port(&settings["port"])? {
-            TcpListener::bind((bind, port))?
+            crate::server_address::bind_service(bind, port, "Artifact")?
         } else {
             (0..128)
                 .find_map(|_| {
@@ -1360,27 +1360,12 @@ addEventListener('message', async event => {{
     )
 }
 
-pub fn open(url: &str) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let mut opener = std::process::Command::new("open");
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut opener = std::process::Command::new("xdg-open");
-    #[cfg(windows)]
-    let mut opener = {
-        let mut command = std::process::Command::new("rundll32.exe");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    };
-    let mut child = opener
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+fn open(url: &str) -> io::Result<()> {
+    crate::browser::open(url).map_err(|error| {
+        io::Error::other(format!(
+            "Browser launch failed ({error}). Open manually: {url}"
+        ))
+    })
 }
 
 fn portable(id: Uuid, revision: u64) -> io::Result<String> {

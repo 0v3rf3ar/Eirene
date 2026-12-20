@@ -42,26 +42,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-fn open_external(target: &std::ffi::OsStr) -> io::Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    spawn_link_opener(std::process::Command::new(opener).arg(target))
-}
-
-fn spawn_link_opener(command: &mut std::process::Command) -> io::Result<()> {
-    let mut child = command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
+use crate::browser::{open_external, spawn_link_opener};
 
 fn open_chat_link(target: &str, workspace: &std::path::Path) -> io::Result<()> {
     if crate::chat_markdown::external_link(target) {
@@ -5821,7 +5802,7 @@ impl Chat {
                         if let Some(remote) = &self.remote {
                             let url = remote.link.clone();
                             let result = match id.as_str() {
-                                "open" => crate::artifacts::open(&url),
+                                "open" => crate::browser::open(&url),
                                 "copy" => self.copy_text(&mut io::stdout(), url),
                                 _ => Ok(()),
                             };
@@ -6318,7 +6299,7 @@ impl Chat {
                         warning: false,
                     }))
                     .map_err(io::Error::other)?;
-                    let _ = open_external(url.as_ref());
+                    let _ = crate::browser::open(&url);
                     Ok(())
                 })
             })();
@@ -7176,7 +7157,7 @@ impl Chat {
                             ),
                             false,
                         );
-                        let _ = open_external(std::ffi::OsStr::new(url));
+                        let _ = crate::browser::open(url);
                         Ok(())
                     };
                     crate::mcp_oauth::login(&name, &definition, announce, || Ok(()))?;

@@ -4,7 +4,7 @@ use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslVersion};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -113,7 +113,7 @@ impl Remote {
             }
             _ => return Err(io::Error::other("Unknown remote-control address mode.")),
         };
-        let listener = TcpListener::bind((bind, port))?;
+        let listener = crate::server_address::bind_service(bind, port, "Remote control")?;
         listener.set_nonblocking(true)?;
         let service_port = listener.local_addr()?.port();
         let public_port = if mode == "proxy" {

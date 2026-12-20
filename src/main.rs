@@ -8,6 +8,7 @@ mod aside_markup;
 mod attachments;
 #[cfg(unix)]
 mod background;
+mod browser;
 #[cfg(unix)]
 mod bundled_skills;
 mod cancellation;

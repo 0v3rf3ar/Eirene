@@ -9,10 +9,6 @@ mod accounts;
 mod anthropic;
 mod catalog;
 pub(crate) mod chatgpt;
-#[cfg(not(target_env = "musl"))]
-pub(crate) mod copilot;
-#[cfg(target_env = "musl")]
-#[path = "copilot_unsupported.rs"]
 pub(crate) mod copilot;
 mod deepseek;
 mod gemini;

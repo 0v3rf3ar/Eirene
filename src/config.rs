@@ -875,8 +875,6 @@ fn section_setting<'a>(data: &'a mut Value, section: &str, key: &str) -> io::Res
 
 pub(crate) const PROVIDERS: &[(&str, &str)] = &[
     ("chatgpt-plan", "ChatGPT"),
-    // Static musl builds exclude the Copilot SDK (dynamic OpenSSL 3 only).
-    #[cfg(not(target_env = "musl"))]
     ("copilot", "GitHub Copilot"),
     ("chatgpt", "OpenAI (API)"),
     ("xai", "xAI (Grok)"),

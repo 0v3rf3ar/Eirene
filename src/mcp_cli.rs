@@ -953,7 +953,7 @@ fn login(args: &[String]) -> Cli<u8> {
     let announce = |url: &str| {
         println!("Open this URL to sign in:\n{url}");
         if !no_browser {
-            let _ = open_browser(url);
+            let _ = crate::browser::open(url);
         }
         Ok(())
     };
@@ -985,26 +985,6 @@ fn logout(args: &[String]) -> Cli<u8> {
     crate::mcp_oauth::forget(name).map_err(|error| error.to_string())?;
     println!("Signed out of \"{name}\". Run `eirene mcp login {name}` to authenticate again.");
     Ok(0)
-}
-
-/// Best-effort browser launch for the OAuth sign-in; the URL is printed too,
-/// so nothing is lost when no browser exists.
-fn open_browser(url: &str) -> io::Result<()> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    let mut child = std::process::Command::new(opener)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
 }
 
 const MCP_HELP: &str = "Usage: eirene mcp [options] [command]

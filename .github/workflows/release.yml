@@ -1,18 +1,10 @@
 name: release
-
-# Builds one archive per supported platform and attaches it to the release for
-# the pushed tag. Tags must look like v0.0.0 and match the Cargo.toml version
-# (e.g. v0.1.0). Archives are produced by scripts/package-rust.py, so they use
-# the exact layout install.sh / install.ps1 expect. The installer scripts are
-# deliberately not attached to the release; SHA256SUMS covers the archives.
 on:
   push:
-    tags:
-      - "v*"
+    tags: ['v*']
 
 permissions:
   contents: read
-  actions: write
 
 env:
   CARGO_TERM_COLOR: always
@@ -21,213 +13,96 @@ jobs:
   build:
     name: ${{ matrix.asset }}
     runs-on: ${{ matrix.runs-on }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Windows: MSVC builds; OpenSSL is not part of the Windows build.
           - asset: Windows-amd64
             target: x86_64-pc-windows-msvc
             runs-on: windows-latest
             python: python
-            archive: zip
           - asset: Windows-arm64
             target: aarch64-pc-windows-msvc
             runs-on: windows-latest
             python: python
-            archive: zip
-
-          - asset: MacOS-intel
-            target: x86_64-apple-darwin
-            runs-on: macos-15-intel
-            python: python3
-            archive: tar.gz
-            openssl-config: darwin64-x86_64-cc
-            openssl-cc: clang
           - asset: MacOS-silicon
             target: aarch64-apple-darwin
             runs-on: macos-latest
             python: python3
-            archive: tar.gz
-            openssl-config: darwin64-arm64-cc
-            openssl-cc: clang
-
-          # Linux glibc: arm64 is cross-compiled with the Debian cross
-          # toolchain; rustc picks aarch64-linux-gnu-gcc as its linker.
           - asset: Linux-amd64
             target: x86_64-unknown-linux-gnu
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
             python: python3
-            archive: tar.gz
-            apt: libssl-dev
-            openssl-config: linux-x86_64
-            openssl-cc: gcc
           - asset: Linux-arm64
             target: aarch64-unknown-linux-gnu
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04-arm
             python: python3
-            archive: tar.gz
-            apt: gcc-aarch64-linux-gnu libc6-dev-arm64-cross libssl-dev
-            openssl-config: linux-aarch64
-            openssl-cc: aarch64-linux-gnu-gcc
-            openssl-ar: aarch64-linux-gnu-ar
-            openssl-ranlib: aarch64-linux-gnu-ranlib
 
-          # Linux musl: fully static binaries. No apt package provides a musl
-          # cross toolchain, so the arm64 musl build runs natively on an ARM64
-          # runner. The CC_<target> settings steer the cargo `cc` crate (used
-          # by C dependencies such as zstd-sys) at musl-gcc.
           - asset: Linux-musl-amd64
             target: x86_64-unknown-linux-musl
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
             python: python3
-            archive: tar.gz
-            apt: musl-tools
-            openssl-config: linux-x86_64
-            openssl-cc: musl-gcc
-            cc: CC_x86_64_unknown_linux_musl=musl-gcc
           - asset: Linux-musl-arm64
             target: aarch64-unknown-linux-musl
-            runs-on: ubuntu-26.04-arm
+            runs-on: ubuntu-24.04-arm
             python: python3
-            archive: tar.gz
-            apt: musl-tools
-            openssl-config: linux-aarch64
-            openssl-cc: musl-gcc
-            cc: CC_aarch64_unknown_linux_musl=musl-gcc
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
+      - uses: actions/checkout@v7
       - name: Validate tag against the Cargo version
         shell: bash
         run: |
-          case "$GITHUB_REF_NAME" in
-            v[0-9]*) ;;
-            *)
-              echo "::error::tag '$GITHUB_REF_NAME' must look like v0.0.0"
-              exit 1
-              ;;
-          esac
-          version="${GITHUB_REF_NAME#v}"
-          crate="$(${{ matrix.python }} -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-          if [ "$version" != "$crate" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} (version ${version}) does not match the Cargo.toml version ${crate}"
+          version="$(${{ matrix.python }} -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::expected tag v$version"
             exit 1
           fi
-          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
+        if: ${{ !endsWith(matrix.target, '-musl') }}
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install cross toolchains
-        if: runner.os == 'Linux'
-        shell: bash
+      # Native Linux builds use shared OpenSSL 3 as required by Copilot.
+      - name: Install OpenSSL headers
+        if: endsWith(matrix.target, '-gnu')
         run: |
-          packages="${{ matrix.apt }}"
-          if [ -n "$packages" ]; then
-            sudo apt-get update
-            sudo apt-get install -y $packages
-          fi
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev
 
-      - name: Select the musl C compiler for cargo build scripts
-        if: runner.os == 'Linux'
-        shell: bash
+      - name: Link Homebrew OpenSSL statically
+        if: runner.os == 'macOS'
         run: |
-          setting="${{ matrix.cc }}"
-          if [ -n "$setting" ]; then
-            echo "$setting" >> "$GITHUB_ENV"
-          fi
+          test "$(uname -m)" = arm64
+          echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+          echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
 
-      # OpenSSL policy. The Copilot provider's SDK (copilot-sdk) requires
-      # dynamic OpenSSL 3 on Linux and rejects static or vendored builds:
-      # - macOS and Linux musl keep static OpenSSL. The musl builds exclude
-      #   the Copilot provider (feature-gated), so only eirene's own OpenSSL
-      #   dependency is affected and released binaries stay self-contained.
-      # - Linux glibc uses the runner's system OpenSSL 3 (ubuntu-latest ships
-      #   OpenSSL 3.x); released glibc binaries then depend on the system
-      #   libssl.so.3/libcrypto.so.3, which the Copilot runtime needs anyway.
-      # - The aarch64 gnu cross build supplies a shared aarch64 OpenSSL 3
-      #   through target-specific environment variables; the build host keeps
-      #   using the runner's system OpenSSL.
-      - name: Build OpenSSL (static, macOS and musl)
-        if: runner.os == 'macOS' || contains(matrix.target, 'musl')
-        shell: bash
-        env:
-          OPENSSL_VERSION: 3.6.3
-          OPENSSL_CONFIG: ${{ matrix.openssl-config }}
-          OPENSSL_CC: ${{ matrix.openssl-cc }}
-          OPENSSL_AR: ${{ matrix.openssl-ar }}
-          OPENSSL_RANLIB: ${{ matrix.openssl-ranlib }}
-          RUST_TARGET: ${{ matrix.target }}
+      - name: Build and test on native Alpine
+        if: endsWith(matrix.target, '-musl')
         run: |
-          set -euo pipefail
-          curl -fsSL -o "$RUNNER_TEMP/openssl.tar.gz" \
-            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
-          tar -xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}"
-          jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-          config_args=(
-            "$OPENSSL_CONFIG"
-            no-shared no-module no-tests no-comp no-zlib no-zlib-dynamic
-            no-ssl3 no-md2 no-rc5 no-weak-ssl-ciphers no-camellia no-idea no-seed
-          )
-          case "$RUST_TARGET" in
-            *musl*) config_args+=(no-engine no-async -DOPENSSL_NO_SECURE_MEMORY) ;;
-          esac
-          tool_args=(CC="$OPENSSL_CC")
-          if [ -n "$OPENSSL_AR" ]; then tool_args+=(AR="$OPENSSL_AR"); fi
-          if [ -n "$OPENSSL_RANLIB" ]; then tool_args+=(RANLIB="$OPENSSL_RANLIB"); fi
-          env "${tool_args[@]}" perl ./Configure "${config_args[@]}" \
-            --prefix=/usr/local --libdir=lib --openssldir=/usr/local/ssl
-          make depend
-          make build_libs -j"$jobs"
-          make install_dev DESTDIR="$RUNNER_TEMP/openssl-prefix"
-          rm -rf "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}" "$RUNNER_TEMP/openssl.tar.gz"
-          {
-            echo "OPENSSL_DIR=$RUNNER_TEMP/openssl-prefix/usr/local"
-            echo "OPENSSL_STATIC=1"
-          } >> "$GITHUB_ENV"
-
-      - name: Build OpenSSL (shared, aarch64 gnu cross)
-        if: contains(matrix.target, 'aarch64-unknown-linux-gnu')
-        shell: bash
-        env:
-          OPENSSL_VERSION: 3.6.3
-          OPENSSL_CONFIG: ${{ matrix.openssl-config }}
-          OPENSSL_CC: ${{ matrix.openssl-cc }}
-          OPENSSL_AR: ${{ matrix.openssl-ar }}
-          OPENSSL_RANLIB: ${{ matrix.openssl-ranlib }}
-        run: |
-          set -euo pipefail
-          curl -fsSL -o "$RUNNER_TEMP/openssl.tar.gz" \
-            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz"
-          tar -xzf "$RUNNER_TEMP/openssl.tar.gz" -C "$RUNNER_TEMP"
-          cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}"
-          jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu)"
-          tool_args=(CC="$OPENSSL_CC")
-          if [ -n "$OPENSSL_AR" ]; then tool_args+=(AR="$OPENSSL_AR"); fi
-          if [ -n "$OPENSSL_RANLIB" ]; then tool_args+=(RANLIB="$OPENSSL_RANLIB"); fi
-          env "${tool_args[@]}" perl ./Configure "$OPENSSL_CONFIG" \
-            shared no-module no-tests no-comp no-zlib no-zlib-dynamic \
-            no-ssl3 no-md2 no-rc5 no-weak-ssl-ciphers no-camellia no-idea no-seed \
-            --prefix=/usr/local --libdir=lib --openssldir=/usr/local/ssl
-          make depend
-          make build_libs -j"$jobs"
-          make install_dev DESTDIR="$RUNNER_TEMP/openssl-prefix"
-          rm -rf "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}" "$RUNNER_TEMP/openssl.tar.gz"
-          {
-            echo "OPENSSL_DIR_AARCH64_UNKNOWN_LINUX_GNU=$RUNNER_TEMP/openssl-prefix/usr/local"
-            echo "OPENSSL_STATIC_AARCH64_UNKNOWN_LINUX_GNU=0"
-            echo "OPENSSL_NO_VENDOR_AARCH64_UNKNOWN_LINUX_GNU=1"
-          } >> "$GITHUB_ENV"
+          docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project \
+            -e TARGET="${{ matrix.target }}" -e OPENSSL_STATIC=0 -e OPENSSL_NO_VENDOR=1 \
+            -e RUSTFLAGS="-C target-feature=-crt-static" alpine:3.25 sh -ec '
+              apk add --no-cache cargo build-base pkgconf openssl-dev ca-certificates
+              test "$(uname -m)" = "${TARGET%%-*}"
+              cargo build --locked --release --target-dir "target/$TARGET"
+              cargo test --locked --release --target-dir "target/$TARGET" --bin eirene \
+                runtime_starts_and_reports_its_protocol -- --ignored
+              binary="target/$TARGET/release/eirene"
+              readelf -d "$binary" | grep -F "[libssl.so.3]"
+              readelf -d "$binary" | grep -F "[libcrypto.so.3]"
+            '
+          docker run --rm -v "$GITHUB_WORKSPACE:/project:ro" -w /project \
+            -e TARGET="${{ matrix.target }}" alpine:3.25 sh -ec '
+              apk add --no-cache bash
+              bash install.sh --install-dependencies
+              "target/$TARGET/release/eirene" --version
+            '
 
       - name: Build
-        shell: bash
+        if: ${{ !endsWith(matrix.target, '-musl') }}
         run: cargo build --release --locked --target "${{ matrix.target }}"
 
       - name: Package the archive
@@ -238,17 +113,14 @@ jobs:
             binary="$binary.exe"
           fi
           ${{ matrix.python }} scripts/package-rust.py "$binary" \
-            --target "${{ matrix.asset }}" \
-            --version "$VERSION" \
-            --output release
+            --target "${{ matrix.asset }}" --version "$VERSION" --output release
 
-      - name: Upload archive
-        uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7
         with:
           name: eirene-${{ matrix.asset }}
           path: |
-            release/
-            !release/*.sha256
+            release/eirene-${{ matrix.asset }}-*.zip
+            release/eirene-${{ matrix.asset }}-*.tar.gz
           if-no-files-found: error
 
   publish:
@@ -258,13 +130,13 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: write
-      actions: write
+      actions: read
     concurrency:
       group: publish-release-${{ github.ref }}
       cancel-in-progress: false
     steps:
-      - name: Download archives
-        uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
         with:
           pattern: eirene-*
           merge-multiple: true
@@ -274,28 +146,23 @@ jobs:
         shell: bash
         run: |
           version="${GITHUB_REF_NAME#v}"
+          cp install.sh install.ps1 dist/
           assets=(
+            install.sh install.ps1
             "eirene-Windows-amd64-${version}.zip"
             "eirene-Windows-arm64-${version}.zip"
-            "eirene-MacOS-intel-${version}.tar.gz"
             "eirene-MacOS-silicon-${version}.tar.gz"
             "eirene-Linux-amd64-${version}.tar.gz"
             "eirene-Linux-arm64-${version}.tar.gz"
             "eirene-Linux-musl-amd64-${version}.tar.gz"
             "eirene-Linux-musl-arm64-${version}.tar.gz"
           )
-          status=0
           for asset in "${assets[@]}"; do
             if [ ! -s "dist/${asset}" ]; then
               echo "::error::missing or empty release asset: ${asset}"
-              status=1
+              exit 1
             fi
           done
-          if [ "$status" -ne 0 ]; then
-            exit 1
-          fi
-          # Standard sha256sum format (64 hex digits, two spaces, asset name):
-          # exactly what install.sh's awk filter and install.ps1's regex expect.
           (cd dist && sha256sum "${assets[@]}" > SHA256SUMS)
 
       - name: Attach archives to the release

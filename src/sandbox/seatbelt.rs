@@ -55,7 +55,9 @@ pub(super) fn profile(
     if let Some(grants) = grants {
         // Helpers need their runtime and explicitly granted files, not
         // access to every user document readable by the host shell.
-        policy.push_str("(deny file-read-data)\n");
+        // Restrict filesystem paths, not anonymous runtime objects (including
+        // inherited pipes). dyld also reads shared caches outside /System.
+        policy.push_str("(deny file-read-data (subpath \"/\"))\n");
         for root in [
             "/System",
             "/usr",
@@ -64,6 +66,8 @@ pub(super) fn profile(
             "/Library",
             "/opt/homebrew",
             "/private/etc",
+            "/private/var/db/dyld",
+            "/private/preboot/Cryptexes/OS/System/Library/dyld",
             "/dev",
         ] {
             rule(&mut policy, "allow file-read-data", Path::new(root))?;
@@ -147,7 +151,9 @@ mod tests {
             )
         };
         assert!(helper(std::slice::from_ref(&data)).is_err());
-        assert!(helper(std::slice::from_ref(&secret))?.contains("(deny file-read-data)"));
+        let restricted = helper(std::slice::from_ref(&secret))?;
+        assert!(restricted.contains("(deny file-read-data (subpath \"/\"))"));
+        assert!(!restricted.contains("(allow file-read-data (subpath \"/private\"))"));
         fs::remove_dir_all(root)
     }
 

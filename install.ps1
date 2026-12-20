@@ -121,7 +121,7 @@ if ($onWindows) {
     switch ($osName) {
         'Linux' {
             $libc = ''
-            if (Get-ChildItem -Path '/lib/ld-musl-*.so.1', '/usr/lib/ld-musl-*.so.1' -ErrorAction SilentlyContinue) {
+            if ((Test-Path /etc/alpine-release) -or ((Get-Command ldd -ErrorAction SilentlyContinue) -and ((& ldd --version 2>&1 | Out-String) -match 'musl'))) {
                 $libc = 'musl-'
             }
             switch ($cpu) {
@@ -134,7 +134,7 @@ if ($onWindows) {
             if ($cpu -in 'arm64', 'aarch64' -or (& sysctl -n hw.optional.arm64 2>$null) -eq '1') {
                 $target = 'MacOS-silicon'
             } elseif ($cpu -eq 'x86_64') {
-                $target = 'MacOS-intel'
+                throw 'macOS releases require Apple Silicon.'
             } else {
                 throw "Unsupported macOS architecture: $cpu"
             }
@@ -148,6 +148,21 @@ if ($onWindows) {
 }
 if ($InstallDir.IndexOfAny(@([char]10, [char]13, [IO.Path]::PathSeparator)) -ge 0) {
     throw 'Install directory must not contain newlines or the PATH separator.'
+}
+
+function Get-ShellInstaller {
+    $shellInstaller = Join-Path $temporary 'install.sh'
+    if (-not (Test-Path -LiteralPath $shellInstaller)) {
+        Get-ReleaseFile "$base/install.sh" $shellInstaller | Out-Host
+    }
+    $installerPattern = '^([0-9a-fA-F]{64})  install\.sh$'
+    $installerHashes = @(foreach ($line in (Get-Content -LiteralPath $checksums)) {
+        if ($line -match $installerPattern) { $Matches[1] }
+    })
+    if ($installerHashes.Count -ne 1 -or (Get-FileHash -LiteralPath $shellInstaller -Algorithm SHA256).Hash -ne $installerHashes[0]) {
+        throw 'Shell installer checksum mismatch.'
+    }
+    return $shellInstaller
 }
 
 function Open-ReleaseDownload([string]$Uri) {
@@ -313,6 +328,15 @@ function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgre
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hashes[0]) {
         throw 'Checksum mismatch; existing installation was not changed.'
     }
+    if (-not $onWindows -and $osName -eq 'Linux' -and
+        (Select-String -LiteralPath $checksums -Pattern '^[0-9a-fA-F]{64}  install\.sh$' -Quiet)) {
+        $phase = 'checking Linux dependencies'
+        $helper = Get-ShellInstaller
+        if ([IO.File]::ReadAllText($helper).Contains('--install-dependencies')) {
+            & bash $helper --install-dependencies
+            if ($LASTEXITCODE -ne 0) { throw 'Linux dependency installation failed.' }
+        }
+    }
     $phase = 'extracting the release archive'
     if ($onWindows) {
         Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $temporary 'unpacked')
@@ -399,15 +423,7 @@ function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgre
                 }
                 if (Get-Command bash -ErrorAction SilentlyContinue) {
                     $phase = 'configuring installed Unix shells'
-                    $shellInstaller = Join-Path $temporary 'install.sh'
-                    Get-ReleaseFile "$base/install.sh" $shellInstaller
-                    $installerPattern = '^([0-9a-fA-F]{64})  install\.sh$'
-                    $installerHashes = @(foreach ($line in (Get-Content -LiteralPath $checksums)) {
-                        if ($line -match $installerPattern) { $Matches[1] }
-                    })
-                    if ($installerHashes.Count -ne 1 -or (Get-FileHash -LiteralPath $shellInstaller -Algorithm SHA256).Hash -ne $installerHashes[0]) {
-                        throw 'Shell installer checksum mismatch.'
-                    }
+                    $shellInstaller = Get-ShellInstaller
                     if (-not ([IO.File]::ReadAllText($shellInstaller).Contains('--configure-shells'))) {
                         throw 'This release predates automatic Unix shell setup. Use install.sh directly or configure other shells manually.'
                     }

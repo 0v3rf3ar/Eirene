@@ -85,11 +85,10 @@ fn target() -> io::Result<(&'static str, &'static str)> {
         ("windows", "x86_64") => Ok(("Windows-amd64", "zip")),
         ("windows", "aarch64") => Ok(("Windows-arm64", "zip")),
         ("macos", "aarch64") => Ok(("MacOS-silicon", "tar.gz")),
-        ("macos", "x86_64") => Ok(("MacOS-intel", "tar.gz")),
         ("linux", "x86_64") if cfg!(target_env = "musl") => Ok(("Linux-musl-amd64", "tar.gz")),
+        ("linux", "x86_64") if cfg!(target_env = "gnu") => Ok(("Linux-amd64", "tar.gz")),
         ("linux", "aarch64") if cfg!(target_env = "musl") => Ok(("Linux-musl-arm64", "tar.gz")),
-        ("linux", "x86_64") => Ok(("Linux-amd64", "tar.gz")),
-        ("linux", "aarch64") => Ok(("Linux-arm64", "tar.gz")),
+        ("linux", "aarch64") if cfg!(target_env = "gnu") => Ok(("Linux-arm64", "tar.gz")),
         _ => Err(io::Error::other("no release archive for this platform")),
     }
 }

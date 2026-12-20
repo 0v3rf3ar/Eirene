@@ -18,7 +18,6 @@ TARGETS = (
     "Linux-musl-amd64",
     "Linux-musl-arm64",
     "MacOS-silicon",
-    "MacOS-intel",
     "Windows-amd64",
     "Windows-arm64",
 )
@@ -81,7 +80,7 @@ def manifest(output: Path, version: str) -> Path:
 
 
 def linux_loader_matches(source, header: bytes, target: str) -> bool:
-    """Check PT_INTERP when present. Static ELF headers do not identify their libc."""
+    """Require a dynamic loader matching the release libc."""
     table, = struct.unpack_from("<Q", header, 32)
     entry_size, count = struct.unpack_from("<HH", header, 54)
     size = source.seek(0, 2)
@@ -105,9 +104,10 @@ def linux_loader_matches(source, header: bytes, target: str) -> bool:
             return False
         loader = raw[:-1].rsplit(b"/", 1)[-1]
         if "-musl-" in target:
-            return loader.startswith(b"ld-musl-")
+            arch = b"aarch64" if target.endswith("arm64") else b"x86_64"
+            return loader == b"ld-musl-" + arch + b".so.1"
         return loader.startswith((b"ld-linux-", b"ld-linux."))
-    return True
+    return False
 
 
 def matches_target(binary: Path, target: str) -> bool:
@@ -124,9 +124,9 @@ def executable_matches(source, target: str) -> bool:
         kind, actual = struct.unpack_from("<HH", header, 16)
         return (header[:7] == b"\x7fELF\x02\x01\x01" and kind in (2, 3) and actual == machine
                 and linux_loader_matches(source, header, target))
-    if target.startswith("MacOS-"):
+    if target == "MacOS-silicon":
         magic, cpu, _, kind = struct.unpack_from("<IIII", header)
-        return magic == 0xFEEDFACF and cpu == (0x0100000C if target == "MacOS-silicon" else 0x01000007) and kind == 2
+        return magic == 0xFEEDFACF and cpu == 0x0100000C and kind == 2
     if target.startswith("Windows-") and header.startswith(b"MZ"):
         offset, = struct.unpack_from("<I", header, 60)
         if offset < 64:

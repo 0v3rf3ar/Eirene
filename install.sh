@@ -12,10 +12,12 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 set -Eeuo pipefail
 
+dependencies_only=0
 path_only=0
 edge=0
 for argument in "$@"; do
   case "$argument" in
+  --install-dependencies) dependencies_only=1 ;;
   --configure-shells) path_only=1 ;;
   edge | --edge) edge=1 ;;
   *)
@@ -152,6 +154,100 @@ require_tool() {
   hint=$(package_install_hint "${2:-$1}")
   fail "$1 is required${hint:+; install it with: $hint}"
 }
+# Linux runtime dependencies. Keep this mode independent of the release
+# downloader so it also works on minimal systems and for source builds.
+linux_library() {
+  local dir
+  for dir in /usr/lib /lib /usr/lib64 /lib64 "/usr/lib/$multiarch" "/lib/$multiarch"; do
+    [[ -r "$dir/$1" ]] && return 0
+  done
+  return 1
+}
+
+missing_linux_dependencies() {
+  missing=()
+  linux_library libgcc_s.so.1 || missing+=("$gcc")
+  linux_library libstdc++.so.6 || missing+=("$cpp")
+  if [[ "$ssl" == "$crypto" ]]; then
+    if ! linux_library libssl.so.3 || ! linux_library libcrypto.so.3; then missing+=("$ssl"); fi
+  else
+    linux_library libssl.so.3 || missing+=("$ssl")
+    linux_library libcrypto.so.3 || missing+=("$crypto")
+  fi
+  if [[ ! -s /etc/ssl/certs/ca-certificates.crt && ! -s /etc/pki/tls/certs/ca-bundle.crt &&
+        ! -s /etc/ssl/ca-bundle.pem && ! -s /etc/ssl/cert.pem ]]; then
+    missing+=(ca-certificates)
+  fi
+  command -v bwrap >/dev/null || missing+=(bubblewrap)
+  command -v xdg-open >/dev/null || missing+=(xdg-utils)
+  return 0
+}
+
+install_linux_dependencies() {
+  local ID='' ID_LIKE='' family release=/etc/os-release
+  local multiarch gcc=libgcc cpp=libstdc++ ssl=libssl3 crypto=libcrypto3
+  local -a manager=() elevate=() missing=()
+  multiarch="$(uname -m)-linux-gnu"
+  missing_linux_dependencies
+  if (( ! ${#missing[@]} )); then return 0; fi
+  crypto=''
+  [[ -r "$release" ]] || release=/usr/lib/os-release
+  # shellcheck disable=SC1090
+  if [[ -r "$release" ]]; then . "$release"; fi
+  for family in $ID $ID_LIKE; do
+    case "$family" in
+      alpine) manager=(apk add --no-cache); crypto=libcrypto3 ;;
+      debian|ubuntu)
+        manager=(apt-get install -y --no-install-recommends)
+        gcc=libgcc-s1 cpp=libstdc++6
+        ;;
+      fedora|rhel|centos|rocky|almalinux|amzn)
+        manager=(dnf install -y)
+        if ! command -v dnf >/dev/null; then manager=(yum install -y); fi
+        ssl=openssl-libs ;;
+      arch|manjaro) manager=(pacman -S --needed --noconfirm); ssl=openssl
+        if pacman -Si openssl-3 >/dev/null 2>&1; then ssl=openssl-3; fi ;;
+      suse|opensuse*|sles) manager=(zypper --non-interactive install); gcc=libgcc_s1 cpp=libstdc++6 ;;
+      void) manager=(xbps-install -y); crypto=libcrypto3 ;;
+      *) continue ;;
+    esac
+    break
+  done
+  crypto=${crypto:-$ssl}
+  missing_linux_dependencies
+  if (( ! ${#missing[@]} )); then return 0; fi
+  (( ${#manager[@]} )) || fail "Unknown Linux distribution ${ID:-unknown}. Install these dependencies manually: ${missing[*]}"
+  command -v "${manager[0]}" >/dev/null || fail "Missing package manager ${manager[0]}. Install: ${missing[*]}"
+  if (( EUID != 0 )); then
+    if command -v sudo >/dev/null; then elevate=(sudo)
+    elif command -v doas >/dev/null; then elevate=(doas)
+    else fail "Run as root: ${manager[*]} ${missing[*]}"; fi
+  fi
+  step="installing Linux dependencies on $ID"
+  # Minimal Debian images often ship without any package indexes.
+  if [[ ${manager[0]} == apt-get ]]; then
+    if ! compgen -G '/var/lib/apt/lists/*_Packages*' >/dev/null; then
+      "${elevate[@]}" apt-get update </dev/null || fail 'Could not refresh APT package indexes.'
+    fi
+    if apt-cache show libssl3t64 2>/dev/null | grep '^Package: libssl3t64$' >/dev/null; then
+      ssl=libssl3t64 crypto=libssl3t64
+      missing_linux_dependencies
+    fi
+  fi
+  printf 'Installing missing packages on %s: %s\n' "$ID" "${missing[*]}"
+  "${elevate[@]}" "${manager[@]}" "${missing[@]}" </dev/null ||
+    fail "Package installation failed. Check repositories and permissions, then retry: ${manager[*]} ${missing[*]}"
+  missing_linux_dependencies
+  (( ! ${#missing[@]} )) || fail "Still missing after installation: ${missing[*]}"
+}
+
+if [[ "$dependencies_only" == 1 ]]; then
+  [[ "$(uname -s)" == Linux ]] || fail '--install-dependencies requires Linux'
+  install_linux_dependencies
+  done_step 'Linux dependencies ready'
+  exit 0
+fi
+
 for tool in curl uname mktemp awk cat rm; do
   require_tool "$tool"
 done
@@ -163,11 +259,11 @@ for tool in tar grep cp chmod mv mkdir sleep ps wc; do
 done
 case "$os_name" in
 Linux)
-  # Alpine and other musl systems cannot run the glibc build.
   libc=''
-  for loader in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
-    [[ -e "$loader" ]] && libc=musl-
-  done
+  if [[ -f /etc/alpine-release ]] || { ! getconf GNU_LIBC_VERSION >/dev/null 2>&1 &&
+      [[ "$(ldd --version 2>&1 || true)" == *musl* ]]; }; then
+    libc=musl-
+  fi
   case "$cpu" in
   x86_64 | amd64) target=Linux-${libc}amd64 ;;
   aarch64 | arm64) target=Linux-${libc}arm64 ;;
@@ -179,7 +275,7 @@ Darwin)
   if [[ "$cpu" == arm64 || "$cpu" == aarch64 || "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then
     target=MacOS-silicon
   elif [[ "$cpu" == x86_64 ]]; then
-    target=MacOS-intel
+    fail 'macOS releases require Apple Silicon.'
   else
     fail "unsupported macOS architecture: $cpu"
   fi
@@ -469,7 +565,8 @@ if [[ "$path_only" == 0 ]]; then
   else
     printf 'eirene installer\n'
   fi
-  done_step "${os_name/Darwin/macOS} · $cpu${libc:+ · musl}"
+  done_step "${os_name/Darwin/macOS} · $cpu"
+  if [[ "$os_name" == Linux ]]; then install_linux_dependencies; fi
 
   begin 'Finding the release'
   if [[ "$version" == edge ]]; then
@@ -537,7 +634,7 @@ if [[ "$path_only" == 0 ]]; then
   step='checking the executable; check OS compatibility and whether the install directory allows execution'
   "$staged" --version >"$temporary/version.txt" 2>&1 || {
     cat "$temporary/version.txt" >&2
-    [[ -z "${libc:-}" ]] || warn 'on Alpine this usually means missing runtime libraries; try: apk add libgcc libstdc++'
+    [[ "$os_name" != Linux ]] || warn 'Check the Linux runtime libraries and OpenSSL 3.'
     fail 'downloaded executable could not run; existing installation was not changed'
   }
   "$staged" --help >"$temporary/help.txt" 2>&1 || fail 'downloaded executable failed --help'

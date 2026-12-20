@@ -107,12 +107,6 @@ fn start_client() -> io::Result<copilot_sdk::Client> {
     }
     let options = copilot_sdk::ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
         .with_observability(|group| group.with_disable_client_telemetry(true));
-    // Static-CRT musl binaries cannot dlopen the in-process runtime library;
-    // run the bundled runtime as a managed child process instead.
-    #[cfg(target_env = "musl")]
-    let options = options.with_runtime(copilot_sdk::RuntimeConnection::for_spawned_stdio(
-        Default::default(),
-    ));
     host()
         .block_on(copilot_sdk::Client::start(options))
         .map_err(sdk_error)
@@ -445,7 +439,7 @@ async fn device_flow(client: &copilot_sdk::Client, expected: Option<&str>) -> io
                 println!("{}", step.url);
                 if !opened {
                     opened = true;
-                    let _ = crate::artifacts::open(&step.url);
+                    let _ = crate::browser::open(&step.url);
                 }
             }
             AccountAuthenticateStep::DeviceCode(step) => {
@@ -455,7 +449,7 @@ async fn device_flow(client: &copilot_sdk::Client, expected: Option<&str>) -> io
                 );
                 if !opened {
                     opened = true;
-                    let _ = crate::artifacts::open(&step.verification_uri);
+                    let _ = crate::browser::open(&step.verification_uri);
                 }
                 interval = Duration::from_secs(step.interval.max(1) as u64);
                 let expires =

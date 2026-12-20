@@ -30,6 +30,17 @@ Linux and macOS (Bash):
 bash <(curl -fsSL https://raw.githubusercontent.com/0v3rf3ar/eirene/master/install.sh)
 ```
 
+On Linux, the installer checks for OpenSSL 3, the GCC and C++ runtime libraries,
+CA certificates, Bubblewrap and `xdg-open`. It installs missing dependencies
+with the distribution’s package manager, using `sudo` or `doas` when needed.
+It leaves kernel and sandbox settings unchanged.
+
+Linux releases cover x86-64 and ARM64 with either glibc or musl. Alpine uses
+the native musl archive with shared OpenSSL 3 and the bundled Copilot runtime.
+No glibc compatibility layer is required. On a minimal Alpine installation,
+run `apk add bash curl` as root before using the Bash installer.
+For runtime packages alone, run `bash install.sh --install-dependencies`.
+
 Windows (PowerShell):
 
 ```powershell

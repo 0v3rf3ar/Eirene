@@ -251,6 +251,7 @@ pub fn run(
                     if let Some(previous) = previous {
                         chatgpt_auth::login(previous.as_deref(), &cancel, |url| {
                             println!("Open this URL in your browser to connect ChatGPT:\n{url}");
+                            let _ = crate::browser::open(&url);
                             Ok(())
                         })?;
                     }

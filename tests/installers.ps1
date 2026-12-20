@@ -10,7 +10,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not read release version.' }
 $label = @{
     'linux-amd64' = 'Linux-amd64'; 'linux-arm64' = 'Linux-arm64'
     'linux-musl-amd64' = 'Linux-musl-amd64'; 'linux-musl-arm64' = 'Linux-musl-arm64'
-    'macos-silicon' = 'MacOS-silicon'; 'macos-intel' = 'MacOS-intel'
+    'macos-silicon' = 'MacOS-silicon'
     'windows-amd64' = 'Windows-amd64'; 'windows-arm64' = 'Windows-arm64'
 }[$Target]
 if (-not $label) { throw "Unknown release target: $Target" }

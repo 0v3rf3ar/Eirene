@@ -20,9 +20,7 @@ zstd = { version = "0.13", default-features = false }
 # GitHub Copilot provider: the SDK hosts the Copilot runtime in-process, so
 # no GitHub Copilot CLI installation is required. Its build script downloads
 # and caches the platform runtime archive once per toolchain/target. The SDK
-# requires dynamic OpenSSL 3 on Linux, which fully static musl binaries
-# cannot use, so musl builds exclude the provider (src/providers/copilot_unsupported.rs).
-[target.'cfg(not(target_env = "musl"))'.dependencies]
+# requires shared OpenSSL 3 and a dynamic C runtime on Linux, including musl.
 copilot-sdk = "2.0"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
@@ -39,4 +37,4 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 openssl = "0.10.82"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
