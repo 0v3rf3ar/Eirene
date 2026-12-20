@@ -229,7 +229,12 @@ fn windows_writeback() {
             "/d",
             "/s",
             "/c",
-            "echo written>result.txt && echo changed>original.txt && del remove.txt && mkdir empty",
+            concat!(
+                "echo create result.txt && echo written>result.txt",
+                " && echo overwrite original.txt && echo changed>original.txt",
+                " && echo delete remove.txt && del remove.txt",
+                " && echo create empty directory && mkdir empty",
+            ),
         ])
         .output()
         .unwrap();

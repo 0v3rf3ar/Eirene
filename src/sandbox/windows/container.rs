@@ -121,10 +121,13 @@ impl Profile {
             .arg("/grant")
             .arg(format!("*{sid}:{inherit}{perms}"));
         if write {
+            // The snapshot already contains files. Label existing entries as
+            // well as setting inheritance for files the child creates.
             let label = Command::new(&exe)
                 .arg(path)
                 .arg("/setintegritylevel")
                 .arg(format!("{inherit}L"))
+                .args(["/T", "/Q"])
                 .output()?;
             if !label.status.success() {
                 return Err(io::Error::other(format!(
