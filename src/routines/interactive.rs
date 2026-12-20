@@ -450,6 +450,7 @@ impl<'a> InteractiveTools<'a> {
                     _ => false,
                 });
         let mut reviewed = None;
+        let mut edit_review = None;
         if needs_approval {
             let Some(approve) = ui.approve else {
                 return Ok(failure("This action requires interactive approval."));
@@ -465,22 +466,37 @@ impl<'a> InteractiveTools<'a> {
             } else {
                 approval_title(&display_name, &label)
             });
-            if name == "apply_patch" {
-                let diff = match native_tools::preview_patch(
-                    &self.workspace,
-                    args["patch"].as_str().unwrap_or_default(),
-                    self.deadline(),
-                    cancel,
-                ) {
-                    Ok(diff) => diff,
-                    Err(err) => return Ok(failure(&err.to_string())),
+            if edit {
+                let changes = if name == "apply_patch" {
+                    let diff = match native_tools::preview_patch(
+                        &self.workspace,
+                        args["patch"].as_str().unwrap_or_default(),
+                        self.deadline(),
+                        cancel,
+                    ) {
+                        Ok(diff) => diff,
+                        Err(err) => return Ok(failure(&err.to_string())),
+                    };
+                    // Execute the same unified hunks that were displayed for review.
+                    reviewed = Some(json!({"patch": &diff}));
+                    crate::tool_cards::patch_changes(&diff, &label)
+                } else {
+                    let (review, changes) = match native_tools::preview_edit(
+                        &self.workspace,
+                        name,
+                        args,
+                        self.task.access == "full-access",
+                        || cancel.map_or(Ok(()), |token| token.check()),
+                    ) {
+                        Ok(preview) => preview,
+                        Err(err) => return Ok(failure(&err.to_string())),
+                    };
+                    edit_review = Some(review);
+                    changes
                 };
                 (ui.activity)(json!({
-                    "activity": "waiting", "id": id, "name": name,
-                    "changes": crate::tool_cards::patch_changes(&diff, &label)
+                    "activity": "waiting", "id": id, "name": name, "changes": changes
                 }));
-                // Execute the same unified hunks that were displayed for review.
-                reviewed = Some(serde_json::json!({"patch": diff}));
             }
             match approve(Approval {
                 title,
@@ -556,6 +572,11 @@ impl<'a> InteractiveTools<'a> {
             if err.kind() == io::ErrorKind::Interrupted {
                 return Err(err);
             }
+            return Ok(failure(&err.to_string()));
+        }
+        if let Some(review) = edit_review
+            && let Err(err) = review.verify(&self.workspace, self.task.access == "full-access")
+        {
             return Ok(failure(&err.to_string()));
         }
         let pending =

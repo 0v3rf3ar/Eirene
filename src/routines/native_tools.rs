@@ -1,4 +1,5 @@
 mod edit;
+pub(crate) use edit::preview_edit;
 #[cfg_attr(windows, path = "native_tools/files_windows.rs")]
 mod files;
 #[cfg(windows)]

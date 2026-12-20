@@ -10,6 +10,84 @@ fn field<'a>(args: &'a Value, key: &str) -> io::Result<&'a str> {
         .ok_or_else(|| error(format!("Expected {key}")))
 }
 
+pub(crate) struct Review(BTreeMap<PathBuf, Option<Vec<u8>>>);
+
+fn read_source(workspace: &Path, path: &Path, full: bool) -> io::Result<Option<Vec<u8>>> {
+    match files::parent(workspace, path, full, false)
+        .and_then(|dir| files::read_at(&dir, path.file_name().unwrap(), MAX_EDIT_BYTES))
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+impl Review {
+    pub(crate) fn verify(&self, workspace: &Path, full: bool) -> io::Result<()> {
+        for (path, before) in &self.0 {
+            if read_source(workspace, path, full)? != *before {
+                return Err(error(format!(
+                    "{} changed during approval. Review the edit again.",
+                    path.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preview_edit(
+    workspace: &Path,
+    tool: &str,
+    args: &Value,
+    full: bool,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<(Review, Vec<Value>)> {
+    let mut sources = BTreeMap::new();
+    let mut changes = Vec::new();
+    let mut record = |path: PathBuf, before: Option<Vec<u8>>, after: &str| -> io::Result<()> {
+        let label = path.strip_prefix(workspace).unwrap_or(&path);
+        changes.push(
+            crate::tool_cards::file_change(label, before.as_deref(), after.as_bytes())
+                .ok_or_else(|| error("Cannot preview a non-UTF-8 file"))?,
+        );
+        sources.insert(path, before);
+        Ok(())
+    };
+    if tool == "edit_files" {
+        for (path, entry) in stage_batch(workspace, args, check)? {
+            record(path, Some(entry.before), &entry.after)?;
+        }
+    } else {
+        check()?;
+        let input = field(args, "path")?;
+        let path = crate::workspace_path::resolve_tool(workspace, input, true, full)?;
+        let before = read_source(workspace, &path, full)?;
+        if tool == "edit_file" {
+            let bytes = before
+                .as_deref()
+                .ok_or_else(|| error(format!("{input} does not exist. Use write to create it.")))?;
+            let (after, _) = replace(
+                std::str::from_utf8(bytes).map_err(io::Error::other)?,
+                args,
+                false,
+            )?;
+            record(path, before, &after)?;
+        } else {
+            record(path, before, write_content(args)?)?;
+        }
+    }
+    Ok((Review(sources), changes))
+}
+
+fn write_content(args: &Value) -> io::Result<&str> {
+    let contents = field(args, "content")?;
+    if contents.len() > MAX_EDIT_BYTES {
+        return Err(error("File content exceeds the 4 MiB limit"));
+    }
+    Ok(contents)
+}
+
 pub(super) fn write(
     workspace: &Path,
     args: &Value,
@@ -26,11 +104,7 @@ pub(super) fn write(
     let content = if editing {
         None
     } else {
-        let contents = field(args, "content")?;
-        if contents.len() > MAX_EDIT_BYTES {
-            return Err(error("File content exceeds the 4 MiB limit"));
-        }
-        Some(contents.as_bytes())
+        Some(write_content(args)?.as_bytes())
     };
     check()?;
     let update = (|| {
@@ -173,11 +247,11 @@ struct BatchEdit {
     after: String,
 }
 
-pub(super) fn batch(
+fn stage_batch(
     workspace: &Path,
     args: &Value,
     check: impl Fn() -> io::Result<()>,
-) -> io::Result<String> {
+) -> io::Result<BTreeMap<PathBuf, BatchEdit>> {
     let edits = args["edits"]
         .as_array()
         .filter(|items| (1..=50).contains(&items.len()))
@@ -213,6 +287,15 @@ pub(super) fn batch(
             return Err(error("batch edits exceed the size limit"));
         }
     }
+    Ok(staged)
+}
+
+pub(super) fn batch(
+    workspace: &Path,
+    args: &Value,
+    check: impl Fn() -> io::Result<()>,
+) -> io::Result<String> {
+    let staged = stage_batch(workspace, args, &check)?;
     let mut written: Vec<(&PathBuf, &BatchEdit)> = Vec::new();
     for (path, entry) in &staged {
         let name = path.file_name().unwrap();

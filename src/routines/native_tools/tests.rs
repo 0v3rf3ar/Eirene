@@ -622,3 +622,38 @@ fn patch_preview_lists_files_and_leaves_contents_untouched_until_applied() {
         "created\n"
     );
 }
+
+#[test]
+fn approval_previews_do_not_mutate_files_and_detect_stale_sources() {
+    let f = Fixture::new();
+    let preview = |name, args| preview_edit(&f.work, name, &args, false, || Ok(())).unwrap();
+    let (creation, cards) = preview("write_file", json!({"path":"nested/new","content":"hello"}));
+    assert_eq!(cards[0]["action"], "Create");
+    assert_eq!(cards[0]["added"], 1);
+    assert!(!f.work.join("nested").exists());
+    creation.verify(&f.work, false).unwrap();
+    fs::create_dir(f.work.join("nested")).unwrap();
+    fs::write(f.work.join("nested/new"), "other").unwrap();
+    assert!(creation.verify(&f.work, false).is_err());
+
+    let path = f.work.join("file");
+    fs::write(&path, "old\nold\n").unwrap();
+    let edit = json!({"path":"file","old_string":"old","new_string":"new","replace_all":true});
+    let (review, cards) = preview("edit_file", edit.clone());
+    assert_eq!(cards[0]["removed"], 2);
+    assert_eq!(cards[0]["added"], 2);
+    let (_, batch) = preview(
+        "edit_files",
+        json!({"edits":[edit,
+        {"path":"file","old_string":"new","new_string":"final","replace_all":true}]}),
+    );
+    let (_, overwrite) = preview(
+        "write_file",
+        json!({"path":"file","content":"final\nfinal\n"}),
+    );
+    assert_eq!(batch, overwrite);
+    assert_eq!(batch[0]["action"], "Update");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "old\nold\n");
+    fs::write(path, "changed").unwrap();
+    assert!(review.verify(&f.work, false).is_err());
+}

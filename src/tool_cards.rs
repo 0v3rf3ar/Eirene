@@ -1,5 +1,37 @@
 use serde_json::{Value, json};
 
+pub const DIFF_PREVIEW_LINES: usize = 24;
+
+// Keep the tail compact in activity events and session history. Decode and
+// highlight its rows only when the user expands this file.
+#[derive(Default)]
+struct DiffRows {
+    rows: Vec<Value>,
+    tail: Vec<u8>,
+    hidden: usize,
+}
+
+impl DiffRows {
+    fn push(&mut self, sign: char, number: u64, text: &str) {
+        let row = (sign, number, crate::tui::safe_paste(text));
+        if self.rows.len() < DIFF_PREVIEW_LINES {
+            self.rows.push(json!(row));
+        } else {
+            serde_json::to_writer(&mut self.tail, &row).expect("serialize diff line");
+            self.hidden += 1;
+        }
+    }
+
+    fn finish(self, mut change: Value) -> Value {
+        change["rows"] = Value::Array(self.rows);
+        change["hidden"] = self.hidden.into();
+        if self.hidden > 0 {
+            change["tail"] = String::from_utf8(self.tail).expect("JSON is UTF-8").into();
+        }
+        change
+    }
+}
+
 const PREVIEW_LINES: usize = 14;
 const COMMAND_PREVIEW_LINES: usize = 3;
 
@@ -249,14 +281,12 @@ pub fn file_change(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Op
             }
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = DiffRows::default();
     let (mut added, mut removed) = (0, 0);
     let mut record = |sign, number, text: &str| {
         added += usize::from(sign == '+');
         removed += usize::from(sign == '-');
-        if rows.len() < 120 {
-            rows.push(json!([sign, number, crate::tui::safe_paste(text)]));
-        }
+        rows.push(sign, number as u64, text);
     };
     let leading = prefix.saturating_sub(3);
     for (index, line) in after[leading..prefix].iter().enumerate() {
@@ -283,11 +313,10 @@ pub fn file_change(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Op
     for (index, line) in after[after.len() - suffix..].iter().take(3).enumerate() {
         record(' ', after.len() - suffix + index + 1, line);
     }
-    let total = prefix.min(3) + i + added + suffix.min(3);
-    Some(json!({
+    Some(rows.finish(json!({
         "path": path.to_string_lossy(), "action": if old.is_some() { "Update" } else { "Create" },
-        "added": added, "removed": removed, "hidden": total.saturating_sub(rows.len()), "rows": rows,
-    }))
+        "added": added, "removed": removed,
+    })))
 }
 
 pub fn patch_changes(diff: &str, fallback: &str) -> Vec<Value> {
@@ -342,9 +371,9 @@ pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
         regex::Regex::new(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("diff hunk")
     });
     let unified = diff.lines().any(|line| HUNK.is_match(line));
-    let (mut old, mut new, mut added, mut removed, mut total) = (0u64, 0u64, 0, 0, 0);
+    let (mut old, mut new, mut added, mut removed) = (0u64, 0u64, 0, 0);
     let mut started = !unified;
-    let mut rows = Vec::new();
+    let mut rows = DiffRows::default();
     for line in diff.lines() {
         if let Some(hunk) = HUNK.captures(line) {
             old = hunk[1].parse().unwrap_or_default();
@@ -383,22 +412,18 @@ pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
                 row
             }
         };
-        total += 1;
-        if rows.len() < 120 {
-            rows.push(json!([sign, number, crate::tui::safe_paste(content)]));
-        }
+        rows.push(sign, number, content);
     }
-    json!({"path": path, "action": action, "added": added, "removed": removed,
-        "rows": rows, "hidden": total - rows.len()})
+    rows.finish(json!({"path": path, "action": action, "added": added, "removed": removed}))
 }
 
-fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Value {
+pub(crate) fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Value {
     let bullet = if accessible { "*" } else { "•" };
     let corner = if accessible { "`" } else { "└" };
     let mut text = Vec::new();
     let mut paint = Vec::new();
     let plain = |line: String| (line, json!({"sign": " ", "spans": []}));
-    for change in changes {
+    for (file, change) in changes.iter().enumerate() {
         let path = crate::tui::safe_paste(change["path"].as_str().unwrap_or_default());
         let action = change["action"].as_str().unwrap_or("Update");
         text.push(format!("{bullet} {action}({path})"));
@@ -423,7 +448,24 @@ fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Valu
             [offset + added.len() + 1, offset + added.len() + 1 + removed.len(), 0xff5555u32, "bold"]
         ]}));
         let mut highlighter = crate::diff_syntax::DiffHighlighter::new(&path);
-        for row in change["rows"].as_array().into_iter().flatten() {
+        let rows = change["rows"].as_array().map_or(&[][..], Vec::as_slice);
+        let expanded = change["expanded"] == true;
+        let tail = change["tail"].as_str().unwrap_or_default();
+        let hidden = rows.len().saturating_sub(DIFF_PREVIEW_LINES)
+            + if tail.is_empty() {
+                0
+            } else {
+                change["hidden"].as_u64().unwrap_or_default() as usize
+            };
+        let extra = serde_json::Deserializer::from_str(if expanded { tail } else { "" })
+            .into_iter::<Value>()
+            .map_while(Result::ok);
+        let limit = if expanded {
+            rows.len()
+        } else {
+            DIFF_PREVIEW_LINES
+        };
+        for row in rows.iter().take(limit).cloned().chain(extra) {
             let number = row[1].as_u64().unwrap_or_default();
             let sign = row[0].as_str().unwrap_or(" ");
             let code = crate::diff_syntax::display_code(row[2].as_str().unwrap_or_default());
@@ -455,8 +497,20 @@ fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Valu
             paint.push(json!({"sign": sign, "spans": spans}));
             text.push(format!("{prefix}{code}"));
         }
-        if let Some(hidden) = change["hidden"].as_u64().filter(|count| *count > 0) {
-            let (line, style) = plain(format!("  … {hidden} more lines"));
+        if hidden > 0 {
+            let line = if expanded {
+                "  … click to collapse".to_owned()
+            } else {
+                format!("  … {hidden} more lines (click to expand)")
+            };
+            paint.push(json!({"sign":" ", "spans":[], "toggle":file}));
+            text.push(line);
+        }
+        // Older sessions discarded the tail.
+        if tail.is_empty()
+            && let Some(lost) = change["hidden"].as_u64().filter(|count| *count > 0)
+        {
+            let (line, style) = plain(format!("  … {lost} lines unavailable"));
             text.push(line);
             paint.push(style);
         }

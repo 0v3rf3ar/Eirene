@@ -1743,6 +1743,7 @@ impl CardText {
 
 #[derive(serde::Deserialize)]
 struct ChangeRow {
+    toggle: Option<usize>,
     sign: char,
     spans: Vec<(usize, usize, Option<u32>, String)>,
 }
@@ -1753,6 +1754,7 @@ struct ToolCard {
     server: Option<String>,
     standalone: CardText,
     diff_rows: Vec<ChangeRow>,
+    diff_source: Option<serde_json::Value>,
     first: Option<CardText>,
     following: Option<CardText>,
     group: Option<usize>,
@@ -2073,6 +2075,7 @@ struct Chat {
     reference: Option<ReferencePopup>,
     diff: Option<git_diff::Snapshot>,
     diff_offset: usize,
+    expanded_diffs: std::collections::HashSet<String>,
     diff_viewing: bool,
     diff_read: Option<ActiveTurn<io::Result<git_diff::Snapshot>>>,
     diff_refresh: Option<Instant>,
@@ -2537,6 +2540,7 @@ pub fn run(
         reference: None,
         diff: None,
         diff_offset: 0,
+        expanded_diffs: Default::default(),
         diff_viewing: false,
         diff_read: None,
         diff_refresh: None,
@@ -3215,6 +3219,13 @@ pub fn run(
                             MouseEventKind::ScrollUp => chat.scroll_diff(KeyCode::Up, 3, view),
                             MouseEventKind::ScrollDown => chat.scroll_diff(KeyCode::Down, 3, view),
                             MouseEventKind::Down(MouseButton::Left)
+                                if let Some(path) = view.diff_more.get(&mouse.row) =>
+                            {
+                                if !chat.expanded_diffs.remove(path) {
+                                    chat.expanded_diffs.insert(path.clone());
+                                }
+                            }
+                            MouseEventKind::Down(MouseButton::Left)
                                 if mouse.column >= view.diff_controls =>
                             {
                                 if mouse.row == 1 && mouse.column == view.width - 2 {
@@ -3226,6 +3237,18 @@ pub fn run(
                             _ => {}
                         }
                     }
+                    repaint = true;
+                }
+                Event::Mouse(mouse)
+                    if mouse_captured == Some(true)
+                        && mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                        && let Some(view) = &frame
+                        && view.overlay.is_none()
+                        && let Some(&(tool, file)) = view.diff_links.get(&mouse.row)
+                        && let Some(card) = chat.live_tool_cards.get_mut(&tool) =>
+                {
+                    card.toggle_diff(file, chat.accessible_icons);
+                    chat.chat_selection = None;
                     repaint = true;
                 }
                 Event::Mouse(mouse) if mouse_captured == Some(true) && chat.picker.is_some() => {
@@ -3665,7 +3688,7 @@ pub fn run(
                     if key.kind != KeyEventKind::Release
                         && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
                         && matches!(chat.picker.as_ref().map(|p| &p.kind),
-                            Some(PickKind::Approval { tool, .. }) if tool == "apply_patch") =>
+                            Some(PickKind::Approval { tool, .. }) if approval_key(tool) == "session_edits") =>
                 {
                     let page = frame
                         .as_ref()
@@ -8138,6 +8161,7 @@ impl Chat {
         self.diff = None;
         self.diff_viewing = false;
         self.diff_offset = 0;
+        self.expanded_diffs.clear();
         self.diff_read = None;
         self.diff_refresh = None;
     }
@@ -8348,7 +8372,10 @@ impl Chat {
                     }
                 }
             }
-            rows.extend(file.rows.iter().take(120).map(|row| {
+            let limit = crate::tool_cards::DIFF_PREVIEW_LINES;
+            let expanded = self.expanded_diffs.contains(&file.path);
+            let visible = if expanded { file.rows.len() } else { limit };
+            rows.extend(file.rows.iter().take(visible).map(|row| {
                 let (color, background) = match row.marker {
                     '+' => (tui_theme::rgb(0x55ff55), Some(tui_theme::rgb(0x0e2b16))),
                     '-' => (tui_theme::rgb(0xff5555), Some(tui_theme::rgb(0x3d1214))),
@@ -8361,12 +8388,16 @@ impl Chat {
                     DiffRowPaint::Patch(row, background),
                 )
             }));
-            if file.rows.len() > 120 {
+            if file.rows.len() > limit {
                 rows.push((
-                    format!("… {} more lines", file.rows.len() - 120),
+                    if expanded {
+                        "… click to collapse".into()
+                    } else {
+                        format!("… {} more lines (click to expand)", file.rows.len() - limit)
+                    },
                     self.palette.detail,
                     None,
-                    DiffRowPaint::Plain,
+                    DiffRowPaint::Toggle(&file.path),
                 ));
             }
         }
@@ -8380,6 +8411,9 @@ impl Chat {
             rows.into_iter().skip(first).take(room).enumerate()
         {
             let row = index as u16 + 2;
+            if let DiffRowPaint::Toggle(path) = &style {
+                frame.diff_more.insert(row, (*path).to_owned());
+            }
             if let Some(path) = ask {
                 frame.diff_ask.insert(row, path.clone());
             }
@@ -8389,7 +8423,7 @@ impl Chat {
             };
             let row = frame.diff_line(row, text, columns, color);
             match style {
-                DiffRowPaint::Plain => {}
+                DiffRowPaint::Plain | DiffRowPaint::Toggle(_) => {}
                 DiffRowPaint::Patch(patch, background) => {
                     row.patch = Some(PatchPaint {
                         gutter: patch.gutter,
@@ -11824,6 +11858,12 @@ impl Chat {
             let row = banner_len + index;
             if let Some(tool) = line.tool {
                 frame.tool_links.insert(row, tool);
+                if let Some(file) = line
+                    .diff_row
+                    .and_then(|i| self.live_tool_cards.get(&tool)?.diff_rows.get(i)?.toggle)
+                {
+                    frame.diff_links.insert(row as u16, (tool, file));
+                }
             }
             let color = if line.inset == 0 {
                 self.palette.dim_text()
@@ -12854,6 +12894,21 @@ fn preview_tail(text: &str) -> String {
     format!("…{}", &text[start..])
 }
 
+impl ToolCard {
+    fn toggle_diff(&mut self, file: usize, accessible: bool) {
+        let Some(source) = self.diff_source.as_mut() else {
+            return;
+        };
+        let expanded = source["changes"][file]["expanded"] == true;
+        source["changes"][file]["expanded"] = (!expanded).into();
+        if let Some(mut view) = crate::tool_cards::presentation(source, self.completed, accessible)
+        {
+            self.standalone = CardText::from_event(&view).expect("diff card");
+            self.diff_rows = serde_json::from_value(view["diff_rows"].take()).unwrap_or_default();
+        }
+    }
+}
+
 fn update_tool_card(
     history: &mut Vec<(String, String)>,
     cards: &mut HashMap<usize, ToolCard>,
@@ -12865,6 +12920,11 @@ fn update_tool_card(
 ) -> Option<usize> {
     let auto_requested = event["auto_group"] == true;
     let native = crate::tool_cards::presentation(event, completed, accessible);
+    let diff_source = native
+        .as_ref()
+        .and_then(|view| view["diff_rows"].as_array())
+        .filter(|rows| rows.iter().any(|row| row["toggle"].is_number()))
+        .map(|_| event.clone());
     let event = native.as_ref().unwrap_or(event);
     let standalone = CardText::from_event(event)?;
     let kind = event["group_kind"].as_str();
@@ -12922,6 +12982,7 @@ fn update_tool_card(
             query: event["query"].as_str().map(str::to_owned),
             server: event["server"].as_str().map(str::to_owned),
             standalone,
+            diff_source,
             diff_rows: serde_json::from_value(event["diff_rows"].clone()).unwrap_or_default(),
             first: CardText::from_event(&event["first"]),
             following: CardText::from_event(&event["following"]),
@@ -12981,6 +13042,7 @@ fn transcript_history(
 }
 
 enum DiffRowPaint<'a> {
+    Toggle(&'a str),
     Plain,
     Note,
     Listing { counts: String, untracked: bool },
@@ -13363,6 +13425,7 @@ struct Frame {
     diff_toggle: Option<u16>,
     diff_full: bool,
     diff_controls: u16,
+    diff_more: HashMap<u16, String>,
     diff_ask: HashMap<u16, String>,
     diff_max_offset: usize,
     diff_room: usize,
@@ -13384,6 +13447,7 @@ struct Frame {
     transcript_length: usize,
     transcript_back: usize,
     prompt_jump: Option<usize>,
+    diff_links: HashMap<u16, (usize, usize)>,
     tool_links: HashMap<usize, usize>,
     slash_scroll_target: Option<SlashScrollTarget>,
     snowflakes: Vec<FlakePlacement>,
@@ -13483,6 +13547,7 @@ impl Frame {
             diff_toggle: None,
             diff_full: false,
             diff_controls: 0,
+            diff_more: HashMap::new(),
             diff_ask: HashMap::new(),
             diff_max_offset: 0,
             diff_room: 0,
@@ -13504,6 +13569,7 @@ impl Frame {
             transcript_length: 0,
             transcript_back: 0,
             prompt_jump: None,
+            diff_links: HashMap::new(),
             tool_links: HashMap::new(),
             slash_scroll_target: None,
             snowflakes: Vec::new(),
@@ -14609,6 +14675,50 @@ mod tests {
     }
 
     use super::{Color, Frame};
+
+    #[test]
+    fn diffs_expand_independently_past_the_old_limit() {
+        let lines = (1..=150).map(|i| format!("line {i}\n")).collect::<String>();
+        let change =
+            crate::tool_cards::file_change(std::path::Path::new("one"), None, lines.as_bytes())
+                .unwrap();
+        let patch = format!("@@ -1,25 +0,0 @@\n{}", "-deleted\n".repeat(25));
+        let other = crate::tool_cards::saved_change("two", &patch, "Waiting");
+        let exact = crate::tool_cards::saved_change("three", &"+ exact\n".repeat(24), "Waiting");
+        let event = serde_json::json!({"name":"edit_files","changes":[change,other,exact]});
+        for completed in [false, true] {
+            let mut cards = std::collections::HashMap::new();
+            let index = super::update_tool_card(
+                &mut Vec::new(),
+                &mut cards,
+                &mut Default::default(),
+                None,
+                &event,
+                completed,
+                false,
+            )
+            .unwrap();
+            let card = cards.get_mut(&index).unwrap();
+            let initial = card.standalone.collapsed.clone();
+            assert_eq!(initial.lines().count(), 3 * (24 + 2) + 2);
+            assert!(initial.contains("126 more lines (click to expand)"));
+            assert!(!initial.contains("line 25"));
+            assert_eq!(card.diff_rows[26].toggle, Some(0));
+            card.toggle_diff(0, false);
+            assert!(card.standalone.collapsed.contains("line 150"));
+            assert_eq!(card.diff_rows[151].sign, '+');
+            assert_eq!(card.diff_rows[179].toggle, Some(1));
+            card.toggle_diff(1, false);
+            assert_eq!(card.diff_rows[179].sign, '-');
+            assert_eq!(
+                card.diff_rows.len(),
+                card.standalone.collapsed.lines().count()
+            );
+            card.toggle_diff(0, false);
+            card.toggle_diff(1, false);
+            assert_eq!(card.standalone.collapsed, initial);
+        }
+    }
 
     #[test]
     fn mcp_calls_fold_together_without_swallowing_exploration_or_replies() {
