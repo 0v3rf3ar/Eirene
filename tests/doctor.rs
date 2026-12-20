@@ -47,6 +47,7 @@ fn broken_config_keeps_reporting() {
             "Config",
             "Command runner",
             "Sandbox",
+            #[cfg(unix)]
             "Scheduled runner",
             "MCP",
             "Plugins",
@@ -76,7 +77,7 @@ fn no_saved_config() {
     assert!(report["sandbox_ready"].is_boolean());
     assert!(!fixture.run(&["doctor", "--bogus"]).status.success());
     #[cfg(windows)]
-    assert_eq!(report["execution_isolation"], "none");
+    assert_eq!(report["execution_isolation"], "AppContainer");
 }
 
 #[cfg(unix)]
@@ -196,4 +197,46 @@ fn slash_doctor_uses_selected_workspace_and_cli_flags() {
     let invalid = fixture.run(&["-p", "/doctor --json --json"]);
     assert!(!invalid.status.success());
     assert!(String::from_utf8_lossy(&invalid.stderr).contains("unexpected argument"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_appcontainer() {
+    let f = Fixture::new();
+    let result = f.run(&["--sandbox", "read-only", "-p", "/sandbox"]);
+    assert!(result.status.success(), "{result:?}");
+    let result=Command::new(env!("CARGO_BIN_EXE_eirene"))
+        .current_dir(&f.0)
+        .env("EIRENE_HOME",f.0.join("data"))
+        .env("EIRENE_APPCONTAINER_POLICY",serde_json::json!({"workspace":f.0,"writable":true,"reads":[],"writes":[],"environment":{},"network":false}).to_string())
+        .arg("--internal-appcontainer")
+        .arg(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"))
+        .args(["/d","/c","echo written>result.txt"]).output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(
+        fs::read_to_string(f.0.join("result.txt")).unwrap().trim(),
+        "written"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_stdio_mcp() {
+    let f = Fixture::new();
+    fs::write(f.0.join("server.js"),r#"
+const fs = require('fs');
+if (process.env.EIRENE_HOME || process.env.DEMO !== 'yes' || fs.existsSync('data/config.json')) process.exit(1);
+try { fs.writeFileSync('blocked', 'bad'); process.exit(2); } catch (e) { if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e; }
+require('readline').createInterface({input:process.stdin}).on('line', line => {
+  const {id,method}=JSON.parse(line);
+  if (id == null) return;
+  const result=method==='initialize'?{protocolVersion:'2025-03-26',capabilities:{tools:{}},serverInfo:{name:'demo',version:'1'}}:{tools:[{name:'example',inputSchema:{type:'object'}}]};
+  console.log(JSON.stringify({jsonrpc:'2.0',id,result}));
+});
+"#).unwrap();
+    fs::write(f.0.join("data/config.json"),serde_json::json!({"mcp_servers":{"demo":{"command":"node","args":["server.js"],"env":{"DEMO":"yes"}}},"mcp_enabled":{"demo":true}}).to_string()).unwrap();
+    let report = f.report(&["doctor", "--live-mcp", "--json"]);
+    assert_eq!(report["mcp_servers"][0]["status"], "connected", "{report}");
+    assert_eq!(report["mcp_servers"][0]["tools"], 1);
+    assert!(!f.0.join("blocked").exists());
 }

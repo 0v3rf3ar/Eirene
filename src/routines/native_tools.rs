@@ -197,7 +197,7 @@ impl<'a> Tools<'a> {
             #[cfg(windows)]
             {
                 shell["description"] = json!(
-                    "Run Windows PowerShell on the host. Sandboxed sessions require foreground approval with require_escalated and justification. Use PowerShell syntax."
+                    "Run PowerShell in a Windows AppContainer workspace snapshot unless full access is granted. Use PowerShell syntax."
                 );
             }
             #[cfg(unix)]
@@ -574,7 +574,7 @@ pub fn sandbox_status(
     _network: bool,
 ) -> (&'static str, &'static str, String) {
     match crate::sandbox::probe(workspace, writable, false) {
-        Ok(detail) => (crate::sandbox::platform(), "File tools only", detail),
+        Ok(detail) => (crate::sandbox::platform(), "AppContainer", detail),
         Err(error) => (crate::sandbox::platform(), "Unavailable", error.to_string()),
     }
 }

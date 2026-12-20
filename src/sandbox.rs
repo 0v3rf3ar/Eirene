@@ -208,8 +208,7 @@ fn sandbox_available() -> bool {
 
 #[cfg(windows)]
 fn sandbox_available() -> bool {
-    // The file tools do not provide isolation for arbitrary shell commands.
-    false
+    powershell_path().is_ok_and(|p| p.is_file())
 }
 
 #[cfg(unix)]
@@ -872,9 +871,9 @@ pub fn probe(workspace: &Path, writable: bool, full: bool) -> io::Result<String>
     } else {
         "read-only"
     };
-    Ok(format!(
-        "Windows workspace file tools · {mode} · PowerShell requires separate host approval"
-    ))
+    #[cfg(not(test))]
+    windows::container::probe()?;
+    Ok(format!("Windows AppContainer · {mode}"))
 }
 
 #[cfg(windows)]
@@ -1012,24 +1011,24 @@ pub(crate) fn capture_windows(
 
 #[cfg(windows)]
 pub fn scope_guidance() -> &'static str {
-    " PowerShell commands run on the Windows host. Request explicit host approval before running them."
+    " Use Windows PowerShell. Sandboxed commands run in an isolated workspace snapshot."
 }
 #[cfg(windows)]
 pub fn unix_shell(
-    _: &Path,
+    workspace: &Path,
     working: &Path,
     script: &str,
-    _: bool,
-    _: bool,
+    writable: bool,
+    network: bool,
     full: bool,
 ) -> io::Result<Command> {
-    if !full {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "PowerShell requires explicit host approval",
-        ));
-    }
-    let mut command = Command::new(powershell_path()?);
+    let mut command = if full {
+        Command::new(powershell_path()?)
+    } else {
+        let mut cmd = helper(workspace, working, writable, &[], &[], &[], network)?;
+        cmd.arg(powershell_path()?);
+        cmd
+    };
     command.current_dir(working);
     let script = format!(
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$ErrorActionPreference = 'Stop'\n{script}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
@@ -1051,17 +1050,4 @@ pub fn unix_shell(
     Ok(command)
 }
 #[cfg(windows)]
-pub fn helper(
-    _: &Path,
-    _: &Path,
-    _: bool,
-    _: &[PathBuf],
-    _: &[PathBuf],
-    _: &[(&str, &str)],
-    _: bool,
-) -> io::Result<Command> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows cannot isolate this helper. Host execution disabled.",
-    ))
-}
+pub use windows::container::helper;

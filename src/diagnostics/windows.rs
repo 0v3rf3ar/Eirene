@@ -13,16 +13,19 @@ pub(super) fn platform_checks(
     checks.require(
         "Command runner",
         runner,
-        "Windows PowerShell found. Host commands require approval.",
+        "Windows PowerShell found.",
         "Check SystemRoot and Windows PowerShell installation.",
     );
     let ready = crate::sandbox::probe(workspace, false, false).is_ok();
+    if ready {
+        report["execution_isolation"] = json!("AppContainer");
+    }
     report["sandbox_ready"] = json!(ready);
     checks.require(
         "Sandbox",
         ready,
-        "Workspace file tools passed. Host commands have no process isolation.",
-        "Workspace file tool probe failed. Check directory access.",
+        "Windows AppContainer and workspace file tools passed.",
+        "Check AppContainer support and directory access with /sandbox.",
     );
 
     let home = Path::new(report["data_home"].as_str().unwrap_or_default()).to_path_buf();
@@ -64,41 +67,6 @@ pub(super) fn platform_checks(
                 "No search credential detected"
             },
         );
-    }
-
-    let backend = crate::routines::scheduler::Backend::detect();
-    let found = backend.available().is_ok();
-    report["scheduler"] = json!(backend.name());
-    match crate::routines::routine_counts() {
-        Ok((count, enabled, missing)) => {
-            report["routines"] =
-                json!({"total":count,"enabled":enabled,"missing_workspaces":missing});
-            let status = if missing > 0 || (!found && enabled > 0) {
-                "error"
-            } else if !found {
-                "warning"
-            } else {
-                "ok"
-            };
-            checks.add(
-                "Scheduled runner",
-                status,
-                format!(
-                    "{} · {count} saved, {enabled} enabled, {missing} missing workspaces{}",
-                    backend.name(),
-                    if found {
-                        ""
-                    } else {
-                        " · scheduler unavailable"
-                    }
-                ),
-            );
-        }
-        Err(_) => checks.add(
-            "Scheduled runner",
-            "error",
-            "Cannot load routines. Check tasks.json and schedule definitions.",
-        ),
     }
 
     super::extensions::check(checks, report, workspace, config, valid, live, &home);

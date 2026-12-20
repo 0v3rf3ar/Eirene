@@ -7,23 +7,30 @@ pub use interactive::InteractiveTools;
 pub(crate) mod extensions;
 mod language_tools;
 pub(crate) mod native_tools;
+#[cfg(unix)]
 mod runner;
 pub(crate) mod scheduler;
 mod web_tools;
 
 pub use commands::{Host, command_args, dispatch, headless, tool_groups};
+#[cfg(unix)]
 pub use runner::task_cli;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::{SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 pub const GROUPS: [&str; 6] = ["read", "edit", "commands", "web", "mcp", "agents"];
 
@@ -53,6 +60,7 @@ impl Default for Schedule {
     }
 }
 
+#[cfg(unix)]
 impl Schedule {
     fn parse(text: &str) -> io::Result<Self> {
         use std::sync::LazyLock;
@@ -202,6 +210,7 @@ impl Default for Task {
     }
 }
 
+#[cfg(unix)]
 impl Task {
     fn unit(&self) -> String {
         format!("eirene-{}", self.id)
@@ -246,6 +255,7 @@ impl Task {
     }
 }
 
+#[cfg(unix)]
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -257,6 +267,7 @@ fn home() -> io::Result<PathBuf> {
     std::path::absolute(crate::sessions::data_dir()?)
 }
 
+#[cfg(unix)]
 fn name_is_safe(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 120
@@ -265,6 +276,7 @@ fn name_is_safe(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
+#[cfg(unix)]
 fn tasks() -> io::Result<Vec<Task>> {
     let path = home()?.join("tasks.json");
     let bytes = match fs::read(&path) {
@@ -296,6 +308,7 @@ fn tasks() -> io::Result<Vec<Task>> {
         .collect()
 }
 
+#[cfg(unix)]
 fn save(tasks: &[Task]) -> io::Result<()> {
     let home = home()?;
     fs::create_dir_all(&home)?;
@@ -309,6 +322,7 @@ fn save(tasks: &[Task]) -> io::Result<()> {
 }
 
 // All Rust mutations take the same lock, including the OS scheduler change.
+#[cfg(unix)]
 fn edit_lock() -> io::Result<File> {
     let home = home()?;
     fs::create_dir_all(&home)?;
@@ -324,10 +338,12 @@ fn edit_lock() -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn history_path(task: &Task) -> io::Result<PathBuf> {
     Ok(home()?.join("task-runs").join(format!("{}.jsonl", task.id)))
 }
 
+#[cfg(unix)]
 fn history(task: &Task) -> Vec<Value> {
     let Ok(file) = history_path(task).and_then(File::open) else {
         return Vec::new();
@@ -348,6 +364,7 @@ fn history(task: &Task) -> Vec<Value> {
     rows.into()
 }
 
+#[cfg(unix)]
 fn record(task: &Task, event: &str, mut details: Value) -> io::Result<()> {
     let path = history_path(task)?;
     fs::create_dir_all(path.parent().unwrap())?;
@@ -369,14 +386,17 @@ fn record(task: &Task, event: &str, mut details: Value) -> io::Result<()> {
     file.sync_data()
 }
 
+#[cfg(unix)]
 fn outputs(task: &Task) -> io::Result<PathBuf> {
     Ok(home()?.join("task-outputs").join(&task.id))
 }
 
+#[cfg(unix)]
 fn copies(task: &Task) -> io::Result<PathBuf> {
     Ok(home()?.join("task-worktrees").join(&task.id))
 }
 
+#[cfg(unix)]
 fn activity(task: &Task, shared: bool) -> io::Result<File> {
     let dir = home()?.join("task-locks");
     fs::create_dir_all(&dir)?;
@@ -406,15 +426,18 @@ fn activity(task: &Task, shared: bool) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(unix)]
 fn run_lock_path(task: &Task) -> io::Result<PathBuf> {
     Ok(home()?.join("task-locks").join(format!("{}.lock", task.id)))
 }
 
+#[cfg(unix)]
 struct RunLock {
     path: PathBuf,
     file: File,
 }
 
+#[cfg(unix)]
 impl RunLock {
     fn acquire(task: &Task) -> io::Result<Option<Self>> {
         let _lock = edit_lock()?;
@@ -480,12 +503,14 @@ impl RunLock {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RunLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
     }
 }
 
+#[cfg(unix)]
 fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     let mut command = Command::new("git");
     command
@@ -498,12 +523,14 @@ fn git(cwd: &Path, args: &[&str]) -> io::Result<String> {
     scheduler::checked(&mut command, Duration::from_secs(120))
 }
 
+#[cfg(unix)]
 fn repository(cwd: &Path) -> Option<PathBuf> {
     git(cwd, &["rev-parse", "--show-toplevel"])
         .ok()
         .map(PathBuf::from)
 }
 
+#[cfg(unix)]
 fn clone_workspace(task: &Task, run: &str) -> io::Result<(PathBuf, PathBuf, String)> {
     let original = task.cwd.canonicalize()?;
     let root = repository(&original)
@@ -556,6 +583,7 @@ fn clone_workspace(task: &Task, run: &str) -> io::Result<(PathBuf, PathBuf, Stri
     result
 }
 
+#[cfg(unix)]
 fn kept(task: &Task) -> io::Result<Vec<PathBuf>> {
     let mut active = std::collections::BTreeSet::new();
     for row in history(task) {
@@ -588,6 +616,7 @@ fn kept(task: &Task) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+#[cfg(unix)]
 fn remove_file(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -595,6 +624,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 pub(crate) fn routine_counts() -> io::Result<(usize, usize, usize)> {
     let saved = tasks()?;
     let enabled = saved.iter().filter(|task| task.enabled);

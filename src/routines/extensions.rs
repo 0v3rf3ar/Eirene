@@ -1056,7 +1056,16 @@ pub fn run_hook(
         ],
         false,
     )?;
+    #[cfg(unix)]
     command.args(["/bin/sh", "-c", script]);
+    #[cfg(windows)]
+    command.arg(crate::sandbox::powershell_path()?).args([
+        "-NoLogo",
+        "-NonInteractive",
+        "-NoProfile",
+        "-Command",
+        script,
+    ]);
     let output =
         scheduler::command_output(&mut command, timeout, private_input(payload.as_bytes())?)?;
     if output.status.code() == Some(2) {
@@ -1617,7 +1626,16 @@ impl ToolHooks {
                 &environment,
                 false,
             )?;
+            #[cfg(unix)]
             command.args(["/bin/sh", "-c", script]);
+            #[cfg(windows)]
+            command.arg(crate::sandbox::powershell_path()?).args([
+                "-NoLogo",
+                "-NonInteractive",
+                "-NoProfile",
+                "-Command",
+                script,
+            ]);
             scheduler::checked_cancelled(
                 &mut command,
                 deadline

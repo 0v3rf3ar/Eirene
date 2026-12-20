@@ -3,7 +3,7 @@ mod agent_loop;
 mod artifacts;
 mod aside_markup;
 mod attachments;
-#[cfg_attr(windows, path = "background_windows.rs")]
+#[cfg(unix)]
 mod background;
 mod browser;
 mod bundled_skills;
@@ -67,7 +67,16 @@ use std::process::ExitCode;
 
 const LOGO: &str = "┏━╸╻┏━┓┏━╸┏┓╻┏━╸\n┣╸ ┃┣┳┛┣╸ ┃┗┫┣╸\n┗━╸╹╹┗╸┗━╸╹ ╹┗━╸";
 
-const HELP: &str = "eirene
+#[cfg(unix)]
+const HELP: &str = HELP_TEXT;
+#[cfg(windows)]
+static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    HELP_TEXT
+        .split_inclusive('\n')
+        .filter(|line| !line.starts_with("  eirene ls ") && !line.starts_with("--task "))
+        .collect()
+});
+const HELP_TEXT: &str = "eirene
 
 Usage:
   eirene completions SHELL       Generate Bash, Zsh, Fish or PowerShell completions
@@ -127,6 +136,7 @@ enum Command {
         live_mcp: bool,
     },
     Sessions {
+        #[cfg(unix)]
         background_only: bool,
         directory: Option<PathBuf>,
         query: Option<String>,
@@ -211,7 +221,9 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
     match command.to_str() {
         Some("-h" | "--help") if args.next().is_none() => return Ok(Command::Help),
         Some("-v" | "--version") if args.next().is_none() => return Ok(Command::Version),
-        Some("sessions" | "ls") => {}
+        Some("sessions") => {}
+        #[cfg(unix)]
+        Some("ls") => {}
         Some(name @ ("skill" | "skills")) => {
             let parts = args
                 .map(|part| {
@@ -306,6 +318,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         }
     }
     Ok(Command::Sessions {
+        #[cfg(unix)]
         background_only: command == "ls" && query.is_none(),
         directory,
         query,
@@ -602,7 +615,7 @@ fn positive_limit(value: Option<String>, flag: &str) -> Result<Option<u32>, Stri
 
 fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::error::Error>> {
     match command {
-        Command::Help => write!(output, "{HELP}")?,
+        Command::Help => output.write_all(HELP.as_bytes())?,
         Command::Version => writeln!(output, "eirene {}", env!("CARGO_PKG_VERSION"))?,
         Command::Interactive {
             directory,
@@ -659,8 +672,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 return Err("the interactive interface requires a terminal".into());
             }
             {
-                #[cfg(windows)]
-                let background = background::Background::supervise()?;
                 let mut workspace = directory.map(sessions::resolve_workspace).transpose()?;
                 // The screen guard must be able to restore stdout on drop.
                 drop(output);
@@ -681,6 +692,7 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 } else {
                     resume
                 };
+                #[cfg(unix)]
                 if let Some(id) = &resume
                     && background::attach(id)?
                 {
@@ -698,6 +710,7 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     provider,
                     model,
                     reduce_motion,
+                    #[cfg(unix)]
                     background,
                 )?;
             }
@@ -794,6 +807,13 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 }
                 let slash = report.input.trim();
                 let (command, args) = slash.split_once(char::is_whitespace).unwrap_or((slash, ""));
+                #[cfg(windows)]
+                if matches!(
+                    command.to_ascii_lowercase().as_str(),
+                    "/bg" | "/schedule" | "/routines"
+                ) {
+                    return Err(format!("{command} is unavailable on Windows").into());
+                }
                 #[cfg(windows)]
                 if command.eq_ignore_ascii_case("/sandbox") && args.is_empty() {
                     let workspace = directory
@@ -1238,12 +1258,14 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
             }
         }
         Command::Sessions {
+            #[cfg(unix)]
             background_only,
             directory,
             query,
             json,
         } => {
             let workspace = directory.map(sessions::resolve_workspace).transpose()?;
+            #[cfg(unix)]
             if background_only {
                 {
                     let rows = background::list(workspace.as_deref())?;
@@ -1442,6 +1464,16 @@ fn plain(text: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-appcontainer")) {
+        match sandbox::windows::container::run() {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("Windows sandbox failed: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     if let Some(code) = completions::dispatch() {
         return code;
     }
@@ -1457,6 +1489,7 @@ fn main() -> ExitCode {
         if let Some(code) = mcp_cli::dispatch(&args) {
             return ExitCode::from(code);
         }
+        #[cfg(unix)]
         if let Some(result) = routines::task_cli(&args) {
             return match result {
                 Ok(code) => ExitCode::from(code),

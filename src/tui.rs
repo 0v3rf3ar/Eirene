@@ -773,6 +773,7 @@ const COMMAND_ALIASES: &[(&str, &str)] = &[
     ("/plugin", "/plugins"),
     ("/skill", "/skills"),
     ("/process", "/ps"),
+    #[cfg(unix)]
     ("/background", "/bg"),
     ("/quit", "/exit"),
     ("/q", "/exit"),
@@ -887,6 +888,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/doctor", "check runtime health [--json] [--live-mcp]"),
             ("/pwd", "show the working directory"),
             ("/help", "this menu"),
+            #[cfg(unix)]
             (
                 "/bg",
                 "close this window and keep running in the background",
@@ -913,7 +915,9 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/plugins", "discover and manage plugins and marketplaces"),
             ("/mcp", "add, connect, and manage MCP servers"),
             ("/search-api", "configure a search API"),
+            #[cfg(unix)]
             ("/schedule", "schedule a routine with the system scheduler"),
+            #[cfg(unix)]
             ("/routines", "review scheduled routines, runs and outputs"),
             ("/snow", "toggle snowfall"),
         ],
@@ -2065,6 +2069,7 @@ struct Chat {
     diff_read: Option<ActiveTurn<io::Result<git_diff::Snapshot>>>,
     diff_refresh: Option<Instant>,
     edit_config: bool,
+    #[cfg(unix)]
     detach_requested: bool,
     restart_requested: bool,
     update: Option<mpsc::Receiver<io::Result<crate::update::Status>>>,
@@ -2349,7 +2354,7 @@ pub fn run(
     provider: Option<String>,
     model: Option<String>,
     force_reduce_motion: bool,
-    mut background: crate::background::Background,
+    #[cfg(unix)] mut background: crate::background::Background,
 ) -> io::Result<()> {
     let directory = sessions::data_dir()?.join("sessions");
     let transcript = resume
@@ -2527,6 +2532,7 @@ pub fn run(
         diff_read: None,
         diff_refresh: None,
         edit_config: false,
+        #[cfg(unix)]
         detach_requested: false,
         restart_requested: false,
         update: None,
@@ -2588,6 +2594,7 @@ pub fn run(
     let mut next_remote_snapshot = Instant::now();
     chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
     loop {
+        #[cfg(unix)]
         if background.lost_terminal() {
             drop(chat.storm.take());
             chat.clear_slash_scroll();
@@ -2597,13 +2604,12 @@ pub fn run(
             chat.link_pointer = false;
             background.detach()?;
         }
+        #[cfg(unix)]
         let attached = background.poll(&chat.workspace, chat.updates.is_some())?;
+        #[cfg(unix)]
         if attached {
             chat.caret = CaretBlink::new(Instant::now());
             let mut current = Screen::open(&mut output)?;
-            #[cfg(windows)]
-            background.ready()?;
-            #[cfg(unix)]
             chat.companion
                 .refresh_kitty(&mut output, chat.accessible_icons)?;
             current.native_paste = terminal_paste::supported_terminal();
@@ -2615,6 +2621,8 @@ pub fn run(
             mouse_captured = None;
             chat.link_pointer = false;
         }
+        #[cfg(windows)]
+        let attached = false;
         let mut repaint = attached
             | chat.receive()
             | chat.receive_question_options()
@@ -2759,30 +2767,25 @@ pub fn run(
         {
             repaint |= panel.view.refresh();
         }
+        #[cfg(unix)]
+        let detached = background.is_detached();
+        #[cfg(windows)]
+        let detached = false;
         let wait = match chat.caret.next {
-            Some(next) if !chat.reduce_motion && !background.is_detached() => {
+            Some(next) if !chat.reduce_motion && !detached => {
                 wait.min(next.saturating_duration_since(Instant::now()))
             }
             _ => wait,
         };
-        let event = if background.is_detached() {
+        let event = if detached {
             std::thread::sleep(wait);
             continue;
         } else if chat.paste.is_none() && !native_paste.reading() && !pending_events.is_empty() {
             pending_events.pop_front()
+        } else if event::poll(wait)? {
+            Some(event::read()?)
         } else {
-            #[cfg(windows)]
-            {
-                background.event(wait)?
-            }
-            #[cfg(unix)]
-            {
-                if event::poll(wait)? {
-                    Some(event::read()?)
-                } else {
-                    None
-                }
-            }
+            None
         };
         if let Some(mut event) = event {
             match event {
@@ -3821,8 +3824,10 @@ pub fn run(
                                     || chat.input.starts_with_command("/mode")
                                     || chat.selected_slash() == Some("/mode")
                                     || [
+                                        #[cfg(unix)]
                                         "/bg",
                                         "/ps",
+                                        #[cfg(unix)]
                                         "/background",
                                         "/process",
                                         "/remote-control",
@@ -4048,6 +4053,7 @@ pub fn run(
         if status_probes_done {
             chat.status_probe = None;
         }
+        #[cfg(unix)]
         if std::mem::take(&mut chat.detach_requested) {
             let result = (|| {
                 let id = chat
@@ -4238,6 +4244,7 @@ pub fn run(
     }
     if chat.restart_requested {
         drop(screen.take());
+        #[cfg(unix)]
         drop(background);
         crate::process_menu::stop_all()?;
         return crate::update::restart(
@@ -9325,6 +9332,7 @@ impl Chat {
             }
             return true;
         }
+        #[cfg(unix)]
         if command.eq_ignore_ascii_case("/bg") {
             if !args.trim().is_empty() {
                 self.history.push((
@@ -14965,6 +14973,7 @@ mod tests {
         assert_eq!(super::canonical_command("/plugin"), "/plugins");
         assert_eq!(super::canonical_command("/skill"), "/skills");
         assert_eq!(super::canonical_command("/process"), "/ps");
+        #[cfg(unix)]
         assert_eq!(super::canonical_command("/background"), "/bg");
         assert_eq!(super::canonical_command("/quit"), "/exit");
         assert_eq!(super::canonical_command("/q"), "/exit");

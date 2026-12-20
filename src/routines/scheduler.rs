@@ -414,6 +414,7 @@ fn drain(
     Ok(())
 }
 
+#[cfg(unix)]
 fn run(command: &mut Command) -> io::Result<String> {
     checked(command, Duration::from_secs(15))
 }
@@ -429,22 +430,18 @@ pub fn find(name: &str) -> Option<PathBuf> {
         })
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy)]
 pub enum Backend {
-    #[cfg(windows)]
-    Windows,
     Systemd,
     Cron,
     Launchd,
     Unsupported,
 }
 
+#[cfg(unix)]
 impl Backend {
     pub fn detect() -> Self {
-        #[cfg(windows)]
-        if crate::sandbox::powershell_path().is_ok_and(|p| p.is_file()) {
-            return Self::Windows;
-        }
         if cfg!(target_os = "linux") {
             if Path::new("/run/systemd/system").is_dir()
                 || fs::read_to_string("/proc/1/comm").is_ok_and(|s| s.trim() == "systemd")
@@ -463,8 +460,6 @@ impl Backend {
 
     pub fn name(self) -> &'static str {
         match self {
-            #[cfg(windows)]
-            Self::Windows => "Windows Task Scheduler",
             Self::Systemd => "systemd",
             Self::Cron => "cron",
             Self::Launchd => "launchd",
@@ -585,8 +580,6 @@ impl Backend {
                 replace_registration(&[(&path, body.as_bytes())], || write_cron(&table))?;
                 Ok(format!("installed cron entry {}", task.unit()))
             }
-            #[cfg(windows)]
-            Self::Windows => windows_task(task, "install"),
             Self::Launchd => launchd_install(task),
             Self::Unsupported => unreachable!(),
         }
@@ -623,10 +616,6 @@ impl Backend {
                 }
                 write_cron(&body)?;
             }
-            #[cfg(windows)]
-            Self::Windows => {
-                windows_task(task, if enabled { "enable" } else { "disable" })?;
-            }
             Self::Launchd => launchd_enable(task, enabled)?,
             Self::Unsupported => unreachable!(),
         }
@@ -657,10 +646,6 @@ impl Backend {
                 let path = script(task)?;
                 remove_file(&path)?;
                 remove_file(&path.with_extension("stamp"))?;
-            }
-            #[cfg(windows)]
-            Self::Windows => {
-                windows_task(task, "remove")?;
             }
             Self::Launchd => {
                 let _ = launchctl(&["bootout", &domain(), &plist(task)?.to_string_lossy()]);
@@ -719,13 +704,12 @@ impl Backend {
                     Err(_) => "not loaded".into(),
                 }
             }
-            #[cfg(windows)]
-            Self::Windows => windows_task(task, "status").unwrap_or_else(|e| e.to_string()),
             Self::Unsupported => "unsupported".into(),
         }
     }
 }
 
+#[cfg(unix)]
 fn argv(task: &Task) -> io::Result<Vec<String>> {
     Ok(vec![
         utf8_path(std::env::current_exe()?)?,
@@ -736,6 +720,7 @@ fn argv(task: &Task) -> io::Result<Vec<String>> {
     ])
 }
 
+#[cfg(unix)]
 fn systemd_quote(text: &str) -> String {
     format!(
         "\"{}\"",
@@ -748,28 +733,34 @@ fn systemd_quote(text: &str) -> String {
     )
 }
 
+#[cfg(unix)]
 fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
+#[cfg(unix)]
 fn unit(task: &Task, suffix: &str) -> io::Result<PathBuf> {
     Ok(std::env::home_dir()
         .ok_or_else(|| error("home directory is unavailable"))?
         .join(".config/systemd/user")
         .join(format!("{}.{suffix}", task.unit())))
 }
+#[cfg(unix)]
 fn systemctl(args: &[&str]) -> io::Result<String> {
     run(Command::new("systemctl").arg("--user").args(args))
 }
+#[cfg(unix)]
 fn script(task: &Task) -> io::Result<PathBuf> {
     let dir = home()?.join("task-scripts");
     fs::create_dir_all(&dir)?;
     Ok(dir.join(format!("{}.sh", task.unit())))
 }
+#[cfg(unix)]
 fn owns(line: &str, task: &Task) -> bool {
     line.trim_end().ends_with(&format!("#eirene:{}", task.id))
 }
 
+#[cfg(unix)]
 fn read_cron() -> io::Result<String> {
     let out = capture(Command::new("crontab").arg("-l"), Duration::from_secs(15))?;
     let detail = String::from_utf8_lossy(&out.stderr);
@@ -782,6 +773,7 @@ fn read_cron() -> io::Result<String> {
     }
 }
 
+#[cfg(unix)]
 fn write_cron(table: &str) -> io::Result<()> {
     let path = home()?.join(format!(".crontab-{}", uuid::Uuid::new_v4()));
     let mut file = crate::storage::private_file()
@@ -794,6 +786,7 @@ fn write_cron(table: &str) -> io::Result<()> {
     result.map(drop)
 }
 
+#[cfg(unix)]
 fn cron_fields(schedule: &Schedule) -> String {
     let (hour, minute, minutes) = (schedule.hour, schedule.minute, schedule.minutes);
     match schedule.kind.as_str() {
@@ -809,12 +802,14 @@ fn cron_fields(schedule: &Schedule) -> String {
     }
 }
 
+#[cfg(unix)]
 fn utf8_path(path: PathBuf) -> io::Result<String> {
     path.into_os_string()
         .into_string()
         .map_err(|_| error("scheduler path must be UTF-8"))
 }
 
+#[cfg(unix)]
 fn replace_registration(
     files: &[(&Path, &[u8])],
     apply: impl FnOnce() -> io::Result<()>,
@@ -856,13 +851,16 @@ fn replace_registration(
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
+#[cfg(unix)]
 fn label(task: &Task) -> String {
     format!("com.eirene.{}", task.id)
 }
+#[cfg(unix)]
 fn target(task: &Task) -> String {
     format!("{}/{}", domain(), label(task))
 }
 
+#[cfg(unix)]
 fn plist(task: &Task) -> io::Result<PathBuf> {
     Ok(std::env::home_dir()
         .ok_or_else(|| error("home directory is unavailable"))?
@@ -870,10 +868,12 @@ fn plist(task: &Task) -> io::Result<PathBuf> {
         .join(format!("{}.plist", label(task))))
 }
 
+#[cfg(unix)]
 fn launchctl(args: &[&str]) -> io::Result<String> {
     run(Command::new("launchctl").args(args))
 }
 
+#[cfg(unix)]
 fn launchd_enable(task: &Task, enabled: bool) -> io::Result<()> {
     let path = plist(task)?;
     launchctl(&[if enabled { "enable" } else { "disable" }, &target(task)])?;
@@ -884,6 +884,7 @@ fn launchd_enable(task: &Task, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn launchd_install(task: &Task) -> io::Result<String> {
     if task.timezone != "local" {
         return Err(error("launchd uses the system time zone"));
@@ -942,64 +943,9 @@ fn launchd_install(task: &Task) -> io::Result<String> {
     result?;
     Ok(format!("installed {}", path.display()))
 }
-
 #[cfg(windows)]
 pub fn find(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))])
         .find(|p| p.is_file())
-}
-#[cfg(windows)]
-fn domain() -> String {
-    "Windows".into()
-}
-
-#[cfg(windows)]
-fn windows_task(task: &Task, operation: &str) -> io::Result<String> {
-    if !name_is_safe(&task.id) {
-        return Err(error("invalid routine identifier"));
-    }
-    if operation == "install" && (task.timezone != "local" || task.run_signed_out) {
-        return Err(error(
-            "Windows routines currently require local time and an interactive user",
-        ));
-    }
-    let args = argv(task)?;
-    let schedule = &task.schedule;
-    let mut cmd = Command::new(crate::sandbox::powershell_path()?);
-    // Pass paths as data. Never interpolate workspace or user input into PowerShell source.
-    cmd.env("EIRENE_TASK_NAME",task.unit()).env("EIRENE_OPERATION",operation)
- .env("EIRENE_BINARY",&args[0]).env("EIRENE_ARGS",format!("--routine-home \"{}\" --task \"{}\" --scheduled",args[2],task.id))
- .env("EIRENE_KIND",&schedule.kind).env("EIRENE_DAY",((schedule.weekday+1)%7).to_string())
- .env("EIRENE_AT",format!("{:02}:{:02}",schedule.hour,schedule.minute))
- .env("EIRENE_INTERVAL",schedule.minutes.to_string()).env("EIRENE_ENABLED",task.enabled.to_string())
- .env("EIRENE_BUDGET",task.budget().to_string())
- .args(["-NoProfile","-NonInteractive","-Command",r#"
- $ErrorActionPreference='Stop'
- $name=$env:EIRENE_TASK_NAME
- $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
- $common=@{TaskName=$name;TaskPath='\'}
- switch($env:EIRENE_OPERATION){
- 'install' {
- $action=New-ScheduledTaskAction -Execute $env:EIRENE_BINARY -Argument $env:EIRENE_ARGS
- $trigger=switch($env:EIRENE_KIND){
- 'boot' { New-ScheduledTaskTrigger -AtLogOn -User $user }
- 'daily' { New-ScheduledTaskTrigger -Daily -At $env:EIRENE_AT }
- 'weekly' { New-ScheduledTaskTrigger -Weekly -DaysOfWeek ([DayOfWeek][int]$env:EIRENE_DAY) -At $env:EIRENE_AT }
- 'hourly' { New-ScheduledTaskTrigger -Once -At ([DateTime]::Today.AddHours((Get-Date).Hour+1)) -RepetitionInterval (New-TimeSpan -Hours 1) }
- 'interval' { $span=New-TimeSpan -Minutes ([int]$env:EIRENE_INTERVAL); New-ScheduledTaskTrigger -Once -At ((Get-Date)+$span) -RepetitionInterval $span }
- default {throw 'Invalid task schedule'}
- }
- $settings=New-ScheduledTaskSettingsSet -Disable:($env:EIRENE_ENABLED -eq 'false') -ExecutionTimeLimit (New-TimeSpan -Seconds ([int]$env:EIRENE_BUDGET)) -MultipleInstances Parallel
- $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
- Register-ScheduledTask @common -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
- "Installed $name"
- }
- 'enable' {Enable-ScheduledTask @common|Out-Null}
- 'disable' {Disable-ScheduledTask @common|Out-Null}
- 'remove' {Unregister-ScheduledTask @common -Confirm:$false}
- 'status' {(Get-ScheduledTask @common).State.ToString()}
- }
- "#]);
-    run(&mut cmd).map(|s| s.trim().to_owned())
 }

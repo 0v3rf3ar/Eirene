@@ -1,5 +1,6 @@
 use super::*;
 use crate::mcp::Event;
+#[cfg(unix)]
 use scheduler::Backend;
 
 pub struct Host<'a> {
@@ -37,6 +38,7 @@ impl Host<'_> {
         .map(Option::unwrap_or_default)
     }
 
+    #[cfg(unix)]
     fn need(&mut self, title: &str, items: Vec<Vec<String>>) -> io::Result<String> {
         let answer = self.choose(title, items, "")?;
         if answer.is_empty() {
@@ -46,6 +48,7 @@ impl Host<'_> {
         }
     }
 
+    #[cfg(unix)]
     fn text(&mut self, title: &str) -> io::Result<String> {
         (self.ask)(Event::Text {
             title: title.into(),
@@ -57,14 +60,17 @@ impl Host<'_> {
     }
 }
 
+#[cfg(unix)]
 fn cancel() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "cancelled")
 }
 
+#[cfg(unix)]
 fn row(key: &str, text: &str, hint: &str) -> Vec<String> {
     vec![key.into(), text.into(), hint.into()]
 }
 
+#[cfg(unix)]
 fn access() -> Vec<Vec<String>> {
     vec![
         row(
@@ -80,6 +86,7 @@ fn access() -> Vec<Vec<String>> {
     ]
 }
 
+#[cfg(unix)]
 fn clean_name(text: &str) -> io::Result<String> {
     let swapped: String = text
         .chars()
@@ -103,6 +110,7 @@ fn clean_name(text: &str) -> io::Result<String> {
     Ok(name.chars().take(48).collect())
 }
 
+#[cfg(unix)]
 fn prompt(text: String) -> io::Result<String> {
     if text.chars().count() > 4000 {
         Err(error("that prompt is too long for a scheduled task"))
@@ -111,6 +119,7 @@ fn prompt(text: String) -> io::Result<String> {
     }
 }
 
+#[cfg(unix)]
 fn model(host: &mut Host<'_>, title: &str, task: &mut Task, editing: bool) -> io::Result<()> {
     let config = crate::config::Config::load()?;
     let mut choices = Vec::new();
@@ -196,6 +205,7 @@ fn model(host: &mut Host<'_>, title: &str, task: &mut Task, editing: bool) -> io
     Ok(())
 }
 
+#[cfg(unix)]
 fn description_model(task: &Task) -> String {
     if task.provider.is_empty() {
         "the active provider and model at run time".into()
@@ -245,6 +255,7 @@ pub fn tool_groups(text: &str) -> io::Result<Vec<String>> {
     Ok(groups)
 }
 
+#[cfg(unix)]
 fn choose_tools(host: &mut Host<'_>, title: &str, task: &mut Task) -> io::Result<()> {
     let selected = host.need(
         title,
@@ -277,6 +288,7 @@ fn choose_tools(host: &mut Host<'_>, title: &str, task: &mut Task) -> io::Result
     Ok(())
 }
 
+#[cfg(unix)]
 fn details(task: &Task) -> String {
     format!(
         "  does       {}\n  runs       {}\n  folder     {}\n  workspace  {}\n  access     {}\n  tools      {}\n  MCP        {}\n  skills     {}\n  model      {}",
@@ -298,6 +310,7 @@ fn details(task: &Task) -> String {
     )
 }
 
+#[cfg(unix)]
 fn names(items: &[String]) -> String {
     if items.is_empty() {
         "none".into()
@@ -306,6 +319,7 @@ fn names(items: &[String]) -> String {
     }
 }
 
+#[cfg(unix)]
 fn parse_names(text: &str) -> Vec<String> {
     match text.to_ascii_lowercase().as_str() {
         "all" | "*" | "every" => vec!["*".into()],
@@ -318,6 +332,7 @@ fn parse_names(text: &str) -> Vec<String> {
     }
 }
 
+#[cfg(unix)]
 fn settings_names(
     host: &mut Host<'_>,
     task: &mut Task,
@@ -363,6 +378,7 @@ fn settings_names(
     Ok(())
 }
 
+#[cfg(unix)]
 fn schedule(host: &mut Host<'_>, args: &str) -> io::Result<()> {
     let backend = Backend::detect();
     backend.available()?;
@@ -496,6 +512,7 @@ fn schedule(host: &mut Host<'_>, args: &str) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn when(row: &Value) -> String {
     row["ts"]
         .as_f64()
@@ -505,6 +522,7 @@ fn when(row: &Value) -> String {
         .unwrap_or_else(|| "unknown time".into())
 }
 
+#[cfg(unix)]
 fn run_line(row: &Value) -> String {
     if row["event"] == "skipped" {
         return format!("skipped ({})", row["reason"].as_str().unwrap_or("not run"));
@@ -520,6 +538,7 @@ fn run_line(row: &Value) -> String {
     )
 }
 
+#[cfg(unix)]
 fn recent(task: &Task) -> Vec<Value> {
     history(task)
         .into_iter()
@@ -529,6 +548,7 @@ fn recent(task: &Task) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(unix)]
 fn show_output(host: &mut Host<'_>, task: &Task, run: Option<&Value>) -> io::Result<()> {
     let Some(run) = run else {
         host.say(format!("{} has not run yet", task.name));
@@ -582,6 +602,7 @@ fn show_output(host: &mut Host<'_>, task: &Task, run: Option<&Value>) -> io::Res
     Ok(())
 }
 
+#[cfg(unix)]
 fn update_task(
     id: &str,
     edit: impl FnOnce(&mut Vec<Task>, usize) -> io::Result<()>,
@@ -595,6 +616,7 @@ fn update_task(
     edit(&mut tasks, index)
 }
 
+#[cfg(unix)]
 fn edit_task(host: &mut Host<'_>, mut task: Task) -> io::Result<()> {
     loop {
         let field = host.choose(
@@ -669,6 +691,7 @@ fn edit_task(host: &mut Host<'_>, mut task: Task) -> io::Result<()> {
     }
 }
 
+#[cfg(unix)]
 fn routines(host: &mut Host<'_>) -> io::Result<()> {
     let tasks = tasks()?;
     if tasks.is_empty() {
@@ -838,18 +861,27 @@ fn routines(host: &mut Host<'_>) -> io::Result<()> {
 
 pub fn command_args(input: &str) -> Option<(&'static str, &str)> {
     let (command, args) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
-    ["schedule", "routines", "sandbox", "permissions", "doctor"]
-        .into_iter()
-        .find(|name| {
-            command
-                .strip_prefix('/')
-                .is_some_and(|command| command.eq_ignore_ascii_case(name))
-        })
-        .map(|name| (name, args.trim()))
+    [
+        #[cfg(unix)]
+        "schedule",
+        #[cfg(unix)]
+        "routines",
+        "sandbox",
+        "permissions",
+        "doctor",
+    ]
+    .into_iter()
+    .find(|name| {
+        command
+            .strip_prefix('/')
+            .is_some_and(|command| command.eq_ignore_ascii_case(name))
+    })
+    .map(|name| (name, args.trim()))
 }
 
 pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
     match name {
+        #[cfg(unix)]
         "schedule" => match schedule(host, args) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 host.say("cancelled");
@@ -857,6 +889,7 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
             }
             result => result,
         },
+        #[cfg(unix)]
         "routines" => routines(host),
         "doctor" => {
             let (text, _) = crate::diagnostics::slash(host.workspace, args)?;

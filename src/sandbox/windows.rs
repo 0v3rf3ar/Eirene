@@ -10,6 +10,7 @@ use std::{
 };
 use windows_sys::Win32::{Storage::FileSystem::*, System::JobObjects::*};
 
+pub(crate) mod container;
 const LIMIT: usize = 256 * 1024;
 
 fn denied() -> io::Error {
@@ -205,6 +206,9 @@ pub(super) fn files(root: &Path, tool: &str, args: &serde_json::Value) -> io::Re
 }
 
 pub(crate) fn job(process: &std::process::Child) -> io::Result<OwnedHandle> {
+    job_handle(process.as_raw_handle())
+}
+fn job_handle(process: windows_sys::Win32::Foundation::HANDLE) -> io::Result<OwnedHandle> {
     // SAFETY: unnamed, non-inheritable job. OwnedHandle closes it on every exit.
     unsafe {
         let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -220,7 +224,7 @@ pub(crate) fn job(process: &std::process::Child) -> io::Result<OwnedHandle> {
             (&raw const info).cast(),
             size_of_val(&info) as u32,
         ) == 0
-            || AssignProcessToJobObject(raw, process.as_raw_handle()) == 0
+            || AssignProcessToJobObject(raw, process) == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -281,9 +285,9 @@ mod tests {
         for writable in [false, true] {
             assert_eq!(
                 unix_shell(&cwd, &cwd, "exit 0", writable, true, false)
-                    .unwrap_err()
-                    .kind(),
-                io::ErrorKind::PermissionDenied
+                    .unwrap()
+                    .get_program(),
+                env::current_exe().unwrap()
             );
         }
         assert!(unix_shell(&cwd, &cwd, "exit 0", true, true, true).is_ok());

@@ -166,7 +166,11 @@ const SHORTCUTS: &[(&str, &str, &str)] = &[
     (
         "Ctrl + D",
         "Exit",
-        "Leave Eirene when idle. Use /bg instead if you need to keep a session running in the background.",
+        if cfg!(windows) {
+            "Leave Eirene when idle."
+        } else {
+            "Leave Eirene when idle. Use /bg instead if you need to keep a session running in the background."
+        },
     ),
 ];
 
@@ -715,13 +719,18 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/doctor\n/doctor --json\n/doctor --live-mcp\n/doctor --json --live-mcp",
         ),
         "/pwd" => (
-            "Print the full path of the active workspace. Check this before reviewing Git changes, managing workspace notes or scheduling a routine.",
+            if cfg!(windows) {
+                "Print the full path of the active workspace."
+            } else {
+                "Print the full path of the active workspace. Check this before reviewing Git changes, managing workspace notes or scheduling a routine."
+            },
             "/pwd",
         ),
         "/help" => (
             "Press F1 to browse commands. Type a name, alias or keyword to filter. Use ↑ and ↓ to select, Enter to read details and Esc to go back. In chat, type / and press Tab to complete a command.",
             "/help\n/keybindings",
         ),
+        #[cfg(unix)]
         "/bg" => (
             "Return to the shell while this session keeps running. List detached sessions with eirene ls and reconnect with eirene --resume ID.",
             "/bg",
@@ -759,7 +768,11 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/restart",
         ),
         "/exit" => (
-            "Leave the terminal interface. Ctrl + D also exits. Use /bg instead when you need the session to keep running.",
+            if cfg!(windows) {
+                "Leave the terminal interface. Ctrl + D also exits."
+            } else {
+                "Leave the terminal interface. Ctrl + D also exits. Use /bg instead when you need the session to keep running."
+            },
             "/exit",
         ),
         "/memory" => (
@@ -782,10 +795,12 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "Choose a web search provider and enter the API key in the dedicated prompt. Leave keys out of slash commands and chat history.",
             "/search-api",
         ),
+        #[cfg(unix)]
         "/schedule" => (
             "Set up a recurring routine with the system scheduler. Supply the task now or enter it in the wizard, then choose a name, working directory and schedule.",
             "/schedule\n/schedule Summarize recent commits",
         ),
+        #[cfg(unix)]
         "/routines" => (
             "Inspect scheduled routines, previous runs and saved outputs. Create a routine with /schedule if the list is empty.",
             "/routines",

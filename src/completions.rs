@@ -81,7 +81,11 @@ fn candidates(words: &[&str]) -> Vec<String> {
     match words {
         [] => {
             let mut out = list("sessions ls completions doctor");
-            out.extend(list("mcp plugin plugins skill skills --task"));
+            #[cfg(windows)]
+            out.retain(|name| name != "ls");
+            out.extend(list("mcp plugin plugins skill skills"));
+            #[cfg(unix)]
+            out.push("--task".into());
             out.extend(list(OPTIONS));
             out
         }
