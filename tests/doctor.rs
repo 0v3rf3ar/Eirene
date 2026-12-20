@@ -224,17 +224,19 @@ fn windows_writeback() {
         .env("EIRENE_HOME", f.0.join("data"))
         .env("EIRENE_APPCONTAINER_POLICY", policy.to_string())
         .arg("--internal-appcontainer")
-        .arg(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"))
+        .arg(
+            PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                .join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+        )
         .args([
-            "/d",
-            "/s",
-            "/c",
-            concat!(
-                "echo create result.txt && echo written>result.txt",
-                " && echo overwrite original.txt && echo changed>original.txt",
-                " && echo delete remove.txt && del remove.txt",
-                " && echo create empty directory && mkdir empty",
-            ),
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            r#"$ErrorActionPreference = 'Stop'
+[IO.File]::WriteAllText('result.txt', 'written')
+[IO.File]::WriteAllText('original.txt', 'changed')
+[IO.File]::Delete('remove.txt')
+$null = [IO.Directory]::CreateDirectory('empty')"#,
         ])
         .output()
         .unwrap();

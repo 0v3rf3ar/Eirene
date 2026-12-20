@@ -121,6 +121,10 @@ impl Profile {
             .arg("/grant")
             .arg(format!("*{sid}:{inherit}{perms}"));
         if write {
+            // Allow deletion via the parent directory within writable copies.
+            if path.is_dir() {
+                cmd.arg(format!("*{sid}:(CI)(DC)"));
+            }
             // The snapshot already contains files. Label existing entries as
             // well as setting inheritance for files the child creates.
             let label = Command::new(&exe)
