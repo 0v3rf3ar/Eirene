@@ -202,6 +202,7 @@ pub fn user_shell(
     }
 }
 
+#[cfg(unix)]
 fn capture(command: &mut Command, limit: Duration) -> io::Result<Output> {
     capture_with_input(command, limit, Stdio::null())
 }

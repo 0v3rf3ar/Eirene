@@ -116,12 +116,21 @@ impl Profile {
         let inherit = if path.is_dir() { "(OI)(CI)" } else { "" };
         let exe = PathBuf::from(env::var_os("SystemRoot").ok_or_else(denied)?)
             .join("System32/icacls.exe");
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&exe);
         cmd.arg(path)
             .arg("/grant")
             .arg(format!("*{sid}:{inherit}{perms}"));
         if write {
-            cmd.arg("/setintegritylevel").arg(format!("{inherit}L"));
+            let label = Command::new(&exe)
+                .arg(path)
+                .arg("/setintegritylevel")
+                .arg(format!("{inherit}L"))
+                .output()?;
+            if !label.status.success() {
+                return Err(io::Error::other(format!(
+                    "Sandbox integrity label: {label:?}"
+                )));
+            }
         }
         let result = cmd.output()?;
         if !result.status.success() {
@@ -289,6 +298,7 @@ pub(crate) fn run() -> io::Result<i32> {
     let policy: Policy = serde_json::from_str(&env::var(SPEC).map_err(|_| denied())?)?;
     let profile = Profile::new()?;
     let mut snapshot = snapshot::Snapshot::new()?;
+    profile.grant(&snapshot.root, false)?;
     snapshot.add(&profile, &policy.workspace, policy.writable)?;
     for path in &policy.writes {
         snapshot.add(&profile, path, true)?;
@@ -355,6 +365,7 @@ pub(crate) fn run() -> io::Result<i32> {
     Ok(code)
 }
 
+#[cfg(not(test))]
 pub(crate) fn probe() -> io::Result<()> {
     let fixture = snapshot::Snapshot::new()?;
     let dir = fixture.root.join("probe");

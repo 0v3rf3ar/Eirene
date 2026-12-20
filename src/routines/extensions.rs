@@ -1,5 +1,7 @@
 use super::*;
-use std::process::{Child, ChildStdin, Stdio};
+#[cfg(unix)]
+use std::process::ChildStdin;
+use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
@@ -364,6 +366,7 @@ mod skill_tests {
 
 struct StdioServer {
     child: Child,
+    #[cfg(unix)]
     input: ChildStdin,
     replies: Receiver<Value>,
     next: u64,
@@ -476,6 +479,7 @@ impl StdioServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = command.spawn()?;
+        #[cfg(unix)]
         let input = child.stdin.take().unwrap();
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
         let (send, replies) = mpsc::sync_channel(32);
@@ -495,6 +499,7 @@ impl StdioServer {
         });
         Ok(Self {
             child,
+            #[cfg(unix)]
             input,
             replies,
             next: 0,
@@ -502,8 +507,16 @@ impl StdioServer {
     }
 
     fn send(&mut self, message: Value) -> io::Result<()> {
-        serde_json::to_writer(&mut self.input, &message)?;
-        self.input.write_all(b"\n")
+        #[cfg(unix)]
+        let input = &mut self.input;
+        #[cfg(windows)]
+        let input = self
+            .child
+            .stdin
+            .as_mut()
+            .ok_or_else(|| error("MCP stdin closed"))?;
+        serde_json::to_writer(&mut *input, &message)?;
+        input.write_all(b"\n")
     }
 
     fn request(&mut self, method: &str, params: Value, deadline: Instant) -> io::Result<Value> {
@@ -536,6 +549,19 @@ impl StdioServer {
 
 impl Drop for StdioServer {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            // Give stdio servers EOF so the broker can commit writable grants
+            // and release the AppContainer profile before forcing termination.
+            drop(self.child.stdin.take());
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

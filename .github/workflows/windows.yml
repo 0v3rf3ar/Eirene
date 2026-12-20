@@ -14,6 +14,10 @@ jobs:
       EIRENE_HOME: ${{ github.workspace }}\.test-eirene
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          package-manager-cache: false
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests

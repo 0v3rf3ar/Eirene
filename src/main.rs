@@ -810,7 +810,7 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 #[cfg(windows)]
                 if matches!(
                     command.to_ascii_lowercase().as_str(),
-                    "/bg" | "/schedule" | "/routines"
+                    "/bg" | "/background" | "/schedule" | "/routines"
                 ) {
                     return Err(format!("{command} is unavailable on Windows").into());
                 }

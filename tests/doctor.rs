@@ -205,6 +205,12 @@ fn windows_appcontainer() {
     let f = Fixture::new();
     let result = f.run(&["--sandbox", "read-only", "-p", "/sandbox"]);
     assert!(result.status.success(), "{result:?}");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_writeback() {
+    let f = Fixture::new();
     let result=Command::new(env!("CARGO_BIN_EXE_eirene"))
         .current_dir(&f.0)
         .env("EIRENE_HOME",f.0.join("data"))
@@ -235,6 +241,23 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
 });
 "#).unwrap();
     fs::write(f.0.join("data/config.json"),serde_json::json!({"mcp_servers":{"demo":{"command":"node","args":["server.js"],"env":{"DEMO":"yes"}}},"mcp_enabled":{"demo":true}}).to_string()).unwrap();
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("node.exe"))
+        .find(|path| path.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    let policy = serde_json::json!({"workspace":f.0,"writable":false,"reads":[node],"writes":[],"environment":{"DEMO":"yes"},"network":false});
+    let direct = Command::new(env!("CARGO_BIN_EXE_eirene"))
+        .current_dir(&f.0)
+        .env("EIRENE_HOME", f.0.join("data"))
+        .env("EIRENE_APPCONTAINER_POLICY", policy.to_string())
+        .arg("--internal-appcontainer")
+        .arg(node)
+        .arg("server.js")
+        .output()
+        .unwrap();
+    assert!(direct.status.success(), "{direct:?}");
     let report = f.report(&["doctor", "--live-mcp", "--json"]);
     assert_eq!(report["mcp_servers"][0]["status"], "connected", "{report}");
     assert_eq!(report["mcp_servers"][0]["tools"], 1);

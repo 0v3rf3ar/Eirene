@@ -18,7 +18,14 @@ impl Drop for Snapshot {
 }
 impl Snapshot {
     pub fn new() -> io::Result<Self> {
-        let root = env::temp_dir().join(format!("eirene-{}", uuid::Uuid::new_v4()));
+        // Short 8.3 aliases require ancestor enumeration that AppContainer denies.
+        let temp = env::temp_dir().canonicalize()?;
+        let root = Path::new(
+            temp.to_str()
+                .ok_or_else(denied)?
+                .trim_start_matches(r"\\?\"),
+        )
+        .join(format!("eirene-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root)?;
         Ok(Self {
             root,

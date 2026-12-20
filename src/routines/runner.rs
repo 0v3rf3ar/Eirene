@@ -3,9 +3,6 @@ use std::ffi::OsString;
 use std::time::Instant;
 
 pub(super) fn start(task: &Task) -> io::Result<()> {
-    #[cfg(windows)]
-    use crate::windows_process::ProcessGroup;
-    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     let mut child = Command::new(std::env::current_exe()?)

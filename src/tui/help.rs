@@ -817,6 +817,17 @@ fn guide(name: &str) -> (&'static str, &'static str) {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_available_commands() {
+        let browser = Browser::new(true, true);
+        for name in ["/bg", "/background", "/schedule", "/routines"] {
+            assert!(!browser.matches().iter().any(|topic| topic.name == name));
+            assert!(crate::routines::command_args(name).is_none());
+        }
+        assert!(browser.matches().iter().any(|topic| topic.name == "/ps"));
+    }
+
     #[test]
     fn every_topic_has_a_guide_and_fits_after_resize() {
         let mut browser = Browser::new(true, true);

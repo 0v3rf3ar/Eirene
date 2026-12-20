@@ -615,6 +615,7 @@ pub(super) fn live_call(
     Ok(agent.status().to_string())
 }
 
+#[cfg(unix)]
 pub(super) fn stop_live(workspace: &Path, parent: &str) {
     let mut agents = AGENTS.lock().unwrap();
     agents.retain(|_, agent| {
