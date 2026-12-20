@@ -19,14 +19,20 @@ fn denied() -> io::Error {
     )
 }
 
-// Keep directories open without write/delete sharing while walking the path.
+// Pin directories against rename and deletion. Windows opens the destination
+// directory for writing when atomically renaming a staged file into it.
+// Regular files remain protected against concurrent writes and deletion.
 // Never follow a junction, short-name alias or final symlink.
 pub(crate) fn open(path: &Path, directory: bool, write: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
         .write(write)
-        .share_mode(FILE_SHARE_READ)
+        .share_mode(if directory {
+            FILE_SHARE_READ | FILE_SHARE_WRITE
+        } else {
+            FILE_SHARE_READ
+        })
         .custom_flags(
             FILE_FLAG_OPEN_REPARSE_POINT
                 | if directory {

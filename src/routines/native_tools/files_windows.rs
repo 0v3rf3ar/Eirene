@@ -139,6 +139,10 @@ pub(super) fn commit(
     }
     let target = child(dir, name)?;
     crate::storage::replace(&target, contents, || {
+        // Check the pinned parent again before publishing the staged file.
+        if child(dir, name)? != target || dir.metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(error("Destination directory changed during editing"));
+        }
         if let Some(expected) = expected {
             if read_at(dir, name, MAX_EDIT_BYTES)? != expected {
                 return Err(error("File changed during editing"));
