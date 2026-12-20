@@ -586,7 +586,7 @@ fn approval_icon(tool: &str, accessible: bool) -> &'static str {
         name if name.starts_with("mcp_") => ("⚙︎", "K"),
         "request_full_access" => ("⚿", "K"),
         "run_command" | "start_process" | "stop_process" | "execution" | "Bash" => ("⌘", "$"),
-        "write_file" | "edit_file" | "edit_files" => ("✎", "E"),
+        "write_file" | "edit_file" | "edit_files" | "apply_patch" => ("✎", "E"),
         "web_fetch" | "web_search" | "WebFetch" | "WebSearch" | "http_request"
         | "browser_inspect" | "browser_interact" | "browser_screenshot" => ("ᯤ", "@"),
         _ => ("ⓘ", "i"),
@@ -3632,6 +3632,18 @@ pub fn run(
                         && chat.transcript_scroll.is_some() =>
                 {
                     chat.scroll_transcript(key.code, 0);
+                    repaint = true;
+                }
+                Event::Key(key)
+                    if key.kind != KeyEventKind::Release
+                        && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+                        && matches!(chat.picker.as_ref().map(|p| &p.kind),
+                            Some(PickKind::Approval { tool, .. }) if tool == "apply_patch") =>
+                {
+                    let page = frame
+                        .as_ref()
+                        .map_or(1, |f| f.transcript_rows.saturating_sub(2).max(1));
+                    chat.scroll_transcript(key.code, page);
                     repaint = true;
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release && chat.picker.is_some() => {

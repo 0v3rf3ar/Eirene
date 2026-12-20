@@ -578,3 +578,47 @@ fn windows_edit_and_read_round_trip() {
         f.fail("write_file", json!({"path":path,"content":"blocked"}));
     }
 }
+
+#[test]
+fn patch_preview_lists_files_and_leaves_contents_untouched_until_applied() {
+    let f = Fixture::new();
+    fs::write(f.work.join("source"), "old\n").unwrap();
+    fs::write(f.work.join("obsolete"), "gone\n").unwrap();
+    let patch = "*** Begin Patch\n*** Update File: source\n@@\n-old\n+new\n*** Delete File: obsolete\n*** Add File: added\n+created\n*** End Patch";
+    let diff = preview_patch(
+        &f.work,
+        patch,
+        Instant::now() + Duration::from_secs(5),
+        None,
+    )
+    .unwrap();
+    for input in [patch, &diff] {
+        patch_paths(&f.work, input, Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            crate::tool_cards::label("apply_patch", &json!({"patch": input}), &f.work),
+            "added, obsolete, source"
+        );
+    }
+    let cards = crate::tool_cards::patch_changes(&diff, "fallback");
+    assert_eq!(cards.len(), 3);
+    for path in ["source", "obsolete", "added"] {
+        assert!(
+            cards
+                .iter()
+                .any(|card| card["path"] == path && card["action"] == "Waiting")
+        );
+    }
+    assert!(diff.contains("-old\n+new"));
+    assert!(diff.contains("-gone"));
+    assert!(diff.contains("+created"));
+    assert_eq!(fs::read_to_string(f.work.join("source")).unwrap(), "old\n");
+    assert!(f.work.join("obsolete").exists());
+    assert!(!f.work.join("added").exists());
+    f.ok("apply_patch", json!({"patch": diff}));
+    assert_eq!(fs::read_to_string(f.work.join("source")).unwrap(), "new\n");
+    assert!(!f.work.join("obsolete").exists());
+    assert_eq!(
+        fs::read_to_string(f.work.join("added")).unwrap(),
+        "created\n"
+    );
+}

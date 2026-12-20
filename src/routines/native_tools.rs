@@ -11,7 +11,7 @@ mod tests;
 
 use super::*;
 pub(crate) use files::{open_workspace_path, read_at, write_at};
-pub(crate) use patch::patch_paths;
+pub(crate) use patch::{patch_paths, preview_patch};
 use std::time::Instant;
 
 pub(super) fn isolated(workspace: &Path, writable: bool) -> io::Result<Command> {

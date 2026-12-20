@@ -26,6 +26,7 @@ pub struct InteractiveTools<'a> {
 
 fn approval_title(name: &str, label: &str) -> String {
     match name {
+        "apply_patch" => label.to_owned(),
         "run_command" => format!("run {label}"),
         "request_full_access" => "allow full host access for this response".into(),
         _ if label.is_empty()
@@ -353,8 +354,10 @@ impl<'a> InteractiveTools<'a> {
         Ok(Some(results))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn call(
         &self,
+        id: &str,
         name: &str,
         args: &Value,
         ui: &ToolUi<'_>,
@@ -446,6 +449,7 @@ impl<'a> InteractiveTools<'a> {
                     }
                     _ => false,
                 });
+        let mut reviewed = None;
         if needs_approval {
             let Some(approve) = ui.approve else {
                 return Ok(failure("This action requires interactive approval."));
@@ -461,6 +465,23 @@ impl<'a> InteractiveTools<'a> {
             } else {
                 approval_title(&display_name, &label)
             });
+            if name == "apply_patch" {
+                let diff = match native_tools::preview_patch(
+                    &self.workspace,
+                    args["patch"].as_str().unwrap_or_default(),
+                    self.deadline(),
+                    cancel,
+                ) {
+                    Ok(diff) => diff,
+                    Err(err) => return Ok(failure(&err.to_string())),
+                };
+                (ui.activity)(json!({
+                    "activity": "waiting", "id": id, "name": name,
+                    "changes": crate::tool_cards::patch_changes(&diff, &label)
+                }));
+                // Execute the same unified hunks that were displayed for review.
+                reviewed = Some(serde_json::json!({"patch": diff}));
+            }
             match approve(Approval {
                 title,
                 reason: crate::terminal_text(requested.unwrap_or_default()),
@@ -498,6 +519,7 @@ impl<'a> InteractiveTools<'a> {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
+        let args = reviewed.as_ref().unwrap_or(args);
         if matches!(name, "plan" | "remember") {
             let result = if name == "plan" {
                 crate::plans::apply(&self.workspace, &self.session, args)
@@ -678,6 +700,7 @@ mod tests {
             approval_title("mcp__calendar__events", "mcp__calendar__events"),
             "mcp__calendar__events"
         );
+        assert_eq!(approval_title("apply_patch", "a, b"), "a, b");
         assert_eq!(approval_choices(true)[1].1, "allow edits for this session");
         assert_eq!(
             approval_choices(false)[1].1,

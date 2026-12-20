@@ -127,6 +127,19 @@ pub(crate) fn patch_paths(
     Ok(paths.into_iter().collect())
 }
 
+pub(crate) fn preview_patch(
+    workspace: &Path,
+    patch: &str,
+    deadline: Instant,
+    cancel: Option<&crate::cancellation::Cancellation>,
+) -> io::Result<String> {
+    if custom(patch) {
+        parse(workspace, patch)?.unified(workspace, deadline, cancel)
+    } else {
+        Ok(patch.to_owned())
+    }
+}
+
 pub(super) fn apply(
     workspace: &Path,
     patch: &str,

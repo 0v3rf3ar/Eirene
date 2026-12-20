@@ -56,6 +56,13 @@ pub fn label(name: &str, args: &Value, workspace: &std::path::Path) -> String {
         "list_mcp_resources" | "list_mcp_resource_templates" | "read_mcp_resource" => {
             get("uri").or_else(|| get("server")).unwrap_or(name).into()
         }
+        "apply_patch" => crate::routines::native_tools::patch_paths(
+            workspace,
+            args["patch"].as_str().unwrap_or_default(),
+            std::time::Duration::from_secs(5),
+        )
+        .map(|paths| paths.join(", "))
+        .unwrap_or_else(|_| "invalid patch".into()),
         "edit_files" => {
             let mut paths = Vec::new();
             for item in args["edits"].as_array().into_iter().flatten() {
@@ -283,6 +290,53 @@ pub fn file_change(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Op
     }))
 }
 
+pub fn patch_changes(diff: &str, fallback: &str) -> Vec<Value> {
+    // Traditional unified diffs omit the Git header. Require a following hunk
+    // so removed and added code resembling file headers stays in the hunk.
+    static HEADER: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(?m)^diff --git |^--- [^\n]*\n\+\+\+ [^\n]*\n@@ -").unwrap()
+    });
+    let mut starts = Vec::new();
+    let mut git_header = false;
+    for header in HEADER.find_iter(diff) {
+        let git = header.as_str().starts_with("diff --git ");
+        if git || !git_header {
+            starts.push(header.start());
+        }
+        git_header = git;
+    }
+    starts.push(diff.len());
+    starts
+        .windows(2)
+        .map(|range| {
+            let section = &diff[range[0]..range[1]];
+            let mut path = fallback.to_owned();
+            for line in section.lines().take_while(|line| !line.starts_with("@@ ")) {
+                if let Some(raw) = line
+                    .strip_prefix("+++ ")
+                    .or_else(|| line.strip_prefix("--- "))
+                {
+                    let raw = raw.split('\t').next().unwrap_or(raw);
+                    if raw != "/dev/null" {
+                        let decoded =
+                            serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.into());
+                        path = decoded
+                            .split_once('/')
+                            .map_or(decoded.as_str(), |(_, p)| p)
+                            .to_owned();
+                    }
+                } else if let Some(to) = line.strip_prefix("rename to ") {
+                    path = serde_json::from_str(to).unwrap_or_else(|_| to.into());
+                }
+            }
+            let hunks = section
+                .find("\n@@ ")
+                .map_or("", |start| &section[start + 1..]);
+            saved_change(&path, hunks, "Waiting")
+        })
+        .collect()
+}
+
 pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
     static HUNK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("diff hunk")
@@ -348,10 +402,15 @@ fn change_card(changes: &[Value], error: Option<&str>, accessible: bool) -> Valu
         let path = crate::tui::safe_paste(change["path"].as_str().unwrap_or_default());
         let action = change["action"].as_str().unwrap_or("Update");
         text.push(format!("{bullet} {action}({path})"));
+        let dot = if action == "Waiting" {
+            0xffff55u32
+        } else {
+            0x55ff55u32
+        };
         let start = bullet.len() + 1;
         let label = start + action.len() + 1;
         paint.push(json!({"sign": " ", "spans": [
-            [0, bullet.len(), 0x55ff55u32, "bold"],
+            [0, bullet.len(), dot, "bold"],
             [start, start + action.len(), null, "bold"],
             [label, label + path.len(), null, "underline"]
         ]}));
@@ -611,6 +670,30 @@ mod tests {
         assert!(hidden("poll_process") && hidden("list_processes"));
         assert!(hidden("stop_process") && hidden("write_stdin"));
         assert!(!hidden("run_command") && !hidden("start_process"));
+    }
+
+    #[test]
+    fn patch_waiting_uses_the_completed_diff_layout_with_a_yellow_dot() {
+        let diff = "--- a/.hidden/MAP.md\n+++ b/.hidden/MAP.md\n@@ -1 +1 @@\n-old\n+new\n";
+        let mut event = json!({"name":"apply_patch","changes":patch_changes(diff, "fallback")});
+        let waiting = presentation(&event, false, false).unwrap();
+        let text = waiting["collapsed"].as_str().unwrap();
+        assert_eq!(text.lines().next(), Some("• Waiting(.hidden/MAP.md)"));
+        assert_eq!(
+            waiting["diff_rows"][0]["spans"][0],
+            json!([0, "•".len(), 0xffff55u32, "bold"])
+        );
+        assert_eq!(waiting["diff_rows"][2]["sign"], "-");
+        assert_eq!(waiting["diff_rows"][3]["sign"], "+");
+        event["changes"][0] = file_change(
+            std::path::Path::new(".hidden/MAP.md"),
+            Some(b"old\n"),
+            b"new\n",
+        )
+        .unwrap();
+        let finished = presentation(&event, true, false).unwrap();
+        assert_eq!(finished["collapsed"], text.replacen("Waiting", "Update", 1));
+        assert_eq!(finished["diff_rows"][0]["spans"][0][2], 0x55ff55u32);
     }
 
     #[test]
