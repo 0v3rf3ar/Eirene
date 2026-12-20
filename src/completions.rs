@@ -81,9 +81,7 @@ fn candidates(words: &[&str]) -> Vec<String> {
     match words {
         [] => {
             let mut out = list("sessions ls completions doctor");
-            if cfg!(unix) {
-                out.extend(list("mcp plugin plugins skill skills --task"))
-            }
+            out.extend(list("mcp plugin plugins skill skills --task"));
             out.extend(list(OPTIONS));
             out
         }
@@ -199,7 +197,6 @@ fn local(kind: &str) -> Vec<String> {
             keys(&data["mcp_servers"]);
             keys(&data["extensions"]["mcp_servers"]);
             keys(&json(Path::new(".mcp.json"))["mcpServers"]);
-            #[cfg(unix)]
             if let Ok(dir) = env::current_dir() {
                 let key = crate::routines::extensions::workspace_key(&dir);
                 for root in [&data, &data["extensions"]] {
@@ -225,7 +222,7 @@ mod tests {
     #[test]
     fn contexts() {
         assert!(candidates(&[]).contains(&"--resume".into()));
-        assert_eq!(candidates(&[]).contains(&"mcp".into()), cfg!(unix));
+        assert!(candidates(&[]).contains(&"mcp".into()));
         assert!(candidates(&["mcp", "add", "-t"]).contains(&"stdio".into()));
         assert!(candidates(&["--provider"]).contains(&"chatgpt-plan".into()));
         assert_eq!(candidates(&["sessions", "import"]), ["@files"]);

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, Write};
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -314,6 +315,9 @@ fn edit_lock() -> io::Result<File> {
     let file = crate::storage::private_file()
         .create(true)
         .open(home.join("tasks.lock"))?;
+    #[cfg(windows)]
+    file.lock()?;
+    #[cfg(unix)]
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -355,6 +359,9 @@ fn record(task: &Task, event: &str, mut details: Value) -> io::Result<()> {
         .create(true)
         .append(true)
         .open(path)?;
+    #[cfg(windows)]
+    file.lock()?;
+    #[cfg(unix)]
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -376,11 +383,19 @@ fn activity(task: &Task, shared: bool) -> io::Result<File> {
     let file = crate::storage::private_file()
         .create(true)
         .open(dir.join(format!("{}.active", task.id)))?;
+    #[cfg(windows)]
+    if shared {
+        file.lock_shared()?;
+    } else {
+        file.try_lock().map_err(io::Error::from)?;
+    }
+    #[cfg(unix)]
     let operation = if shared {
         libc::LOCK_SH
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
+    #[cfg(unix)]
     if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
         let error = io::Error::last_os_error();
         if error.kind() == io::ErrorKind::WouldBlock {
@@ -405,6 +420,7 @@ impl RunLock {
         let _lock = edit_lock()?;
         let path = run_lock_path(task)?;
         fs::create_dir_all(path.parent().unwrap())?;
+        #[cfg(unix)]
         if let Ok(file) = File::open(&path) {
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 let error = io::Error::last_os_error();
@@ -435,12 +451,24 @@ impl RunLock {
                 fs::remove_file(&path)?;
             }
         }
-        let file = match crate::storage::private_file().create_new(true).open(&path) {
+        #[cfg(windows)]
+        let mut options = crate::storage::private_file();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(0).custom_flags(0x04000000);
+        }
+        #[cfg(unix)]
+        let mut options = crate::storage::private_file();
+        let file = match options.create_new(true).open(&path) {
+            #[cfg(windows)]
+            Err(e) if e.raw_os_error() == Some(32) => return Ok(None),
             Ok(file) => file,
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
             Err(error) => return Err(error),
         };
         let mut lock = Self { path, file };
+        #[cfg(unix)]
         if unsafe { libc::flock(lock.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             return Err(io::Error::last_os_error());
         }

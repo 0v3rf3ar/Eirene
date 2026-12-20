@@ -24,24 +24,18 @@ pub struct Session {
 pub struct Transcript {
     pub session: Session,
     pub messages: Vec<TranscriptMessage>,
-    #[cfg(unix)]
     #[serde(skip)]
     pub model: Option<String>,
-    #[cfg(unix)]
     #[serde(skip)]
     pub provider: Option<String>,
-    #[cfg(unix)]
     #[serde(skip)]
     pub tool_rows: Vec<(usize, SavedTool)>,
-    #[cfg(unix)]
     #[serde(skip)]
     pub turn_note: Option<String>,
-    #[cfg(unix)]
     #[serde(skip)]
     pub previous_turns: u64,
 }
 
-#[cfg(unix)]
 pub struct SavedTool {
     pub summary: String,
     pub output: String,
@@ -303,7 +297,6 @@ impl SessionExport {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
         let mut data = Vec::new();
         if path
@@ -590,7 +583,6 @@ mod titles;
 mod usage;
 pub(crate) use usage::counters;
 pub use usage::usage;
-#[cfg(unix)]
 pub use usage::{SessionUsage, TokenTotals};
 
 fn session_path(directory: &Path, id: &str) -> io::Result<PathBuf> {
@@ -662,20 +654,13 @@ pub fn resolve_id(directory: &Path, id: &str) -> io::Result<String> {
 
 fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
     let mut messages = Vec::new();
-    #[cfg(unix)]
     let (mut runtime, mut model, mut provider) = (None, None, None);
-    #[cfg(unix)]
     let mut tool_rows = Vec::new();
-    #[cfg(unix)]
     let mut pending = std::collections::BTreeMap::new();
-    #[cfg(unix)]
     let mut sandbox = String::new();
-    #[cfg(unix)]
     let mut turn_note = None;
-    #[cfg(unix)]
     let mut turn_counts = TurnCounts::default();
     let session = read_session(id, reader, |record| {
-        #[cfg(unix)]
         {
             turn_counts.record(record);
             let kind = field(record, "t");
@@ -729,7 +714,6 @@ fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
         }
     })?
     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "saved session has no metadata"))?;
-    #[cfg(unix)]
     if runtime != Some(true) {
         model = None;
         provider = None;
@@ -737,19 +721,13 @@ fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
     Ok(Transcript {
         session,
         messages,
-        #[cfg(unix)]
         model,
-        #[cfg(unix)]
         provider,
-        #[cfg(unix)]
         tool_rows,
-        #[cfg(unix)]
         turn_note,
-        #[cfg(unix)]
         previous_turns: turn_counts.total(),
     })
 }
-#[cfg(unix)]
 fn saved_turn_note(record: &Value) -> Option<String> {
     let seconds = record["seconds"]
         .as_f64()
@@ -767,7 +745,6 @@ fn saved_turn_note(record: &Value) -> Option<String> {
     )
 }
 
-#[cfg(unix)]
 pub fn format_turn_note(
     seconds: f64,
     output: u64,
@@ -835,7 +812,6 @@ pub fn format_turn_note(
     Some(note)
 }
 
-#[cfg(unix)]
 pub fn elapsed_label(total: u64) -> String {
     match total {
         0..60 => format!("{total}s"),
@@ -844,7 +820,6 @@ pub fn elapsed_label(total: u64) -> String {
     }
 }
 
-#[cfg(unix)]
 fn tool_summary(
     record: &Value,
     kind: &str,
@@ -939,7 +914,6 @@ pub struct PromptSession {
     initial_snapshot: Option<Vec<u8>>,
 }
 
-#[cfg(unix)]
 pub fn clear(directory: &Path, id: &str) -> io::Result<()> {
     let path = session_path(directory, id)?;
     let _lock = lock_session(&path, id)?;
@@ -949,7 +923,6 @@ pub fn clear(directory: &Path, id: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(unix)]
 pub fn save_background(directory: &Path, id: &str, record: &Value) -> io::Result<()> {
     let path = session_path(directory, id)?;
     let _lock = lock_session(&path, id)?;
@@ -968,7 +941,6 @@ pub fn save_background(directory: &Path, id: &str, record: &Value) -> io::Result
     })
 }
 
-#[cfg(unix)]
 pub fn undo_recovery(directory: &Path, id: &str, workspace: &Path) -> io::Result<String> {
     let path = session_path(directory, id)?;
     let _lock = lock_session(&path, id)?;
@@ -1053,12 +1025,10 @@ fn lock_session(path: &Path, id: &str) -> io::Result<SessionLock> {
     Ok(lock)
 }
 
-#[cfg(unix)]
 pub fn aside_history(directory: &Path, id: &str) -> io::Result<Vec<TranscriptMessage>> {
     Ok(prompt_history(&replayed_messages(directory, id)?))
 }
 
-#[cfg(unix)]
 pub fn replayed_messages(directory: &Path, id: &str) -> io::Result<Vec<Value>> {
     let log = fs::read(session_path(directory, id)?)?;
     read_replayed(id, &log[..]).map(|(_, messages)| messages)
@@ -1119,7 +1089,6 @@ impl PromptSession {
         Ok(())
     }
 
-    #[cfg(unix)]
     pub fn start(&mut self, input: &str, files: &[Value]) -> io::Result<()> {
         // Make the first prompt recoverable during streaming without adding
         // it twice to model context or to the completed (possibly steered) log.

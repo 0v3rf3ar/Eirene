@@ -115,6 +115,21 @@ jobs:
           ${{ matrix.python }} scripts/package-rust.py "$binary" \
             --target "${{ matrix.asset }}" --version "$VERSION" --output release
 
+      - name: Exercise packaged macOS terminal
+        if: runner.os == 'macOS'
+        run: |
+          tar xzf "release/eirene-MacOS-silicon-$VERSION.tar.gz" -C "$RUNNER_TEMP"
+          python3 scripts/check-packaged-tui.py "$RUNNER_TEMP/eirene"
+          cargo test --locked --release --target "${{ matrix.target }}" --bin eirene \
+            runtime_starts_and_reports_its_protocol -- --ignored
+
+      - name: Exercise packaged Windows terminal
+        if: matrix.asset == 'Windows-amd64'
+        run: |
+          python -m pip install pywinpty
+          Expand-Archive "release/eirene-Windows-amd64-$env:VERSION.zip" -DestinationPath "$env:RUNNER_TEMP/eirene-package"
+          python scripts/check-packaged-tui.py "$env:RUNNER_TEMP/eirene-package/eirene.exe"
+
       - uses: actions/upload-artifact@v7
         with:
           name: eirene-${{ matrix.asset }}

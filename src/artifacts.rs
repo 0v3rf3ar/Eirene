@@ -424,7 +424,6 @@ pub(crate) fn bundled_font(asset: &str) -> Option<(&'static str, &'static [u8])>
     }
 }
 
-#[cfg(unix)]
 pub fn remote_list(session: &str) -> io::Result<Vec<(Uuid, String)>> {
     if !crate::config::Config::artifacts_enabled() {
         return Ok(Vec::new());
@@ -436,7 +435,6 @@ pub fn remote_list(session: &str) -> io::Result<Vec<(Uuid, String)>> {
         .collect())
 }
 
-#[cfg(unix)]
 pub fn remote_html(artifact_id: &str, session: &str) -> io::Result<String> {
     require_enabled()?;
     let artifact = manifest(id(artifact_id)?)?;

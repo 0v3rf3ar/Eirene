@@ -108,6 +108,9 @@ pub(super) fn shell_output(
     sandboxed: bool,
     soft: Option<Soft<'_>>,
 ) -> io::Result<ShellOutcome> {
+    #[cfg(windows)]
+    use crate::windows_process::ProcessGroup;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let output = match capture_group(
         command.process_group(0),
@@ -162,11 +165,17 @@ pub fn user_shell(
     cancel: &crate::cancellation::Cancellation,
     emit: &dyn Fn(&str),
 ) -> io::Result<std::process::ExitStatus> {
+    #[cfg(windows)]
+    use crate::windows_process::ProcessGroup;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
 
+    #[cfg(windows)]
+    command.process_group(0);
     cancel.check()?;
     // The TUI owns the terminal. Commands needing a password or confirmation
     // must fail or use their noninteractive behavior instead of reading its keys.
+    #[cfg(unix)]
     unsafe {
         command.pre_exec(|| {
             if libc::setsid() == -1 {
@@ -209,6 +218,9 @@ pub(super) fn capture_limited(
     cancel: Option<&crate::cancellation::Cancellation>,
     stream: Option<&dyn Fn(&str)>,
 ) -> io::Result<Output> {
+    #[cfg(windows)]
+    use crate::windows_process::ProcessGroup;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     match capture_group(
         command.process_group(0),
@@ -255,9 +267,13 @@ fn capture_group(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(unix)]
     let group = -(child.id() as i32);
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
+    let out = child.stdout.take().unwrap();
+    let err = child.stderr.take().unwrap();
+    #[cfg(unix)]
+    let (mut out, mut err) = (out, err);
+    #[cfg(unix)]
     for fd in [out.as_raw_fd(), err.as_raw_fd()] {
         if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } == -1 {
             let error = io::Error::last_os_error();
@@ -278,7 +294,14 @@ fn capture_group(
             CapturedStream::new(SHELL_STDERR, true),
         ),
     };
+    #[cfg(windows)]
+    let (mut child, mut out, mut err) = (
+        crate::windows_process::Process::new(child)?,
+        crate::windows_process::Pipe(out),
+        crate::windows_process::Pipe(err),
+    );
     let started = std::time::Instant::now();
+    #[cfg(unix)]
     let mut backgrounded = false;
     let result = loop {
         if let Some(cancel) = cancel
@@ -292,7 +315,11 @@ fn capture_group(
         if let Err(error) = drain(&mut err, &mut stderr, stream) {
             break Err(error);
         }
-        match child.try_wait() {
+        #[cfg(windows)]
+        let status = child.child.try_wait();
+        #[cfg(unix)]
+        let status = child.try_wait();
+        match status {
             Ok(Some(status)) => {
                 let finish = (|| -> io::Result<()> {
                     drain(&mut out, &mut stdout, stream)?;
@@ -321,9 +348,13 @@ fn capture_group(
                         String::from_utf8_lossy(&stdout.finish()),
                         String::from_utf8_lossy(&stderr.finish())
                     );
+                    #[cfg(unix)]
+                    let (pid, stdin) = (child.id() as i32, child.stdin.take());
+                    #[cfg(windows)]
+                    let (pid, stdin, out, err) = (child, None, out.0, err.0);
                     match crate::process_menu::adopt(
-                        child.id() as i32,
-                        child.stdin.take(),
+                        pid,
+                        stdin,
                         out,
                         err,
                         soft.workspace,
@@ -331,7 +362,10 @@ fn capture_group(
                         lifetime,
                     ) {
                         Ok(id) => {
-                            backgrounded = true;
+                            #[cfg(unix)]
+                            {
+                                backgrounded = true;
+                            }
                             break Ok(Outcome::Backgrounded { id, partial });
                         }
                         Err(error) => break Err(error),
@@ -352,6 +386,7 @@ fn capture_group(
         }
         std::thread::sleep(Duration::from_millis(10));
     };
+    #[cfg(unix)]
     if !backgrounded {
         unsafe {
             libc::kill(group, libc::SIGKILL);
@@ -383,6 +418,7 @@ fn run(command: &mut Command) -> io::Result<String> {
     checked(command, Duration::from_secs(15))
 }
 
+#[cfg(unix)]
 pub fn find(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
         .map(|path| path.join(name))
@@ -395,6 +431,8 @@ pub fn find(name: &str) -> Option<PathBuf> {
 
 #[derive(Clone, Copy)]
 pub enum Backend {
+    #[cfg(windows)]
+    Windows,
     Systemd,
     Cron,
     Launchd,
@@ -403,6 +441,10 @@ pub enum Backend {
 
 impl Backend {
     pub fn detect() -> Self {
+        #[cfg(windows)]
+        if crate::sandbox::powershell_path().is_ok_and(|p| p.is_file()) {
+            return Self::Windows;
+        }
         if cfg!(target_os = "linux") {
             if Path::new("/run/systemd/system").is_dir()
                 || fs::read_to_string("/proc/1/comm").is_ok_and(|s| s.trim() == "systemd")
@@ -421,6 +463,8 @@ impl Backend {
 
     pub fn name(self) -> &'static str {
         match self {
+            #[cfg(windows)]
+            Self::Windows => "Windows Task Scheduler",
             Self::Systemd => "systemd",
             Self::Cron => "cron",
             Self::Launchd => "launchd",
@@ -541,6 +585,8 @@ impl Backend {
                 replace_registration(&[(&path, body.as_bytes())], || write_cron(&table))?;
                 Ok(format!("installed cron entry {}", task.unit()))
             }
+            #[cfg(windows)]
+            Self::Windows => windows_task(task, "install"),
             Self::Launchd => launchd_install(task),
             Self::Unsupported => unreachable!(),
         }
@@ -577,6 +623,10 @@ impl Backend {
                 }
                 write_cron(&body)?;
             }
+            #[cfg(windows)]
+            Self::Windows => {
+                windows_task(task, if enabled { "enable" } else { "disable" })?;
+            }
             Self::Launchd => launchd_enable(task, enabled)?,
             Self::Unsupported => unreachable!(),
         }
@@ -607,6 +657,10 @@ impl Backend {
                 let path = script(task)?;
                 remove_file(&path)?;
                 remove_file(&path.with_extension("stamp"))?;
+            }
+            #[cfg(windows)]
+            Self::Windows => {
+                windows_task(task, "remove")?;
             }
             Self::Launchd => {
                 let _ = launchctl(&["bootout", &domain(), &plist(task)?.to_string_lossy()]);
@@ -665,6 +719,8 @@ impl Backend {
                     Err(_) => "not loaded".into(),
                 }
             }
+            #[cfg(windows)]
+            Self::Windows => windows_task(task, "status").unwrap_or_else(|e| e.to_string()),
             Self::Unsupported => "unsupported".into(),
         }
     }
@@ -796,6 +852,7 @@ fn replace_registration(
     Ok(())
 }
 
+#[cfg(unix)]
 fn domain() -> String {
     format!("gui/{}", unsafe { libc::getuid() })
 }
@@ -884,4 +941,65 @@ fn launchd_install(task: &Task) -> io::Result<String> {
     }
     result?;
     Ok(format!("installed {}", path.display()))
+}
+
+#[cfg(windows)]
+pub fn find(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .flat_map(|dir| [dir.join(name), dir.join(format!("{name}.exe"))])
+        .find(|p| p.is_file())
+}
+#[cfg(windows)]
+fn domain() -> String {
+    "Windows".into()
+}
+
+#[cfg(windows)]
+fn windows_task(task: &Task, operation: &str) -> io::Result<String> {
+    if !name_is_safe(&task.id) {
+        return Err(error("invalid routine identifier"));
+    }
+    if operation == "install" && (task.timezone != "local" || task.run_signed_out) {
+        return Err(error(
+            "Windows routines currently require local time and an interactive user",
+        ));
+    }
+    let args = argv(task)?;
+    let schedule = &task.schedule;
+    let mut cmd = Command::new(crate::sandbox::powershell_path()?);
+    // Pass paths as data. Never interpolate workspace or user input into PowerShell source.
+    cmd.env("EIRENE_TASK_NAME",task.unit()).env("EIRENE_OPERATION",operation)
+ .env("EIRENE_BINARY",&args[0]).env("EIRENE_ARGS",format!("--routine-home \"{}\" --task \"{}\" --scheduled",args[2],task.id))
+ .env("EIRENE_KIND",&schedule.kind).env("EIRENE_DAY",((schedule.weekday+1)%7).to_string())
+ .env("EIRENE_AT",format!("{:02}:{:02}",schedule.hour,schedule.minute))
+ .env("EIRENE_INTERVAL",schedule.minutes.to_string()).env("EIRENE_ENABLED",task.enabled.to_string())
+ .env("EIRENE_BUDGET",task.budget().to_string())
+ .args(["-NoProfile","-NonInteractive","-Command",r#"
+ $ErrorActionPreference='Stop'
+ $name=$env:EIRENE_TASK_NAME
+ $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name
+ $common=@{TaskName=$name;TaskPath='\'}
+ switch($env:EIRENE_OPERATION){
+ 'install' {
+ $action=New-ScheduledTaskAction -Execute $env:EIRENE_BINARY -Argument $env:EIRENE_ARGS
+ $trigger=switch($env:EIRENE_KIND){
+ 'boot' { New-ScheduledTaskTrigger -AtLogOn -User $user }
+ 'daily' { New-ScheduledTaskTrigger -Daily -At $env:EIRENE_AT }
+ 'weekly' { New-ScheduledTaskTrigger -Weekly -DaysOfWeek ([DayOfWeek][int]$env:EIRENE_DAY) -At $env:EIRENE_AT }
+ 'hourly' { New-ScheduledTaskTrigger -Once -At ([DateTime]::Today.AddHours((Get-Date).Hour+1)) -RepetitionInterval (New-TimeSpan -Hours 1) }
+ 'interval' { $span=New-TimeSpan -Minutes ([int]$env:EIRENE_INTERVAL); New-ScheduledTaskTrigger -Once -At ((Get-Date)+$span) -RepetitionInterval $span }
+ default {throw 'Invalid task schedule'}
+ }
+ $settings=New-ScheduledTaskSettingsSet -Disable:($env:EIRENE_ENABLED -eq 'false') -ExecutionTimeLimit (New-TimeSpan -Seconds ([int]$env:EIRENE_BUDGET)) -MultipleInstances Parallel
+ $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+ Register-ScheduledTask @common -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force | Out-Null
+ "Installed $name"
+ }
+ 'enable' {Enable-ScheduledTask @common|Out-Null}
+ 'disable' {Disable-ScheduledTask @common|Out-Null}
+ 'remove' {Unregister-ScheduledTask @common -Confirm:$false}
+ 'status' {(Get-ScheduledTask @common).State.ToString()}
+ }
+ "#]);
+    run(&mut cmd).map(|s| s.trim().to_owned())
 }

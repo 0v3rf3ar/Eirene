@@ -19,7 +19,6 @@ struct State {
 }
 
 impl Cancellation {
-    #[cfg(unix)]
     pub fn steer(&self, text: String) {
         self.state.lock().unwrap().steering.push(text);
     }
@@ -39,17 +38,14 @@ impl Cancellation {
         self.state.lock().unwrap().delivered.clone()
     }
 
-    #[cfg(unix)]
     pub fn cancel(&self) {
         self.stop(false);
     }
 
-    #[cfg(unix)]
     pub fn escape(&self) {
         self.stop(true);
     }
 
-    #[cfg(unix)]
     fn stop(&self, recall: bool) {
         let mut state = self.state.lock().unwrap();
         if !state.cancelled {
@@ -70,7 +66,6 @@ impl Cancellation {
         self.state.lock().unwrap().recalled = true;
     }
 
-    #[cfg(unix)]
     pub fn recalled(&self) -> bool {
         self.state.lock().unwrap().recalled
     }

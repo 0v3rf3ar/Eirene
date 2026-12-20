@@ -1459,7 +1459,9 @@ fn search_provider(
     remaining: Duration,
 ) -> io::Result<String> {
     use crate::search_api::Provider;
+    #[cfg(unix)]
     use std::os::fd::OwnedFd;
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
     let start = Instant::now();
     let key = provider
@@ -1479,9 +1481,14 @@ fn search_provider(
             json!({"query": query, "type": "auto", "numResults": 5, "contents": {"highlights": true}})
         }
     };
+    #[cfg(unix)]
     let (read, mut write) = UnixStream::pair()?;
+    #[cfg(windows)]
+    let (read, mut write) = std::io::pipe()?;
     writeln!(write, "Authorization: Bearer {key}")?;
     drop(write);
+    #[cfg(unix)]
+    let read = OwnedFd::from(read);
     let mut command = Command::new("curl");
     command.args([
         "--disable",
@@ -1505,7 +1512,7 @@ fn search_provider(
         remaining
             .saturating_sub(start.elapsed())
             .min(Duration::from_secs(25)),
-        Stdio::from(OwnedFd::from(read)),
+        Stdio::from(read),
     )
     .map_err(|_| error("search request failed or timed out"))?;
     let response: Value = serde_json::from_str(&body)?;

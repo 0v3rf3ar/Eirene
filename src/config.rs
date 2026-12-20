@@ -16,14 +16,12 @@ pub struct ConnectionDraft {
     pub reasoning_effort: Option<String>,
 }
 
-#[cfg(unix)]
 #[derive(Clone, Copy, PartialEq)]
 pub enum ServerSetup {
     Remote,
     Artifacts,
 }
 
-#[cfg(unix)]
 impl ServerSetup {
     fn section(self) -> &'static str {
         match self {
@@ -55,7 +53,6 @@ impl Config {
     pub fn artifact_server(&self) -> &Value {
         &self.data["artifact_server"]
     }
-    #[cfg(unix)]
     pub fn remote_tls(&self) -> &Value {
         &self.data["remote_control"]
     }
@@ -98,7 +95,6 @@ impl Config {
         Ok(Self { data })
     }
 
-    #[cfg(unix)]
     pub fn editor_file(default_editor: Option<&str>) -> io::Result<std::path::PathBuf> {
         let path = crate::sessions::data_dir()?.join("config.json");
         if let Some(editor) = default_editor {
@@ -162,7 +158,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn save_thinking(
         provider: Option<&str>,
         wanted: Option<bool>,
@@ -211,12 +206,10 @@ impl Config {
         Ok(selected.expect("successful config edit selected a provider"))
     }
 
-    #[cfg(unix)]
     pub fn has_saved_key(&self, provider: Protocol) -> bool {
         text(&self.setting("providers")[provider.key()]["api_key"]).is_some()
     }
 
-    #[cfg(unix)]
     pub fn forget_provider(provider: Protocol) -> io::Result<()> {
         Self::update(|config| {
             let active =
@@ -270,7 +263,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn trusts(&self, workspace: &Path) -> bool {
         let trusted = self
             .data
@@ -283,7 +275,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn trust(workspace: &Path) -> io::Result<()> {
         let path = workspace
             .to_str()
@@ -338,14 +329,12 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn search_api_configured(&self) -> bool {
         crate::search_api::Provider::ALL
             .into_iter()
             .any(|p| self.search_configured(p))
     }
 
-    #[cfg(unix)]
     pub fn search_configured(&self, provider: crate::search_api::Provider) -> bool {
         let search = self.search_api(provider);
         search["provider"] == provider.id()
@@ -353,7 +342,6 @@ impl Config {
             || search["api_key_ref"] == "keyring"
     }
 
-    #[cfg(unix)]
     pub fn search_available(&self, provider: crate::search_api::Provider) -> bool {
         let search = self.search_api(provider);
         provider.env_key().is_some()
@@ -361,14 +349,12 @@ impl Config {
             || search["api_key_ref"] == "keyring"
     }
 
-    #[cfg(unix)]
     pub fn search_tool_available(&self) -> bool {
         crate::search_api::Provider::ALL
             .into_iter()
             .any(|p| self.search_available(p))
     }
 
-    #[cfg(unix)]
     pub fn search_api(&self, provider: crate::search_api::Provider) -> &Value {
         let search = self.extension("search_api");
         if search["providers"].is_object() {
@@ -380,7 +366,6 @@ impl Config {
         }
     }
 
-    #[cfg(unix)]
     pub fn save_search_api(
         provider: crate::search_api::Provider,
         key: Option<&str>,
@@ -455,14 +440,12 @@ impl Config {
             != false
     }
 
-    #[cfg(unix)]
     pub(crate) fn extension(&self, name: &str) -> &Value {
         self.data
             .get(name)
             .unwrap_or(&self.data["extensions"][name])
     }
 
-    #[cfg(unix)]
     pub(crate) fn edit_extensions(
         edit: impl FnOnce(&mut serde_json::Map<String, Value>) -> io::Result<()>,
     ) -> io::Result<()> {
@@ -490,7 +473,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn attachment_limit(&self) -> usize {
         self.data
             .get("max_attachment_bytes")
@@ -512,7 +494,6 @@ impl Config {
             .unwrap_or(false)
     }
 
-    #[cfg(unix)]
     pub fn save_fast_mode(enabled: bool) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "agent", "fast_mode")? = json!(enabled);
@@ -520,7 +501,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn save_mode(mode: &str) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "agent", "mode")? = json!(mode);
@@ -555,7 +535,6 @@ impl Config {
             .collect()
     }
 
-    #[cfg(unix)]
     pub fn save_theme(theme: &str) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "interface", "theme")? = json!(theme);
@@ -563,8 +542,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
-    #[cfg(unix)]
     pub fn data_editor(&self) -> Option<&str> {
         text(
             self.data
@@ -573,7 +550,6 @@ impl Config {
         )
     }
 
-    #[cfg(unix)]
     pub fn notifications(&self) -> bool {
         self.data
             .get("notifications")
@@ -582,7 +558,6 @@ impl Config {
             .unwrap_or(false)
     }
 
-    #[cfg(unix)]
     pub fn save_after_turn(key: &str, enabled: bool) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "interface", key)? = json!(enabled);
@@ -590,7 +565,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn save_notifications(enabled: bool) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "interface", "notifications")? = json!(enabled);
@@ -598,12 +572,10 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn companion_enabled(&self) -> bool {
         self.data["version"].as_u64().unwrap_or(1) >= 5 && self.interface_flag("companion", false)
     }
 
-    #[cfg(unix)]
     pub fn save_companion(enabled: bool) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "interface", "companion")? = json!(enabled);
@@ -614,7 +586,6 @@ impl Config {
         })
     }
 
-    #[cfg(unix)]
     pub fn mouse_mode(&self) -> &str {
         text(
             self.data
@@ -624,7 +595,6 @@ impl Config {
         .unwrap_or("auto")
     }
 
-    #[cfg(unix)]
     pub fn interface_flag(&self, key: &str, default: bool) -> bool {
         self.data
             .get(key)
@@ -633,7 +603,6 @@ impl Config {
             .unwrap_or(default)
     }
 
-    #[cfg(unix)]
     pub fn reduce_motion(&self) -> bool {
         std::env::var_os("EIRENE_REDUCE_MOTION").is_some_and(|value| !value.is_empty())
             || self
@@ -644,7 +613,6 @@ impl Config {
                 .unwrap_or(false)
     }
 
-    #[cfg(unix)]
     pub fn theme(&self) -> Option<&str> {
         text(
             self.data
@@ -731,7 +699,6 @@ impl Config {
         charge.is_finite().then_some(charge)
     }
 
-    #[cfg(unix)]
     pub fn ollama_context(&self, model: &str) -> Option<u32> {
         self.context_window("ollama-local", model)
     }

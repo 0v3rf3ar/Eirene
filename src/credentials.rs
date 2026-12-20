@@ -238,3 +238,44 @@ mod mac_keychain {
         result
     }
 }
+
+#[cfg(windows)]
+pub fn credential(account: &str, action: &str, key: Option<&str>) -> io::Result<Option<String>> {
+    use windows_sys::Win32::Security::Credentials::*;
+    if action == "get" {
+        return provider(account);
+    }
+    let mut target: Vec<u16> = format!("{account}@eirene")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut user: Vec<u16> = account.encode_utf16().chain([0]).collect();
+    let mut bytes: Vec<u8> = key
+        .unwrap_or_default()
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let success = match action {
+        "set" if !bytes.is_empty() => {
+            let record = CREDENTIALW {
+                Type: CRED_TYPE_GENERIC,
+                TargetName: target.as_mut_ptr(),
+                UserName: user.as_mut_ptr(),
+                CredentialBlob: bytes.as_mut_ptr(),
+                CredentialBlobSize: bytes.len().try_into().map_err(io::Error::other)?,
+                Persist: CRED_PERSIST_LOCAL_MACHINE,
+                ..Default::default()
+            };
+            unsafe { CredWriteW(&record, 0) }
+        }
+        "delete" => unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) },
+        _ => return Err(io::Error::other("invalid credential operation")),
+    };
+    if success == 0 {
+        let error = io::Error::last_os_error();
+        if action != "delete" || error.raw_os_error() != Some(1168) {
+            return Err(error);
+        }
+    }
+    Ok(None)
+}

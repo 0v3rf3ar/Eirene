@@ -4,7 +4,6 @@
 //! model discovery. Each turn builds a request, sends it through transport,
 //! decodes the stream and dispatches tools through tool_wire. Provider modules
 //! own service-specific behavior such as ChatGPT session headers.
-#[cfg(unix)]
 mod accounts;
 mod anthropic;
 mod catalog;
@@ -13,7 +12,6 @@ pub(crate) mod copilot;
 mod deepseek;
 mod gemini;
 mod http;
-#[cfg(unix)]
 mod huggingface;
 mod limits;
 mod metadata;
@@ -33,17 +31,13 @@ mod xai;
 
 use crate::cancellation::Cancellation;
 use crate::sessions::TranscriptMessage;
-#[cfg(unix)]
 pub use accounts::AccountEndpoint;
-#[cfg(unix)]
 pub use anthropic::anthropic_fast_cooling;
 pub use catalog::{discover_models, models};
-#[cfg(unix)]
 pub use chatgpt::background_effort;
 pub use deepseek::DeepSeekEffort;
 use deepseek::deepseek_levels;
 pub(crate) use http::percent_encode;
-#[cfg(unix)]
 pub use huggingface::huggingface_prices;
 pub(crate) use limits::{ModelLimits, from_catalog, model_limits};
 use metadata::PROMPT_PROBE_TIMEOUT;

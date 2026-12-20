@@ -14,7 +14,11 @@ pub(super) fn git(workspace: &Path) -> io::Result<PathBuf> {
     std::env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
         .chain(["/usr/bin".into(), "/bin".into()])
-        .filter_map(|dir| dir.join("git").canonicalize().ok())
+        .filter_map(|dir| {
+            dir.join(if cfg!(windows) { "git.exe" } else { "git" })
+                .canonicalize()
+                .ok()
+        })
         .find(|path| path.is_file() && !path.starts_with(workspace))
         .ok_or_else(|| error("A Git executable outside the workspace is required"))
 }

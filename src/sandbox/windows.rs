@@ -21,7 +21,7 @@ fn denied() -> io::Error {
 
 // Keep directories open without write/delete sharing while walking the path.
 // Never follow a junction, short-name alias or final symlink.
-fn open(path: &Path, directory: bool, write: bool) -> io::Result<File> {
+pub(crate) fn open(path: &Path, directory: bool, write: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options
         .read(true)
@@ -56,7 +56,7 @@ fn open(path: &Path, directory: bool, write: bool) -> io::Result<File> {
     Ok(file)
 }
 
-fn validate(name: &str) -> io::Result<()> {
+pub(crate) fn validate(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.ends_with([' ', '.'])
         || name.contains([':', '~', '\0'])
@@ -70,19 +70,15 @@ fn validate(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn files(root: &Path, tool: &str, args: &serde_json::Value) -> io::Result<String> {
-    let list = tool == "list_directory";
-    let write = tool == "write_file";
-    let content = if write {
-        args["content"]
-            .as_str()
-            .filter(|s| s.len() <= LIMIT)
-            .ok_or_else(|| io::Error::other("Expected content up to 256 KiB"))?
-    } else {
-        ""
-    };
-    let relative = args["path"].as_str().ok_or_else(denied)?;
-    let mut path = root.canonicalize()?;
+fn check_protected(path: &Path, protected: &[PathBuf]) -> io::Result<()> {
+    let folded = PathBuf::from(path.to_string_lossy().to_uppercase());
+    if protected.iter().any(|d| folded.starts_with(d)) {
+        return Err(denied());
+    }
+    Ok(())
+}
+fn protected_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
+    let path = root.canonicalize()?;
     if path.parent().is_none()
         || !matches!(path.components().next(),
         Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
@@ -109,15 +105,54 @@ pub(super) fn files(root: &Path, tool: &str, args: &serde_json::Value) -> io::Re
     }
     let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
     let protected: Vec<_> = protected.iter().map(|d| fold(d)).collect();
-    let check = |p: &Path| {
-        let folded = fold(p);
-        if protected.iter().any(|d| folded.starts_with(d)) {
-            Err(denied())
-        } else {
-            Ok(())
+    check_protected(&path, &protected)?;
+    Ok(protected)
+}
+pub(crate) fn validate_path(workspace: &Path, path: &Path) -> io::Result<()> {
+    let protected = protected_paths(workspace)?;
+    let mut current = workspace.to_owned();
+    for component in path
+        .strip_prefix(workspace)
+        .map_err(|_| denied())?
+        .components()
+    {
+        let Component::Normal(name) = component else {
+            return Err(denied());
+        };
+        validate(name.to_str().ok_or_else(denied)?)?;
+        current.push(name);
+        check_protected(&current, &protected)?;
+        use std::os::windows::fs::MetadataExt;
+        match fs::symlink_metadata(&current) {
+            Ok(m) if m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 => {
+                return Err(denied());
+            }
+            Ok(m) if m.is_file() => {
+                open(&current, false, false)?;
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
+    }
+    Ok(())
+}
+
+pub(super) fn files(root: &Path, tool: &str, args: &serde_json::Value) -> io::Result<String> {
+    let list = tool == "list_directory";
+    let write = tool == "write_file";
+    let content = if write {
+        args["content"]
+            .as_str()
+            .filter(|s| s.len() <= LIMIT)
+            .ok_or_else(|| io::Error::other("Expected content up to 256 KiB"))?
+    } else {
+        ""
     };
-    check(&path)?;
+    let relative = args["path"].as_str().ok_or_else(denied)?;
+    let mut path = root.canonicalize()?;
+    let protected = protected_paths(&path)?;
+    let check = |p: &Path| check_protected(p, &protected);
     let mut locks = vec![open(&path, true, false)?];
     let mut parts = Path::new(relative).components().peekable();
     let mut file = None;
@@ -163,7 +198,7 @@ pub(super) fn files(root: &Path, tool: &str, args: &serde_json::Value) -> io::Re
     Ok(text)
 }
 
-pub(super) fn job(process: &std::process::Child) -> io::Result<OwnedHandle> {
+pub(crate) fn job(process: &std::process::Child) -> io::Result<OwnedHandle> {
     // SAFETY: unnamed, non-inheritable job. OwnedHandle closes it on every exit.
     unsafe {
         let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -236,30 +271,16 @@ mod tests {
 
     #[test]
     fn permissions() {
-        let mut ui = crate::turn::ToolUi {
-            mode: "plan",
-            artifacts: false,
-            meter: None,
-            options: Default::default(),
-            full_access: true,
-            files: &[],
-            ask: None,
-            approve: None,
-            activity: &|_| {},
-        };
-        assert_eq!(windows_specs(&ui).len(), 2);
-        ui.mode = "auto";
-        ui.options.sandbox_read_only = true;
-        assert_eq!(windows_specs(&ui).len(), 2);
-        ui.options.sandbox_read_only = false;
-        ui.full_access = false;
-        assert!(
-            !windows_specs(&ui)
-                .iter()
-                .any(|s| s["name"] == "run_command")
-        );
-        ui.options.groups = Some(vec!["commands".into()]);
-        assert!(windows_specs(&ui).is_empty());
+        let cwd = env::current_dir().unwrap();
+        for writable in [false, true] {
+            assert_eq!(
+                unix_shell(&cwd, &cwd, "exit 0", writable, true, false)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert!(unix_shell(&cwd, &cwd, "exit 0", true, true, true).is_ok());
     }
 
     #[test]

@@ -255,11 +255,16 @@ impl Paste {
 }
 
 pub fn store_image(mime: &str, extension: &str, bytes: &[u8]) -> io::Result<Value> {
+    #[cfg(unix)]
     use std::fs::DirBuilder;
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
 
     let attachment_id = uuid::Uuid::new_v4().simple().to_string();
     let dir = crate::sessions::data_dir()?.join("attachments");
+    #[cfg(windows)]
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
     DirBuilder::new().recursive(true).mode(0o700).create(&dir)?;
     let path = dir.join(format!("{attachment_id}.bin"));
     let mut file = crate::storage::private_file()

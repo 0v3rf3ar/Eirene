@@ -115,6 +115,7 @@ impl Companion {
         })
     }
 
+    #[cfg(unix)]
     pub fn refresh_kitty(&mut self, output: &mut impl Write, accessible: bool) -> io::Result<()> {
         let (protocol, cell, kitty) = probe(output, accessible)?;
         self.protocol = protocol;
@@ -437,33 +438,52 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
     let mut reply = Vec::new();
 
     while Instant::now() < deadline && reply.len() < 4096 {
-        let mut fd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout = deadline
-            .saturating_duration_since(Instant::now())
-            .as_millis() as i32;
-        // The descriptor refers to the terminal already placed in raw mode by Screen.
-        if unsafe { libc::poll(&mut fd, 1, timeout) } <= 0 || fd.revents & libc::POLLIN == 0 {
-            break;
-        }
-        let mut bytes = [0; 512];
-        // Use the descriptor directly so no input remains in a buffered stdin reader.
-        let count = unsafe { libc::read(fd.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+        #[cfg(windows)]
+        {
+            use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+            if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
+                break;
             }
-            return Err(error);
+            if let Event::Key(key) = event::read()?
+                && key.kind != KeyEventKind::Release
+            {
+                match key.code {
+                    KeyCode::Esc => reply.push(27),
+                    KeyCode::Char(ch) if ch.is_ascii() => reply.push(ch as u8),
+                    _ => {}
+                }
+            }
         }
-        let count = count as usize;
-        if count == 0 {
-            break;
+        #[cfg(unix)]
+        {
+            let mut fd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32;
+            // The descriptor refers to the terminal already placed in raw mode by Screen.
+            if unsafe { libc::poll(&mut fd, 1, timeout) } <= 0 || fd.revents & libc::POLLIN == 0 {
+                break;
+            }
+            let mut bytes = [0; 512];
+            // Use the descriptor directly so no input remains in a buffered stdin reader.
+            let count = unsafe { libc::read(fd.fd, bytes.as_mut_ptr().cast(), bytes.len()) };
+            if count < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            let count = count as usize;
+            if count == 0 {
+                break;
+            }
+            reply.extend_from_slice(&bytes[..count]);
         }
-        reply.extend_from_slice(&bytes[..count]);
         if DA.is_match(&String::from_utf8_lossy(&reply)) {
             break;
         }

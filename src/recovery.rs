@@ -10,7 +10,6 @@ use std::{
     collections::BTreeMap,
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -385,9 +384,15 @@ pub fn undo(workspace: &Path, session: &str) -> io::Result<(String, bool)> {
                 write_at(&parent, name, &bytes)?;
                 Ok("Restored")
             } else if current.is_some() {
-                let name = std::ffi::CString::new(name.as_bytes())?;
-                if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
-                    return Err(io::Error::last_os_error());
+                #[cfg(windows)]
+                crate::routines::native_tools::remove_at(&parent, name)?;
+                #[cfg(unix)]
+                {
+                    use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
+                    let name = std::ffi::CString::new(name.as_bytes())?;
+                    if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Ok("Removed")
             } else {

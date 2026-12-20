@@ -164,12 +164,15 @@ impl<'a> InteractiveTools<'a> {
         let config = crate::config::Config::load()?;
         let network = !config.isolate_network();
         let mut shell = String::new();
+        #[cfg(windows)] shell.push_str(" Use Windows PowerShell for commands and Windows paths. Sandboxed file tools are limited to the workspace.");
         if task.tools.iter().any(|group| group == "commands") {
             if task.access != "full-access" {
                 shell.push_str(crate::sandbox::scope_guidance());
+                #[cfg(unix)]
                 if !network {
                     shell.push_str(" Shell networking is disabled in this sandbox.");
                 }
+                #[cfg(unix)]
                 if task.tools.iter().any(|group| group == "edit") {
                     shell.push_str(" Ordinary workspace reads and writes are allowed. Reads may also reach outside the workspace, except protected credentials and agent data. Use default sandbox permissions for them. Protected metadata is restricted.");
                 } else {

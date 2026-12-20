@@ -192,7 +192,6 @@ pub(super) fn lowest_effort(catalog: &Value, model: &str) -> &'static str {
         .unwrap_or("default")
 }
 
-#[cfg(unix)]
 pub fn background_effort(model: &str, cancel: &Cancellation) -> &'static str {
     let timeout = Duration::from_secs(3);
     let Some(catalog) = access_token(Some(cancel), timeout).ok().and_then(|key| {

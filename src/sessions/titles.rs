@@ -956,7 +956,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(unix)]
     #[test]
     fn first_snapshot_preserves_explicit_names_and_releases_recalled_titles() {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());

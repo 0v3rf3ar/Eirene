@@ -1,3 +1,4 @@
+mod extensions;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]

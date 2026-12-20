@@ -19,6 +19,7 @@ const SENSITIVE_HOME: &[&str] = &[
     ".codex/history.jsonl",
 ];
 
+#[cfg(unix)]
 const PRIVATE_DATA: &[&str] = &[
     "attachments",
     "sessions",
@@ -43,7 +44,6 @@ const SYSTEM_ROOTS: &[&str] = &[
     "/nix",
 ];
 
-#[cfg(unix)]
 fn managed_worktree(workspace: &Path, data: &Path) -> bool {
     let Ok(relative) = workspace.strip_prefix(data) else {
         return false;
@@ -212,6 +212,7 @@ fn sandbox_available() -> bool {
     false
 }
 
+#[cfg(unix)]
 struct Grants<'a> {
     reads: &'a [PathBuf],
     writes: &'a [PathBuf],
@@ -768,13 +769,11 @@ pub fn helper(
 // Native file-tool policies
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
 pub(crate) struct ReadPolicy {
     denied: Vec<PathBuf>,
     exempt: Vec<PathBuf>,
 }
 
-#[cfg(unix)]
 impl ReadPolicy {
     // Compute once per search, never once per visited file. A workspace may
     // itself be a checkout under a custom data root, as with agent worktrees.
@@ -823,8 +822,9 @@ impl ReadPolicy {
     }
 }
 
-#[cfg(unix)]
 pub fn check_write(workspace: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    windows::validate_path(workspace, path)?;
     ReadPolicy::new(workspace).check(path)?;
     if [".git", ".agents", ".codex", ".aws", ".eirene"]
         .into_iter()
@@ -878,7 +878,7 @@ pub fn probe(workspace: &Path, writable: bool, full: bool) -> io::Result<String>
 }
 
 #[cfg(windows)]
-fn powershell(command: &mut Command, script: &str) -> io::Result<()> {
+pub(crate) fn powershell(command: &mut Command, script: &str) -> io::Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
     // Windows PowerShell normally exits zero even after a failing native
     // executable. Keep explicit exit statements and propagate native status.
@@ -909,175 +909,10 @@ pub(crate) fn powershell_path() -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-pub fn windows_specs(ui: &crate::turn::ToolUi<'_>) -> Vec<serde_json::Value> {
-    use serde_json::json;
-    let enabled = |group: &str| {
-        ui.options
-            .groups
-            .as_ref()
-            .is_none_or(|groups| groups.iter().any(|g| g == group || g == "all" || g == "*"))
-    };
-    let mut specs = Vec::new();
-    if ui.ask.is_some() {
-        specs.push(crate::questions::spec());
-    }
-    if enabled("read") {
-        for (name, description) in [
-            (
-                "list_directory",
-                "List up to 1000 workspace entries. Use . for the root.",
-            ),
-            (
-                "read_file",
-                "Read a workspace UTF-8 file up to 256 KiB. Use a relative path.",
-            ),
-        ] {
-            specs.push(json!({"name":name,"description":description,"parameters":{
-                "type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}));
-        }
-    }
-    if ui.mode != "plan" && !ui.options.sandbox_read_only {
-        if enabled("edit") {
-            specs.push(json!({"name":"write_file","description":"Create or replace a UTF-8 workspace file up to 256 KiB in an existing directory. Use a relative path.",
-                "parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}));
-        }
-        if enabled("commands") && (ui.full_access || ui.approve.is_some()) {
-            let mut spec = command_spec();
-            spec["description"] = json!(
-                "Run foreground Windows PowerShell on the host without isolation. Unless full access is active, request require_escalated with justification. Timeout terminates the job."
-            );
-            specs.push(spec);
-        }
-    }
-    specs
-}
+pub(crate) mod windows;
 
 #[cfg(windows)]
-mod windows;
-
-#[cfg(windows)]
-pub fn windows_call(
-    name: &str,
-    workspace: &Path,
-    args: &serde_json::Value,
-    ui: &crate::turn::ToolUi<'_>,
-    deadline: std::time::Instant,
-    cancel: Option<&crate::cancellation::Cancellation>,
-) -> io::Result<crate::providers::ToolResult> {
-    use crate::providers::ToolResult;
-    use std::time::Instant;
-    let invalid = |output: String| ToolResult {
-        output,
-        error: true,
-        image: None,
-    };
-    if name == "ask_user" {
-        return crate::questions::call(args, ui.ask);
-    }
-    if !windows_specs(ui).iter().any(|s| s["name"] == name) {
-        return Ok(invalid("Tool unavailable under current permissions".into()));
-    }
-    if name != "run_command" {
-        if name == "write_file" && ui.mode == "manual" {
-            let Some(approve) = ui.approve else {
-                return Ok(invalid("Interactive approval required".into()));
-            };
-            if approve(crate::turn::Approval {
-                title: format!(
-                    "Write file {}",
-                    crate::terminal_text(&args["path"].to_string())
-                ),
-                reason: "Replace the entire file or create it if absent".into(),
-                tool: name.into(),
-                choices: vec![
-                    ("yes".into(), "Write once".into()),
-                    ("no".into(), "Cancel".into()),
-                ],
-            })?
-            .as_deref()
-                != Some("yes")
-            {
-                return Ok(invalid("Denied by the user.".into()));
-            }
-        }
-        return Ok(match windows::files(workspace, name, args) {
-            Ok(output) => ToolResult {
-                output,
-                error: false,
-                image: None,
-            },
-            Err(e) => invalid(e.to_string()),
-        });
-    }
-    let Some(script) = args["command"].as_str().filter(|s| !s.trim().is_empty()) else {
-        return Ok(invalid("expected command".into()));
-    };
-    let timeout = match command_timeout(args) {
-        Ok(timeout) => timeout,
-        Err(error) => return Ok(invalid(error.to_string())),
-    };
-    let reason = match escalation(args) {
-        Ok(reason) => reason,
-        Err(error) => return Ok(invalid(error.to_string())),
-    };
-    let escalate = reason.is_some() && !ui.full_access;
-    if !ui.full_access && !escalate {
-        return Ok(invalid(
-            "PowerShell runs on the host. Request require_escalated with a justification for one command."
-                .into(),
-        ));
-    }
-    if escalate || ui.mode == "manual" {
-        let Some(approve) = ui.approve else {
-            return Ok(invalid("This action requires interactive approval.".into()));
-        };
-        let title = if escalate {
-            "Run outside the sandbox"
-        } else {
-            "Run command"
-        };
-        if approve(crate::turn::Approval {
-            title: format!("{title}: {}", crate::terminal_text(script)),
-            reason: reason.unwrap_or_default().into(),
-            tool: if escalate {
-                "request_full_access"
-            } else {
-                "run_command"
-            }
-            .into(),
-            choices: vec![
-                ("yes".into(), "Run once".into()),
-                ("no".into(), "Cancel".into()),
-            ],
-        })?
-        .as_deref()
-            != Some("yes")
-        {
-            return Ok(invalid("Denied by the user.".into()));
-        }
-    }
-    let mut command = Command::new(powershell_path()?);
-    command.current_dir(workspace);
-    powershell(&mut command, script)?;
-    match capture_windows(
-        command,
-        deadline
-            .saturating_duration_since(Instant::now())
-            .min(timeout),
-        cancel,
-    ) {
-        Ok((output, status)) => Ok(ToolResult {
-            output: format!("{output}\n{status}"),
-            error: !status.success(),
-            image: None,
-        }),
-        Err(err) if err.kind() == io::ErrorKind::Interrupted => Err(err),
-        Err(err) => Ok(invalid(err.to_string())),
-    }
-}
-
-#[cfg(windows)]
-fn capture_windows(
+pub(crate) fn capture_windows(
     mut command: Command,
     timeout: std::time::Duration,
     cancel: Option<&crate::cancellation::Cancellation>,
@@ -1172,5 +1007,61 @@ fn capture_windows(
             String::from_utf8_lossy(&errors)
         ),
         status,
+    ))
+}
+
+#[cfg(windows)]
+pub fn scope_guidance() -> &'static str {
+    " PowerShell commands run on the Windows host. Request explicit host approval before running them."
+}
+#[cfg(windows)]
+pub fn unix_shell(
+    _: &Path,
+    working: &Path,
+    script: &str,
+    _: bool,
+    _: bool,
+    full: bool,
+) -> io::Result<Command> {
+    if !full {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "PowerShell requires explicit host approval",
+        ));
+    }
+    let mut command = Command::new(powershell_path()?);
+    command.current_dir(working);
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$ErrorActionPreference = 'Stop'\n{script}\nif ($null -ne $LASTEXITCODE) {{ exit $LASTEXITCODE }}"
+    );
+    use base64::Engine;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    command.args([
+        "-NoLogo",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        &encoded,
+    ]);
+    Ok(command)
+}
+#[cfg(windows)]
+pub fn helper(
+    _: &Path,
+    _: &Path,
+    _: bool,
+    _: &[PathBuf],
+    _: &[PathBuf],
+    _: &[(&str, &str)],
+    _: bool,
+) -> io::Result<Command> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows cannot isolate this helper. Host execution disabled.",
     ))
 }

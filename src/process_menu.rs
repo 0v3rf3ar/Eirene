@@ -1,8 +1,14 @@
 use crossterm::event::KeyCode;
-use serde_json::{Value, json};
+#[cfg(unix)]
+use serde_json::Value;
+use serde_json::json;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -16,7 +22,10 @@ impl Directory {
     pub fn open() -> io::Result<Self> {
         let path =
             std::env::temp_dir().join(format!("eirene-ps-{}", uuid::Uuid::new_v4().simple()));
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&path)?;
+        #[cfg(windows)]
+        fs::create_dir(&path)?;
         let _ = DIRECTORY.set(path.clone());
         Ok(Self(path))
     }
@@ -29,10 +38,12 @@ impl Drop for Directory {
     }
 }
 
+#[cfg(unix)]
 pub fn directory() -> Option<&'static Path> {
     DIRECTORY.get().map(PathBuf::as_path)
 }
 
+#[cfg(unix)]
 fn request(socket: &Path, message: Value) -> io::Result<Value> {
     let mut stream = UnixStream::connect(socket)?;
     let timeout = if message["action"] == "stop-all" {
@@ -69,24 +80,27 @@ pub fn stop_all() -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    let Some(directory) = directory() else {
-        return Ok(());
-    };
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        if entry.file_type()?.is_socket() {
-            match request(&entry.path(), json!({"action": "stop-all"})) {
-                Ok(Value::Bool(true)) => {}
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                    ) => {}
-                Err(error) => return Err(error),
-                _ => {
-                    return Err(io::Error::other(
-                        "managed processes did not acknowledge stop",
-                    ));
+    #[cfg(unix)]
+    {
+        let Some(directory) = directory() else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            if entry.file_type()?.is_socket() {
+                match request(&entry.path(), json!({"action": "stop-all"})) {
+                    Ok(Value::Bool(true)) => {}
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) => {}
+                    Err(error) => return Err(error),
+                    _ => {
+                        return Err(io::Error::other(
+                            "managed processes did not acknowledge stop",
+                        ));
+                    }
                 }
             }
         }
@@ -95,7 +109,7 @@ pub fn stop_all() -> io::Result<()> {
 }
 
 pub fn summary() -> Option<String> {
-    let mut commands = MANAGED
+    let commands = MANAGED
         .lock()
         .unwrap()
         .values()
@@ -108,7 +122,11 @@ pub fn summary() -> Option<String> {
             )
         })
         .collect::<Vec<_>>();
+    #[cfg(unix)]
+    let mut commands = commands;
+    #[cfg(unix)]
     let entries = directory().and_then(|directory| fs::read_dir(directory).ok());
+    #[cfg(unix)]
     commands.extend(
         entries
             .into_iter()
@@ -146,23 +164,26 @@ pub fn list() -> Vec<(String, String)> {
         .iter()
         .map(|(id, process)| (process.label.clone(), format!("native/view:{id}")))
         .collect::<Vec<_>>();
-    let Some(entries) = directory().and_then(|path| fs::read_dir(path).ok()) else {
-        return results;
-    };
-    for entry in entries
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+    #[cfg(unix)]
     {
-        let Ok(rows) = request(&entry.path(), json!({"action": "list"})) else {
-            continue;
+        let Some(entries) = directory().and_then(|path| fs::read_dir(path).ok()) else {
+            return results;
         };
-        if let Some(rows) = rows.as_array() {
-            for row in rows {
-                if let (Some(label), Some(id)) = (row[0].as_str(), row[1].as_str()) {
-                    results.push((
-                        label.to_owned(),
-                        format!("{}/{id}", entry.file_name().to_string_lossy()),
-                    ));
+        for entry in entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_socket()))
+        {
+            let Ok(rows) = request(&entry.path(), json!({"action": "list"})) else {
+                continue;
+            };
+            if let Some(rows) = rows.as_array() {
+                for row in rows {
+                    if let (Some(label), Some(id)) = (row[0].as_str(), row[1].as_str()) {
+                        results.push((
+                            label.to_owned(),
+                            format!("{}/{id}", entry.file_name().to_string_lossy()),
+                        ));
+                    }
                 }
             }
         }
@@ -171,6 +192,7 @@ pub fn list() -> Vec<(String, String)> {
     results
 }
 
+#[cfg(unix)]
 pub fn stop_foreground(key: &str) -> Option<io::Result<String>> {
     let (socket, action) = key.split_once('/')?;
     let id = action.strip_prefix("foreground:")?;
@@ -193,6 +215,7 @@ pub fn hint(key: &str) -> &'static str {
 }
 
 pub struct View {
+    #[cfg(unix)]
     socket: Option<PathBuf>,
     id: String,
     next_refresh: Instant,
@@ -204,7 +227,12 @@ pub struct View {
 impl View {
     pub fn open(key: &str) -> Option<Self> {
         let (socket, id) = key.split_once('/')?;
+        #[cfg(windows)]
+        if socket != "native" {
+            return None;
+        }
         let mut view = Self {
+            #[cfg(unix)]
             socket: if socket == "native" {
                 None
             } else {
@@ -223,6 +251,9 @@ impl View {
     pub fn key(&mut self, key: KeyCode) {
         match key {
             KeyCode::Char('s' | 'S') => {
+                #[cfg(windows)]
+                let stopped = stop(&self.id, None);
+                #[cfg(unix)]
                 let stopped = match &self.socket {
                     Some(socket) => {
                         request(socket, json!({"action":"stop", "id":self.id})).map(drop)
@@ -258,13 +289,19 @@ impl View {
             return false;
         }
         self.next_refresh = Instant::now() + Duration::from_millis(500);
-        let row = match &self.socket {
-            Some(socket) => request(socket, json!({"action":"view", "id":self.id})),
-            None => native_process(&self.id, None).map(|process| {
+        let native = || {
+            native_process(&self.id, None).map(|process| {
                 let status = process.status.lock().unwrap();
                 let output = process.output.lock().unwrap();
                 json!({"command":process.label,"state":status.as_ref().map_or("running", |state| state.summary.as_str()),"output":*output})
-            }),
+            })
+        };
+        #[cfg(windows)]
+        let row = native();
+        #[cfg(unix)]
+        let row = match &self.socket {
+            Some(socket) => request(socket, json!({"action":"view", "id":self.id})),
+            None => native(),
         };
         let Ok(row) = row else {
             return false;
@@ -349,6 +386,9 @@ pub fn start(
         input: Mutex::new(interactive.then(Vec::new)),
         wake: AtomicBool::new(false),
     });
+    #[cfg(windows)]
+    use crate::windows_process::ProcessGroup;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     let mut child = command
         .process_group(0)
@@ -360,7 +400,9 @@ pub fn start(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
+    #[cfg(unix)]
     if let Some(input) = &child.stdin {
+        #[cfg(unix)]
         use std::os::fd::AsRawFd;
         if unsafe { libc::fcntl(input.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
             let err = io::Error::last_os_error();
@@ -369,10 +411,13 @@ pub fn start(
             return Err(err);
         }
     }
+    #[cfg(unix)]
     let pid = child.id() as i32;
     let stdin = child.stdin.take();
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    #[cfg(windows)]
+    let pid = crate::windows_process::Process::new(child)?;
     processes.insert(id.clone(), process.clone());
     std::thread::spawn(move || supervise(pid, stdin, stdout, stderr, &process, timeout));
     Ok(id)
@@ -381,7 +426,8 @@ pub fn start(
 /// Take over a process spawned by a foreground command so it keeps running
 /// (and stays pollable) after the command outlives its foreground limit.
 pub fn adopt(
-    pid: i32,
+    #[cfg(unix)] pid: i32,
+    #[cfg(windows)] pid: crate::windows_process::Process,
     stdin: Option<ChildStdin>,
     stdout: ChildStdout,
     stderr: ChildStderr,
@@ -408,16 +454,27 @@ pub fn adopt(
 }
 
 fn supervise(
-    pid: i32,
+    #[cfg(unix)] pid: i32,
+    #[cfg(windows)] pid: crate::windows_process::Process,
     mut stdin: Option<ChildStdin>,
-    mut stdout: ChildStdout,
-    mut stderr: ChildStderr,
+    stdout: ChildStdout,
+    stderr: ChildStderr,
     process: &Managed,
     timeout: Duration,
 ) {
     use std::io::{Read, Write};
+    #[cfg(unix)]
     use std::os::fd::AsRawFd;
+    #[cfg(unix)]
+    let (mut stdout, mut stderr) = (stdout, stderr);
+    #[cfg(windows)]
+    let (mut pid, mut stdout, mut stderr) = (
+        pid,
+        crate::windows_process::Pipe(stdout),
+        crate::windows_process::Pipe(stderr),
+    );
     let result = (|| -> io::Result<ProcessExit> {
+        #[cfg(unix)]
         for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
             if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -463,18 +520,28 @@ fn supervise(
                     }
                 }
             }
-            let mut code = 0;
-            let reaped = unsafe { libc::waitpid(pid, &mut code, libc::WNOHANG) };
-            if reaped == pid {
-                let status: std::process::ExitStatus =
-                    std::os::unix::process::ExitStatusExt::from_raw(code);
+            #[cfg(windows)]
+            if let Some(status) = pid.child.try_wait()? {
                 return Ok(ProcessExit {
                     summary: status.to_string(),
                     success: status.success(),
                 });
             }
-            if reaped == -1 {
-                return Err(io::Error::last_os_error());
+            #[cfg(unix)]
+            {
+                let mut code = 0;
+                let reaped = unsafe { libc::waitpid(pid, &mut code, libc::WNOHANG) };
+                if reaped == pid {
+                    let status: std::process::ExitStatus =
+                        std::os::unix::process::ExitStatusExt::from_raw(code);
+                    return Ok(ProcessExit {
+                        summary: status.to_string(),
+                        success: status.success(),
+                    });
+                }
+                if reaped == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             if process.stop.load(Ordering::Relaxed) {
                 return Ok(ProcessExit {
@@ -491,15 +558,23 @@ fn supervise(
             std::thread::sleep(Duration::from_millis(20));
         }
     })();
-    unsafe { libc::kill(-pid, libc::SIGKILL) };
-    let mut code = 0;
-    loop {
-        if unsafe { libc::waitpid(pid, &mut code, 0) } != -1
-            || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
-        {
-            break;
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(-pid, libc::SIGKILL)
+    };
+    #[cfg(unix)]
+    {
+        let mut code = 0;
+        loop {
+            if unsafe { libc::waitpid(pid, &mut code, 0) } != -1
+                || io::Error::last_os_error().kind() != io::ErrorKind::Interrupted
+            {
+                break;
+            }
         }
     }
+    #[cfg(windows)]
+    drop(pid);
     *process.input.lock().unwrap() = None;
     let exit = result.unwrap_or_else(|err| ProcessExit {
         summary: err.to_string(),

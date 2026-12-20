@@ -23,10 +23,13 @@ use crate::{
 use crate::{terminal_cells, terminal_paste};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
-    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-    EnableFocusChange, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, MouseButton, MouseEventKind, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self, DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture, Event,
+    KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
+#[cfg(unix)]
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::style::{
     Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
@@ -76,6 +79,7 @@ fn resolve_chat_file<'a>(
     target: &'a str,
     workspace: &std::path::Path,
 ) -> io::Result<(PathBuf, Option<&'a str>, Option<&'a str>)> {
+    #[cfg(unix)]
     use std::{os::unix::ffi::OsStringExt, os::unix::fs::PermissionsExt};
     let invalid = || io::Error::other("unsupported file link");
     let target = if let Some(uri) = target.strip_prefix("file://") {
@@ -103,12 +107,18 @@ fn resolve_chat_file<'a>(
             (path, line, column) = (file, Some(previous), Some(suffix));
         }
     }
+    #[cfg(windows)]
+    let path = path
+        .strip_prefix('/')
+        .filter(|p| std::path::Path::new(p).is_absolute())
+        .unwrap_or(path);
     if path.is_empty()
         || path.starts_with("//")
-        || path
-            .split('/')
-            .next()
-            .is_some_and(|first| first.contains(':'))
+        || !(cfg!(windows) && std::path::Path::new(path).is_absolute())
+            && path
+                .split('/')
+                .next()
+                .is_some_and(|first| first.contains(':'))
     {
         return Err(invalid());
     }
@@ -134,12 +144,24 @@ fn resolve_chat_file<'a>(
     }
     let path = workspace
         .join(sessions::expand_home(PathBuf::from(
+            #[cfg(unix)]
             std::ffi::OsString::from_vec(decoded),
+            #[cfg(windows)]
+            String::from_utf8(decoded).map_err(|_| invalid())?,
         ))?)
         .canonicalize()?;
     let metadata = path.metadata()?;
     if !metadata.is_file()
-        || metadata.permissions().mode() & 0o111 != 0
+        || {
+            #[cfg(unix)]
+            {
+                metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(windows)]
+            {
+                false
+            }
+        }
         || path.extension().is_some_and(|suffix| {
             suffix.eq_ignore_ascii_case("desktop") || suffix.eq_ignore_ascii_case("appimage")
         })
@@ -159,6 +181,9 @@ impl Screen {
         let screen = Self {
             native_paste: false,
         };
+        #[cfg(windows)]
+        execute!(output, EnterAlternateScreen, EnableFocusChange, Hide)?;
+        #[cfg(unix)]
         execute!(
             output,
             EnterAlternateScreen,
@@ -176,6 +201,16 @@ impl Drop for Screen {
         if self.native_paste {
             let _ = execute!(io::stdout(), Print(terminal_paste::DISABLE));
         }
+        #[cfg(windows)]
+        let _ = execute!(
+            io::stdout(),
+            ResetColor,
+            Show,
+            DisableFocusChange,
+            DisableMouseCapture,
+            LeaveAlternateScreen
+        );
+        #[cfg(unix)]
         let _ = execute!(
             io::stdout(),
             ResetColor,
@@ -1513,6 +1548,13 @@ fn copy_chat_text(output: &mut impl Write, text: String) -> io::Result<()> {
     {
         std::thread::spawn(move || {
             use std::process::{Command, Stdio};
+            #[cfg(windows)]
+            if let Ok(exe)=crate::sandbox::powershell_path()
+                && let Ok(mut child)=Command::new(exe).args(["-NoProfile","-NonInteractive","-STA","-Command","[Console]::InputEncoding=[Text.Encoding]::UTF8; Set-Clipboard -Value ([Console]::In.ReadToEnd())"]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn(){
+                    if let Some(mut input)=child.stdin.take(){let _=input.write_all(text.as_bytes());}
+                    let _=child.wait();
+                    return;
+                }
             let mut helpers = Vec::<(&str, &[&str])>::new();
             if cfg!(target_os = "macos") {
                 helpers.push(("pbcopy", &[]));
@@ -2559,6 +2601,9 @@ pub fn run(
         if attached {
             chat.caret = CaretBlink::new(Instant::now());
             let mut current = Screen::open(&mut output)?;
+            #[cfg(windows)]
+            background.ready()?;
+            #[cfg(unix)]
             chat.companion
                 .refresh_kitty(&mut output, chat.accessible_icons)?;
             current.native_paste = terminal_paste::supported_terminal();
@@ -2725,10 +2770,19 @@ pub fn run(
             continue;
         } else if chat.paste.is_none() && !native_paste.reading() && !pending_events.is_empty() {
             pending_events.pop_front()
-        } else if event::poll(wait)? {
-            Some(event::read()?)
         } else {
-            None
+            #[cfg(windows)]
+            {
+                background.event(wait)?
+            }
+            #[cfg(unix)]
+            {
+                if event::poll(wait)? {
+                    Some(event::read()?)
+                } else {
+                    None
+                }
+            }
         };
         if let Some(mut event) = event {
             match event {
@@ -3922,6 +3976,12 @@ pub fn run(
             match update.try_recv() {
                 Ok(result) => {
                     let entry = match result {
+                        #[cfg(windows)]
+                        Ok(crate::update::Status::ExitForInstall(message)) => {
+                            drop(screen.take());
+                            writeln!(output, "{message}")?;
+                            return Ok(());
+                        }
                         Ok(crate::update::Status::Message(message)) => ("ⓘ ".into(), message),
                         Err(error) => ("! ".into(), format!("/update: {error}")),
                     };
@@ -5730,7 +5790,11 @@ impl Chat {
                         provider, model, ..
                     } => self.set_fast(id == "on", Some((provider, &model))),
                     PickKind::Processes => {
-                        if let Some(result) = crate::process_menu::stop_foreground(&id) {
+                        #[cfg(windows)]
+                        let foreground: Option<io::Result<String>> = None;
+                        #[cfg(unix)]
+                        let foreground = crate::process_menu::stop_foreground(&id);
+                        if let Some(result) = foreground {
                             self.history.push((
                                 "ⓘ ".into(),
                                 result.unwrap_or_else(|error| error.to_string()),
@@ -7872,16 +7936,21 @@ impl Chat {
     }
 
     fn open_config_editor(&mut self, output: &mut impl Write) -> io::Result<bool> {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let config = config::Config::load();
         let configured = config.as_ref().ok().and_then(|config| config.data_editor());
         let save_default = config.is_ok() && configured.is_none();
         let executable = |name: &str| {
             let path = PathBuf::from(name);
+            #[cfg(unix)]
             let runnable = |path: &std::path::Path| {
                 path.metadata()
                     .is_ok_and(|info| info.is_file() && info.permissions().mode() & 0o111 != 0)
             };
+            #[cfg(windows)]
+            let runnable =
+                |path: &std::path::Path| path.is_file() || path.with_extension("exe").is_file();
             if path.components().count() > 1 {
                 runnable(&path)
             } else {
@@ -7900,7 +7969,8 @@ impl Chat {
                     .into_iter()
                     .filter_map(|key| std::env::var(key).ok()),
             )
-            .chain(["editor", "nano"].map(str::to_owned));
+            .chain(["editor", "nano"].map(str::to_owned))
+            .chain(cfg!(windows).then_some("notepad.exe".into()));
         let editor = choices
             .filter_map(|choice| {
                 if choice.contains('/') && executable(&choice) {
@@ -7962,6 +8032,16 @@ impl Chat {
         }
         self.draft_images.clear(output)?;
         self.companion.clear(output)?;
+        #[cfg(windows)]
+        execute!(
+            output,
+            ResetColor,
+            Show,
+            DisableMouseCapture,
+            DisableFocusChange,
+            LeaveAlternateScreen
+        )?;
+        #[cfg(unix)]
         execute!(
             output,
             ResetColor,
@@ -7975,6 +8055,9 @@ impl Chat {
         terminal::disable_raw_mode()?;
         let result = command.status();
         terminal::enable_raw_mode()?;
+        #[cfg(windows)]
+        execute!(output, EnterAlternateScreen, EnableFocusChange, Hide)?;
+        #[cfg(unix)]
         execute!(
             output,
             EnterAlternateScreen,
@@ -9365,7 +9448,9 @@ impl Chat {
             }
             let first = text.trim_start().trim_start_matches(['\\', '\'', '"']);
             if text.len() > 64 * 1024
-                || !first.starts_with(['/', '~', '.']) && !first.starts_with("file://")
+                || !first.starts_with(['/', '~', '.'])
+                    && !first.starts_with("file://")
+                    && !(cfg!(windows) && std::path::Path::new(first).is_absolute())
             {
                 self.input.paste(text.clone());
                 return;
@@ -12423,6 +12508,31 @@ fn launch_notification(title: &str, body: &str) -> io::Result<std::process::Chil
     };
     let icon = icon.as_deref().and_then(std::path::Path::to_str);
     let mut commands = match platform {
+        #[cfg(windows)]
+        "windows" => {
+            let mut command = std::process::Command::new(crate::sandbox::powershell_path()?);
+            command
+                .env("EIRENE_TITLE", title)
+                .env("EIRENE_BODY", body)
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-STA",
+                    "-Command",
+                    r#"
+                Add-Type -AssemblyName System.Windows.Forms
+                Add-Type -AssemblyName System.Drawing
+                $icon=New-Object System.Windows.Forms.NotifyIcon
+                try {
+                    $icon.Icon=[System.Drawing.SystemIcons]::Information
+                    $icon.Visible=$true
+                    $icon.ShowBalloonTip(5000,$env:EIRENE_TITLE,$env:EIRENE_BODY,'Info')
+                    Start-Sleep -Seconds 6
+                } finally { $icon.Dispose() }
+            "#,
+                ]);
+            vec![command]
+        }
         "linux" => linux_notification_commands(title, body, icon),
         "macos" => mac_notification_commands(title, body, icon),
         _ => {
@@ -14018,7 +14128,10 @@ fn remote_css(color: Color) -> Option<String> {
 }
 
 fn welcome_path(path: &std::path::Path, width: usize) -> String {
+    #[cfg(unix)]
     let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let home = std::env::home_dir().and_then(|path| path.canonicalize().ok());
     let text = match home.as_ref().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".into(),
         Some(rest) if home.as_deref() != Some(std::path::Path::new("/")) => {

@@ -1,15 +1,20 @@
 use std::fs;
 use std::io;
 use std::net::Ipv4Addr;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
 fn tls_directory() -> io::Result<std::path::PathBuf> {
     let directory = crate::sessions::data_dir()?.join("tls");
+    #[cfg(unix)]
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(&directory)?;
+    #[cfg(windows)]
+    std::fs::create_dir_all(&directory)?;
     let metadata = fs::symlink_metadata(&directory)?;
+    #[cfg(unix)]
     if !metadata.is_dir()
         || metadata.uid() != unsafe { libc::geteuid() }
         || metadata.mode() & 0o077 != 0
@@ -17,6 +22,13 @@ fn tls_directory() -> io::Result<std::path::PathBuf> {
         return Err(io::Error::other(
             "The tls directory must be private and owned by this user",
         ));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if !metadata.is_dir() || metadata.file_attributes() & 0x400 != 0 {
+            return Err(io::Error::other("invalid TLS directory"));
+        }
     }
     Ok(directory)
 }

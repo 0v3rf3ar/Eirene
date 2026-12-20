@@ -1,7 +1,6 @@
 use serde_json::{Value, json};
 use std::{
     fs, io,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -19,12 +18,14 @@ pub fn matches(source: &str) -> bool {
 pub fn stage(directory: &Path) -> io::Result<(PathBuf, Value, String)> {
     let root = directory.join("bundled");
     let mut skills = Vec::new();
-    for (relative, bytes, executable) in FILES {
+    for (relative, bytes, _executable) in FILES {
         let relative = Path::new(relative);
         let file = root.join(relative);
         fs::create_dir_all(file.parent().expect("bundle file has a parent"))?;
         fs::write(&file, bytes)?;
-        if *executable {
+        #[cfg(unix)]
+        if *_executable {
+            use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&file, fs::Permissions::from_mode(0o755))?;
         }
         if relative.starts_with("skills")

@@ -1,5 +1,8 @@
 mod edit;
+#[cfg_attr(windows, path = "native_tools/files_windows.rs")]
 mod files;
+#[cfg(windows)]
+pub(crate) use files::remove_at;
 mod patch;
 mod read;
 mod search;
@@ -38,6 +41,7 @@ pub(super) fn isolated_at(
     crate::sandbox::helper(workspace, working, writable, reads, writes, env, network)
 }
 
+#[cfg(unix)]
 pub fn sandbox_status(
     workspace: &Path,
     writable: bool,
@@ -190,9 +194,18 @@ impl<'a> Tools<'a> {
             ]);
             let mut shell = crate::sandbox::command_spec();
             shell["name"] = json!("shell");
-            shell["description"] = json!(
-                "Run in workspace or workdir with Bash pipefail. Guard expected failures with if or ||. Use require_escalated with justification only for interactive approval. Timed-out commands continue in background."
-            );
+            #[cfg(windows)]
+            {
+                shell["description"] = json!(
+                    "Run Windows PowerShell on the host. Sandboxed sessions require foreground approval with require_escalated and justification. Use PowerShell syntax."
+                );
+            }
+            #[cfg(unix)]
+            {
+                shell["description"] = json!(
+                    "Run in workspace or workdir with Bash pipefail. Guard expected failures with if or ||. Use require_escalated with justification only for interactive approval. Timed-out commands continue in background."
+                );
+            }
             shell["parameters"]["properties"]["timeout"] = json!({"type":"integer","minimum":1,"maximum":3600000,"description":"Timeout in milliseconds"});
             shell["parameters"]["properties"]["workdir"] =
                 json!({"type":"string","description":"Workspace-relative or absolute directory"});
@@ -421,6 +434,27 @@ impl<'a> Tools<'a> {
                 if !working.is_dir() {
                     return Err(error(format!("{} is not a directory", working.display())));
                 }
+                #[cfg(windows)]
+                if full && crate::sandbox::escalation(params)?.is_some() {
+                    let mut cmd = Command::new(crate::sandbox::powershell_path()?);
+                    cmd.current_dir(&working);
+                    crate::sandbox::powershell(&mut cmd, script)?;
+                    let (output, status) = crate::sandbox::capture_windows(
+                        cmd,
+                        self.deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(timeout),
+                        cancel,
+                    )?;
+                    if let Some(emit) = stream {
+                        emit(&output);
+                    }
+                    return if status.success() {
+                        Ok(output)
+                    } else {
+                        Err(error(format!("{status}\n{output}")))
+                    };
+                }
                 let mut command = crate::sandbox::unix_shell(
                     self.workspace,
                     &working,
@@ -531,4 +565,16 @@ pub(super) fn process_read_specs() -> Vec<Value> {
         json!({"name":"list_processes","description":"List managed processes in the workspace.","parameters":{"type":"object","properties":{}}}),
         json!({"name":"poll_process","description":"Inspect a managed process and read its latest output.","parameters":{"type":"object","properties":{"process_id":{"type":"string"}},"required":["process_id"]}}),
     ]
+}
+
+#[cfg(windows)]
+pub fn sandbox_status(
+    workspace: &Path,
+    writable: bool,
+    _network: bool,
+) -> (&'static str, &'static str, String) {
+    match crate::sandbox::probe(workspace, writable, false) {
+        Ok(detail) => (crate::sandbox::platform(), "File tools only", detail),
+        Err(error) => (crate::sandbox::platform(), "Unavailable", error.to_string()),
+    }
 }

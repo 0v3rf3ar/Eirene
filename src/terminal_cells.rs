@@ -1,16 +1,27 @@
 use std::io;
+#[cfg(windows)]
+pub struct Utf8Locale;
+#[cfg(windows)]
+impl Utf8Locale {
+    pub fn enter() -> io::Result<Self> {
+        Ok(Self)
+    }
+}
 
+#[cfg(unix)]
 unsafe extern "C" {
     fn wcwidth(character: libc::wchar_t) -> libc::c_int;
 }
 
 // Keep the locale change on the terminal thread. The provider workers and
 // process environment retain their own locale.
+#[cfg(unix)]
 pub struct Utf8Locale {
     locale: libc::locale_t,
     previous: libc::locale_t,
 }
 
+#[cfg(unix)]
 impl Utf8Locale {
     pub fn enter() -> io::Result<Self> {
         for name in [c"C.UTF-8", c"UTF-8", c"en_US.UTF-8"] {
@@ -30,6 +41,7 @@ impl Utf8Locale {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Utf8Locale {
     fn drop(&mut self) {
         unsafe {
@@ -41,9 +53,14 @@ impl Drop for Utf8Locale {
 
 pub fn width(character: char) -> usize {
     match character {
+        #[cfg(windows)]
+        ch if !ch.is_ascii() => unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0),
         ' '..='~' => 1,
         ch if ch.is_control() => 0,
+        #[cfg(windows)]
+        _ => 1,
         // POSIX returns -1 for nonprinting or unassigned scalar values.
+        #[cfg(unix)]
         ch => usize::try_from(unsafe { wcwidth(ch as libc::wchar_t) }).unwrap_or(1),
     }
 }

@@ -17,6 +17,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests
+      - run: cargo test --locked --bin eirene tui::help::tests
+      - run: cargo test --locked --bin eirene routines::native_tools::tests::windows
       - run: cargo test --locked --test doctor
+      - run: cargo build --locked
+      - name: Launch the shared interface in ConPTY
+        run: |
+          python -m pip install pywinpty
+          $arch = if ((rustc -vV) -match 'host: aarch64') { 'arm64' } else { 'amd64' }
+          python scripts/package-rust.py target/debug/eirene.exe --target "Windows-$arch" --version 0.1.0-ci --output "$env:RUNNER_TEMP"
+          Expand-Archive "$env:RUNNER_TEMP/eirene-Windows-$arch-0.1.0-ci.zip" -DestinationPath "$env:RUNNER_TEMP/eirene-package"
+          python scripts/check-packaged-tui.py "$env:RUNNER_TEMP/eirene-package/eirene.exe"
+      - run: cargo test --locked --bin eirene runtime_starts_and_reports_its_protocol -- --ignored
       - run: cargo run --locked -- --version
       - run: cargo run --locked -- --sandbox read-only -p "/sandbox"

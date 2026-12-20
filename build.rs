@@ -4,9 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-    if env::var("CARGO_CFG_TARGET_FAMILY").as_deref() == Ok("unix") {
-        embed_skills().expect("could not bundle eirene skills");
-    }
+    embed_skills().expect("could not bundle eirene skills");
     println!("cargo:rerun-if-changed=assets/icons/windows.rc");
     println!("cargo:rerun-if-changed=assets/icons/eirene.ico");
     println!("cargo:rerun-if-env-changed=RC");

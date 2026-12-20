@@ -41,7 +41,6 @@ pub fn check_completion(usage: &crate::providers::Usage) -> io::Result<()> {
 }
 
 // Keep the same tool vocabulary for interactive, scheduled and delegated turns.
-#[cfg_attr(windows, allow(dead_code))]
 pub fn select_tools(specs: &mut Vec<Value>, model: &str, extended: bool) {
     specs.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     if extended {
@@ -64,7 +63,6 @@ pub fn select_tools(specs: &mut Vec<Value>, model: &str, extended: bool) {
 
 // Keep optional integrations out of a tight prompt when the model would
 // otherwise have too little space for the task. Explicit groups bypass this.
-#[cfg(unix)]
 pub fn fit_catalog(specs: &mut Vec<Value>, window: u32) {
     let bytes = specs
         .iter()

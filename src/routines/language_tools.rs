@@ -202,6 +202,9 @@ impl<'a> Client<'a> {
         deadline: Instant,
         cancel: Option<&'a crate::cancellation::Cancellation>,
     ) -> io::Result<Self> {
+        #[cfg(windows)]
+        use crate::windows_process::ProcessGroup;
+        #[cfg(unix)]
         use std::os::unix::process::CommandExt;
         let mut child = command
             .process_group(0)
@@ -283,6 +286,9 @@ impl<'a> Client<'a> {
 }
 impl Drop for Client<'_> {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = self.child.kill();
+        #[cfg(unix)]
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }

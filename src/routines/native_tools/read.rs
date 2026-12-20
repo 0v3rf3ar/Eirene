@@ -1,6 +1,9 @@
 //! Bounded, one-based pages. Offsets have already been converted to a
 //! zero-based index by agent_loop::dispatch for legacy internal consumers.
+#[cfg(windows)]
+use super::files::FileType;
 use super::{File, Value, error, files, io, json};
+#[cfg(unix)]
 use rustix::fs::FileType;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 

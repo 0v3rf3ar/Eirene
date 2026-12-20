@@ -236,45 +236,11 @@ fn capture(
     cancel: &Cancellation,
     emit: &dyn Fn(&str),
 ) -> io::Result<std::process::ExitStatus> {
-    use std::{io::Read, os::windows::process::CommandExt, process::Stdio};
-    cancel.check()?;
-    let mut child = Command::new(
-        std::path::PathBuf::from(
-            std::env::var_os("SystemRoot")
-                .ok_or_else(|| io::Error::other("SystemRoot unavailable"))?,
-        )
-        .join("System32/cmd.exe"),
-    )
-    .args(["/D", "/S", "/C"])
-    .raw_arg(format!("\"{command}\""))
-    .current_dir(workspace)
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .spawn()?;
-    let mut out = child.stdout.take().unwrap();
-    let mut err = child.stderr.take().unwrap();
-    let drain = |pipe: &mut dyn Read| -> io::Result<Vec<u8>> {
-        let mut bytes = Vec::new();
-        (&mut *pipe)
-            .take((OUTPUT_LIMIT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        io::copy(pipe, &mut io::sink())?;
-        Ok(bytes)
-    };
-    let (result, status) = cancel.run(child, || {
-        std::thread::scope(|scope| {
-            let stderr = scope.spawn(|| drain(&mut err));
-            let stdout = drain(&mut out)?;
-            emit(&String::from_utf8_lossy(&stdout));
-            emit(&String::from_utf8_lossy(
-                &stderr.join().expect("stderr drain panicked")?,
-            ));
-            Ok::<(), io::Error>(())
-        })
-    })?;
-    result?;
-    Ok(status)
+    let mut process = Command::new(crate::sandbox::powershell_path()?);
+    process
+        .current_dir(workspace)
+        .args(["-NoProfile", "-NonInteractive", "-Command", command]);
+    crate::routines::scheduler::user_shell(&mut process, cancel, emit)
 }
 
 #[cfg(test)]
@@ -296,4 +262,24 @@ mod tests {
             Some((command.into(), result.display()))
         );
     }
+}
+
+#[cfg(windows)]
+pub fn needs_terminal(command: &str) -> bool {
+    matches!(
+        command.split_whitespace().next(),
+        Some("runas" | "runas.exe" | "sudo" | "sudo.exe")
+    )
+}
+#[cfg(windows)]
+pub fn run_in_terminal(command: &str, workspace: &Path, _: &mut impl io::Write) -> Result {
+    record_output(
+        |_| {},
+        |_| {
+            Command::new(crate::sandbox::powershell_path()?)
+                .current_dir(workspace)
+                .args(["-NoProfile", "-Command", command])
+                .status()
+        },
+    )
 }

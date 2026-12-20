@@ -1,7 +1,10 @@
 //! Deterministic workspace search with bounded output and streaming file scans.
+#[cfg(windows)]
+use super::files::FileType;
 use super::{File, Path, Value, error, files, io};
 use crate::sandbox::ReadPolicy;
 use regex::{Regex, RegexBuilder};
+#[cfg(unix)]
 use rustix::fs::FileType;
 use std::{
     collections::VecDeque,
@@ -96,7 +99,11 @@ impl Glob {
         } else {
             path.as_os_str()
         };
-        self.regex.is_match(&name.to_string_lossy())
+        #[cfg(windows)]
+        let name = name.to_string_lossy().replace('\\', "/");
+        #[cfg(unix)]
+        let name = name.to_string_lossy();
+        self.regex.is_match(&name)
     }
 }
 

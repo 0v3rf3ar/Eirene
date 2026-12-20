@@ -12,6 +12,14 @@ fn local_time(time: SystemTime) -> io::Result<libc::tm> {
     let seconds = libc::time_t::try_from(seconds).map_err(io::Error::other)?;
     let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
     // localtime_r initializes the caller-owned result on success.
+    #[cfg(windows)]
+    {
+        let result = unsafe { libc::localtime_s(local.as_mut_ptr(), &seconds) };
+        if result != 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+    }
+    #[cfg(unix)]
     if unsafe { libc::localtime_r(&seconds, local.as_mut_ptr()) }.is_null() {
         return Err(io::Error::last_os_error());
     }

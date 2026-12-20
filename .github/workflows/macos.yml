@@ -21,4 +21,10 @@ jobs:
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --test doctor
       - run: cargo build --locked
+      - name: Test the macOS package in a terminal
+        run: |
+          python3 scripts/package-rust.py target/debug/eirene --target MacOS-silicon --version 0.1.0-ci --output "$RUNNER_TEMP"
+          tar xzf "$RUNNER_TEMP/eirene-MacOS-silicon-0.1.0-ci.tar.gz" -C "$RUNNER_TEMP"
+          python3 scripts/check-packaged-tui.py "$RUNNER_TEMP/eirene"
+      - run: cargo test --locked --bin eirene runtime_starts_and_reports_its_protocol -- --ignored
       - run: python3 scripts/check-rust-sandbox.py target/debug/eirene /private/tmp

@@ -147,7 +147,6 @@ pub struct SessionUsage {
 }
 
 impl SessionUsage {
-    #[cfg(unix)]
     pub fn include_turn(&mut self, model: &str, record: &Value) {
         self.meter(model, record, false, 0);
     }

@@ -15,6 +15,10 @@ pub fn resolve(workspace: &Path, input: &str, for_write: bool) -> io::Result<Pat
 /// denied through the read policy. Writes never leave the workspace.
 pub fn resolve_read(workspace: &Path, input: &str, full: bool) -> io::Result<PathBuf> {
     let candidate = candidate(workspace, input)?;
+    #[cfg(windows)]
+    if !full {
+        crate::sandbox::windows::validate_path(workspace, &candidate)?;
+    }
     let resolved = candidate
         .canonicalize()
         .map_err(|err| io::Error::new(err.kind(), format!("{input}: {err}")))?;
@@ -35,6 +39,10 @@ pub fn resolve_tool(
     full: bool,
 ) -> io::Result<PathBuf> {
     let candidate = candidate(workspace, input)?;
+    #[cfg(windows)]
+    if !full {
+        crate::sandbox::windows::validate_path(workspace, &candidate)?;
+    }
     let resolved = if for_write {
         resolve_write_path(&candidate)
     } else {

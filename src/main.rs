@@ -1,95 +1,62 @@
-#[cfg(unix)]
 mod after_turn;
 mod agent_loop;
 mod artifacts;
-#[cfg(unix)]
 mod aside_markup;
-#[cfg(unix)]
 mod attachments;
-#[cfg(unix)]
+#[cfg_attr(windows, path = "background_windows.rs")]
 mod background;
 mod browser;
-#[cfg(unix)]
 mod bundled_skills;
 mod cancellation;
-#[cfg(unix)]
 mod chat_markdown;
 mod completions;
-#[cfg(unix)]
 mod composer;
 mod config;
 mod connection;
 mod credentials;
 mod diagnostics;
-#[cfg(unix)]
 mod diff_syntax;
-#[cfg(unix)]
 mod git_diff;
 mod goal;
 mod herdr;
 mod identity;
-#[cfg(unix)]
 mod interrupt;
-#[cfg(unix)]
 mod local_time;
-#[cfg(unix)]
 mod marketplace;
-#[cfg(unix)]
 mod mcp;
-#[cfg(unix)]
 mod mcp_cli;
-#[cfg(unix)]
 mod mcp_oauth;
-#[cfg(unix)]
 mod memory;
-#[cfg(unix)]
 mod plans;
-#[cfg(unix)]
 mod process_menu;
 mod prompt_input;
 mod providers;
-#[cfg_attr(windows, allow(dead_code))]
 mod questions;
-#[cfg(unix)]
 mod recovery;
-#[cfg(unix)]
 mod remote_control;
-#[cfg(unix)]
 mod remote_tls;
-#[cfg(unix)]
 mod routines;
 mod sandbox;
-#[cfg(unix)]
 mod search_api;
 mod server_address;
 mod sessions;
 mod storage;
-#[cfg(unix)]
 mod terminal_cells;
-#[cfg(unix)]
 mod terminal_paste;
-#[cfg(unix)]
 mod tool_cards;
-#[cfg(unix)]
 mod tui;
-#[cfg(unix)]
 mod tui_companion;
-#[cfg(unix)]
 mod tui_effects;
-#[cfg(unix)]
 mod tui_image_preview;
-#[cfg(unix)]
 mod tui_rain;
-#[cfg(unix)]
 mod tui_snow;
-#[cfg(unix)]
 mod tui_theme;
 mod turn;
 mod update;
 mod user_shell;
 #[cfg(windows)]
-mod windows_console;
-#[cfg(unix)]
+mod windows_process;
+
 mod workspace_path;
 
 use std::env;
@@ -245,7 +212,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command, String> {
         Some("-h" | "--help") if args.next().is_none() => return Ok(Command::Help),
         Some("-v" | "--version") if args.next().is_none() => return Ok(Command::Version),
         Some("sessions" | "ls") => {}
-        Some(name @ ("skill" | "skills")) if cfg!(unix) => {
+        Some(name @ ("skill" | "skills")) => {
             let parts = args
                 .map(|part| {
                     part.into_string()
@@ -545,13 +512,10 @@ fn parse_model_command(args: impl Iterator<Item = OsString>) -> Result<Command, 
             .collect(),
     };
     let groups = runtime_options.remove("--tools");
-    #[cfg(unix)]
     let groups = groups
         .map(|value| routines::tool_groups(&value))
         .transpose()
         .map_err(|err| err.to_string())?;
-    #[cfg(not(unix))]
-    let groups = groups.map(names);
     let run_options = turn::RunOptions {
         sandbox_read_only,
         groups,
@@ -674,13 +638,10 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     } else {
                         writeln!(output, "sessions for {}:", workspace.display())?;
                         for row in rows {
-                            #[cfg(unix)]
                             let stamp = format!(
                                 "{}  ",
                                 local_time::minute(row.modified.unwrap_or(std::time::UNIX_EPOCH))?
                             );
-                            #[cfg(not(unix))]
-                            let stamp = "";
                             let suffix = if row.turns == 1 { "" } else { "s" };
                             let short = sessions::short_id(&row.id);
                             writeln!(
@@ -697,16 +658,9 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 }
                 return Err("the interactive interface requires a terminal".into());
             }
-            #[cfg(windows)]
-            let resume = match resume {
-                Some(id) if !id.is_empty() => Some(sessions::resolve_id(
-                    &sessions::data_dir()?.join("sessions"),
-                    &id,
-                )?),
-                resume => resume,
-            };
-            #[cfg(unix)]
             {
+                #[cfg(windows)]
+                let background = background::Background::supervise()?;
                 let mut workspace = directory.map(sessions::resolve_workspace).transpose()?;
                 // The screen guard must be able to restore stdout on drop.
                 drop(output);
@@ -735,6 +689,7 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 let resume = resume
                     .map(|id| sessions::resolve_id(&sessions::data_dir()?.join("sessions"), &id))
                     .transpose()?;
+                #[cfg(unix)]
                 let background = background::Background::supervise()?;
                 tui::run(
                     io::stdout(),
@@ -745,11 +700,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     reduce_motion,
                     background,
                 )?;
-            }
-            #[cfg(not(unix))]
-            {
-                drop(output);
-                windows_console::run(directory, resume, provider, model, reduce_motion)?;
             }
         }
         Command::Doctor { json, live_mcp } => {
@@ -887,18 +837,14 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                 if report.input.trim().eq_ignore_ascii_case("/restart") {
                     return Err("/restart is an interactive interface command".into());
                 }
-                #[cfg(unix)]
                 let inline_search_args = search_api::command_args(report.input.trim())
                     .is_some_and(|args| !args.is_empty());
-                #[cfg(unix)]
                 if inline_search_args {
                     report.input = "/search-api".into();
                     return Err(search_api::INLINE_KEY_ERROR.into());
                 }
-                #[cfg(unix)]
                 let mcp_args = mcp::command_args(report.input.trim())
                     .map(|(command, args)| (command, args.to_owned()));
-                #[cfg(unix)]
                 if let Some((command, _)) = &mcp_args {
                     report.input = format!("/{command}");
                 }
@@ -922,7 +868,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     }
                     resume => resume,
                 };
-                #[cfg(unix)]
                 if let Some((command, args)) = routines::command_args(report.input.trim()) {
                     let workspace = workspace.map_or_else(env::current_dir, Ok)?;
                     let (text, data, result) = routines::headless(
@@ -957,7 +902,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     result?;
                     return Ok(());
                 }
-                #[cfg(unix)]
                 if let Some((command, args)) = mcp_args {
                     let workspace = workspace.map_or_else(env::current_dir, Ok)?;
                     let bridge = mcp::Bridge::start(
@@ -1002,7 +946,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     }
                     return Ok(());
                 }
-                #[cfg(unix)]
                 if search_api::command_args(report.input.trim()).is_some() {
                     let result = search_api::headless(
                         choices,
@@ -1032,13 +975,8 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                             .into(),
                     );
                 }
-                #[cfg(unix)]
                 let interrupt = interrupt::Interrupt::start()?;
-                #[cfg(unix)]
                 let cancellation = Some(interrupt.cancellation());
-                #[cfg(not(unix))]
-                let cancellation = None;
-                #[cfg(unix)]
                 if report
                     .input
                     .split_whitespace()
@@ -1064,7 +1002,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     }
                     return Ok(());
                 }
-                #[cfg(unix)]
                 let instruction =
                     if let Some((security, base)) = git_diff::review_command(report.input.trim()) {
                         let root = workspace.clone().map_or_else(env::current_dir, Ok)?;
@@ -1089,8 +1026,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     } else {
                         None
                     };
-                #[cfg(not(unix))]
-                let instruction: Option<String> = None;
                 let mut pending_id = None;
                 let mut workspace = workspace;
                 if let Some(args) = goal::args(report.input.trim()) {
@@ -1310,7 +1245,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
         } => {
             let workspace = directory.map(sessions::resolve_workspace).transpose()?;
             if background_only {
-                #[cfg(unix)]
                 {
                     let rows = background::list(workspace.as_deref())?;
                     if json {
@@ -1330,8 +1264,6 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     }
                     return Ok(());
                 }
-                #[cfg(not(unix))]
-                return Err("background sessions require Unix".into());
             }
             let directory = sessions::data_dir()?.join("sessions");
             if let Some(query) = query {
@@ -1514,7 +1446,6 @@ fn main() -> ExitCode {
         return code;
     }
     update::remember_executable();
-    #[cfg(unix)]
     let command = {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
         if matches!(
@@ -1537,8 +1468,6 @@ fn main() -> ExitCode {
         }
         parse(args.into_iter())
     };
-    #[cfg(not(unix))]
-    let command = parse(env::args_os().skip(1));
     let command = match command {
         Ok(command) => command,
         Err(error) => {
@@ -1548,7 +1477,6 @@ fn main() -> ExitCode {
     };
 
     let result = run(command, io::stdout().lock());
-    #[cfg(unix)]
     let _ = process_menu::stop_all();
     match result {
         Ok(()) => ExitCode::SUCCESS,

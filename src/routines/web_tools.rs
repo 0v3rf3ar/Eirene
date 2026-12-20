@@ -365,8 +365,14 @@ impl Browser {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let port = listener.local_addr()?.port();
         let profile = std::env::temp_dir().join(format!("eirene-browser-{}", uuid::Uuid::new_v4()));
+        #[cfg(windows)]
+        use crate::windows_process::ProcessGroup;
+        #[cfg(unix)]
         use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
+        #[cfg(unix)]
         fs::DirBuilder::new().mode(0o700).create(&profile)?;
+        #[cfg(windows)]
+        fs::create_dir(&profile)?;
         drop(listener);
         let child = Command::new("chromedriver")
             .arg(format!("--port={port}"))
@@ -477,6 +483,9 @@ fn identifier<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        let _ = self.child.kill();
+        #[cfg(unix)]
         unsafe {
             libc::kill(-(self.child.id() as i32), libc::SIGKILL);
         }

@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 struct Fixture {
@@ -129,6 +130,7 @@ fn directory_ranges_and_detected_images_are_distinct_from_binary_files() {
     assert_eq!(image["width"], 1);
 }
 
+#[cfg(unix)]
 #[test]
 fn nested_creation_follows_only_in_scope_symlinks() {
     let f = Fixture::new();
@@ -165,6 +167,7 @@ fn nested_creation_follows_only_in_scope_symlinks() {
     assert!(!f.work.join("checkout/metadata").exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn read_tools_reach_outside_the_workspace_but_protected_paths_stay_denied() {
     let f = Fixture::new();
@@ -221,6 +224,7 @@ fn read_tools_reach_outside_the_workspace_but_protected_paths_stay_denied() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn patch_aliases_and_malformed_operations_fail_before_any_writes() {
     let f = Fixture::new();
@@ -241,6 +245,7 @@ fn patch_aliases_and_malformed_operations_fail_before_any_writes() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn a_link_inserted_after_path_validation_cannot_redirect_an_open_or_mkdir() {
     let f = Fixture::new();
@@ -256,6 +261,7 @@ fn a_link_inserted_after_path_validation_cannot_redirect_an_open_or_mkdir() {
     assert!(open_workspace_path(&f.work, &f.work.join("../private")).is_err());
 }
 
+#[cfg(unix)]
 #[test]
 fn edits_preserve_endings_permissions_and_concurrent_changes() {
     let f = Fixture::new();
@@ -546,4 +552,29 @@ fn gpt_native_prompt_size() {
     );
     assert!(specs.iter().any(|s| s["name"] == "apply_patch"));
     assert!(system.len() + schemas.len() < 5500);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_edit_and_read_round_trip() {
+    let f = Fixture::new();
+    f.ok(
+        "write_file",
+        json!({"path":"src/سلام.txt","content":"first\r\nsecond\r\n"}),
+    );
+    f.ok(
+        "edit_file",
+        json!({"path":"src/سلام.txt","old_string":"second","new_string":"updated"}),
+    );
+    assert_eq!(
+        fs::read_to_string(f.work.join("src/سلام.txt")).unwrap(),
+        "first\r\nupdated\r\n"
+    );
+    assert!(
+        f.ok("read_file", json!({"path":"src/سلام.txt"}))
+            .contains("updated")
+    );
+    for path in ["../escape", ".GiT/config", ".ssh/key", "name:stream"] {
+        f.fail("write_file", json!({"path":path,"content":"blocked"}));
+    }
 }

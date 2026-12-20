@@ -62,7 +62,6 @@ pub fn open_external(target: &std::ffi::OsStr) -> io::Result<()> {
     spawn_link_opener(std::process::Command::new(opener).arg(target))
 }
 
-#[cfg(unix)]
 pub fn spawn_link_opener(command: &mut std::process::Command) -> io::Result<()> {
     use std::process::Stdio;
     let mut child = command
@@ -97,4 +96,21 @@ mod tests {
             assert!(super::validate(url).is_err());
         }
     }
+}
+
+#[cfg(windows)]
+pub fn open_external(target: &std::ffi::OsStr) -> io::Result<()> {
+    let path = std::path::Path::new(target);
+    if let Some(url) = target
+        .to_str()
+        .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+    {
+        return open(url);
+    }
+    // Never execute a workspace file through its registered shell verb.
+    let editor = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("missing SystemRoot"))?,
+    )
+    .join("System32/notepad.exe");
+    spawn_link_opener(std::process::Command::new(editor).arg(path.canonicalize()?))
 }

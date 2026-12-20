@@ -484,7 +484,9 @@ pub fn resolve(source: &str, stage: &Path) -> io::Result<Option<(PathBuf, Value,
 }
 
 pub fn same_tree(left: &Path, right: &Path) -> io::Result<bool> {
-    use std::{io::Read, os::unix::fs::PermissionsExt};
+    use std::io::Read;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     let first = fs::symlink_metadata(left)?;
     let second = match fs::symlink_metadata(right) {
         Ok(meta) => meta,
@@ -509,10 +511,16 @@ pub fn same_tree(left: &Path, right: &Path) -> io::Result<bool> {
         }
         return Ok(true);
     }
-    if !(first.is_file() && second.is_file())
-        || first.len() != second.len()
-        || first.permissions().mode() & 0o111 != second.permissions().mode() & 0o111
-    {
+    if !(first.is_file() && second.is_file()) || first.len() != second.len() || {
+        #[cfg(unix)]
+        {
+            first.permissions().mode() & 0o111 != second.permissions().mode() & 0o111
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
+    } {
         return Ok(false);
     }
     let mut a = fs::File::open(left)?;

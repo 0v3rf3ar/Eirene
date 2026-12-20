@@ -71,6 +71,8 @@ pub fn remote_file(name: &str, encoded: &str) -> io::Result<Value> {
 }
 
 fn dropped(value: &str, workspace: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    let value = value.trim_matches('"');
     let decoded;
     let value = if let Some(uri) = value.strip_prefix("file://") {
         let uri = uri
@@ -95,7 +97,16 @@ fn dropped(value: &str, workspace: &Path) -> Option<PathBuf> {
     } else {
         value
     };
-    if !value.starts_with(['/', '~']) && !value.starts_with("./") && !value.starts_with("../") {
+    #[cfg(windows)]
+    let value = value
+        .strip_prefix('/')
+        .filter(|v| Path::new(v).is_absolute())
+        .unwrap_or(value);
+    if !(cfg!(windows) && Path::new(value).is_absolute())
+        && !value.starts_with(['/', '~'])
+        && !value.starts_with("./")
+        && !value.starts_with("../")
+    {
         return None;
     }
     let path = sessions::expand_home(PathBuf::from(value)).ok()?;
@@ -108,59 +119,99 @@ pub fn paste(workspace: &Path, mut text: Option<String>, remaining: usize) -> io
     let mut files = Vec::new();
     let mut warnings = Vec::new();
     if text.is_none() {
-        let mut commands = Vec::new();
-        if cfg!(target_os = "macos") {
-            commands.push(("pngpaste", vec!["-"]));
-        } else {
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                commands.push(("wl-paste", vec!["--type", "image/png"]));
-            }
-            if std::env::var_os("DISPLAY").is_some() {
-                commands.push((
-                    "xclip",
-                    vec!["-selection", "clipboard", "-t", "image/png", "-o"],
-                ));
-            }
-        }
-        let mut image = false;
-        for (program, args) in commands {
-            if let Ok(bytes) = crate::routines::scheduler::checked_bytes(
-                Command::new(program).args(args),
-                Duration::from_secs(3),
-                limit + 1,
-            ) && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-            {
-                image = true;
-                if remaining == 0 {
-                    warnings.push("attach up to 10 files per message".into());
-                } else {
-                    match store("clipboard.png", &bytes, limit) {
-                        Ok(file) => files.push(file),
-                        Err(err) => warnings.push(err.to_string()),
-                    }
-                }
-                break;
-            }
-        }
-        if !image {
-            let mut command = if cfg!(target_os = "macos") {
-                Command::new("pbpaste")
-            } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                let mut command = Command::new("wl-paste");
-                command.args(["--no-newline", "--type", "text"]);
-                command
-            } else {
-                let mut command = Command::new("xclip");
-                command.args(["-selection", "clipboard", "-t", "UTF8_STRING", "-o"]);
-                command
-            };
-            text = crate::routines::scheduler::checked_bytes(
+        #[cfg(windows)]
+        {
+            let mut command = Command::new(crate::sandbox::powershell_path()?);
+            command.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                r#"
+           Add-Type -AssemblyName System.Windows.Forms
+           $clip=[System.Windows.Forms.Clipboard]
+           if ($clip::ContainsImage()) {
+               $bitmap=$clip::GetImage()
+               $stream=New-Object System.IO.MemoryStream
+               $bitmap.Save($stream,[System.Drawing.Imaging.ImageFormat]::Png)
+               $stream.WriteTo([Console]::OpenStandardOutput())
+           } else {
+               [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+               [Console]::Write($clip::GetText())
+           }
+           "#,
+            ]);
+            let bytes = crate::routines::scheduler::checked_bytes(
                 &mut command,
-                Duration::from_secs(3),
-                64 * 1024,
-            )
-            .ok()
-            .and_then(|bytes| String::from_utf8(bytes).ok());
+                Duration::from_secs(8),
+                limit + 1,
+            )?;
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                if remaining == 0 {
+                    warnings.push("attach up to 10 files per message".into())
+                } else {
+                    files.push(store("clipboard.png", &bytes, limit)?);
+                }
+            } else {
+                text = String::from_utf8(bytes).ok();
+            }
+        }
+        #[cfg(unix)]
+        {
+            let mut commands = Vec::new();
+            if cfg!(target_os = "macos") {
+                commands.push(("pngpaste", vec!["-"]));
+            } else {
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    commands.push(("wl-paste", vec!["--type", "image/png"]));
+                }
+                if std::env::var_os("DISPLAY").is_some() {
+                    commands.push((
+                        "xclip",
+                        vec!["-selection", "clipboard", "-t", "image/png", "-o"],
+                    ));
+                }
+            }
+            let mut image = false;
+            for (program, args) in commands {
+                if let Ok(bytes) = crate::routines::scheduler::checked_bytes(
+                    Command::new(program).args(args),
+                    Duration::from_secs(3),
+                    limit + 1,
+                ) && bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                {
+                    image = true;
+                    if remaining == 0 {
+                        warnings.push("attach up to 10 files per message".into());
+                    } else {
+                        match store("clipboard.png", &bytes, limit) {
+                            Ok(file) => files.push(file),
+                            Err(err) => warnings.push(err.to_string()),
+                        }
+                    }
+                    break;
+                }
+            }
+            if !image {
+                let mut command = if cfg!(target_os = "macos") {
+                    Command::new("pbpaste")
+                } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    let mut command = Command::new("wl-paste");
+                    command.args(["--no-newline", "--type", "text"]);
+                    command
+                } else {
+                    let mut command = Command::new("xclip");
+                    command.args(["-selection", "clipboard", "-t", "UTF8_STRING", "-o"]);
+                    command
+                };
+                text = crate::routines::scheduler::checked_bytes(
+                    &mut command,
+                    Duration::from_secs(3),
+                    64 * 1024,
+                )
+                .ok()
+                .and_then(|bytes| String::from_utf8(bytes).ok());
+            }
         }
     }
     if let Some(raw) = &text {
@@ -184,11 +235,18 @@ pub fn paste(workspace: &Path, mut text: Option<String>, remaining: usize) -> io
                     break;
                 }
                 let result = (|| {
+                    #[cfg(unix)]
                     use std::os::unix::fs::OpenOptionsExt;
+                    #[cfg(unix)]
                     let file_handle = fs::OpenOptions::new()
                         .read(true)
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                         .open(&file)?;
+                    #[cfg(windows)]
+                    let file_handle = {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        fs::OpenOptions::new().read(true).custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT).open(&file)?
+                    };
                     if !file_handle.metadata()?.is_file() {
                         return Err(io::Error::other("attachment must be a regular file"));
                     }

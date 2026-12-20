@@ -148,7 +148,6 @@ impl Protocol {
         )
     }
 
-    #[cfg(unix)]
     pub fn setup_url(self) -> Option<&'static str> {
         match self {
             Self::OmniRoute => Some("http://localhost:20128/v1"),
