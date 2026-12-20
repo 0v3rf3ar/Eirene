@@ -4,6 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::Duration;
 
 const REPO: &str = "0v3rf3ar/eirene";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -110,34 +111,54 @@ fn output(command: &mut Command) -> io::Result<Vec<u8>> {
     Ok(result.stdout)
 }
 
-fn curl(url: &str) -> Command {
-    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
-    command.args([
-        "-q",
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--location",
-        "--proto",
-        "=https",
-        "--proto-redir",
-        "=https",
-        "--connect-timeout",
-        "10",
-        "--max-time",
-        "90",
-        "--max-filesize",
-        "134217728",
-        url,
-    ]);
-    command
+const ARCHIVE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+
+fn download(url: &str, timeout: Duration, limit: u64, mut dest: impl io::Write) -> io::Result<()> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let agent = ureq::Agent::config_builder()
+        .https_only(true)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(timeout))
+        .build()
+        .new_agent();
+    let mut response = agent
+        .get(url)
+        .header("User-Agent", concat!("eirene/", env!("CARGO_PKG_VERSION")))
+        .call()
+        .map_err(io::Error::other)?;
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "Update download failed: {}",
+            response.status()
+        )));
+    }
+    let mut reader = response.body_mut().with_config().limit(limit).reader();
+    io::copy(&mut reader, &mut dest)?;
+    dest.flush()
+}
+
+fn metadata(url: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    download(url, Duration::from_secs(90), 128 * 1024 * 1024, &mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn available_stable() -> io::Result<Option<String>> {
+    let (platform, extension) = target()?;
+    Ok(find_release(false, platform, extension)?.map(|(tag, _)| tag))
 }
 
 fn find_release(edge: bool, target: &str, extension: &str) -> io::Result<Option<(String, String)>> {
     for page in 1..=5 {
-        let releases: Vec<Value> = serde_json::from_slice(&output(&mut curl(&format!(
+        let releases: Vec<Value> = serde_json::from_slice(&metadata(&format!(
             "https://api.github.com/repos/{REPO}/releases?per_page=50&page={page}"
-        )))?)?;
+        ))?)?;
         for release in &releases {
             if release["draft"] != false || (!edge && release["prerelease"] != false) {
                 continue;
@@ -254,12 +275,13 @@ fn apply(edge: bool, check: bool) -> io::Result<String> {
 fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result<String> {
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let archive = temp.join(asset);
-    output(
-        curl(&format!("{base}/{asset}"))
-            .arg("--output")
-            .arg(&archive),
+    download(
+        &format!("{base}/{asset}"),
+        Duration::from_secs(1800),
+        ARCHIVE_LIMIT,
+        fs::File::create_new(&archive)?,
     )?;
-    let manifest = output(&mut curl(&format!("{base}/SHA256SUMS")))?;
+    let manifest = metadata(&format!("{base}/SHA256SUMS"))?;
     let manifest = String::from_utf8_lossy(&manifest);
     let mut hashes = manifest.lines().filter_map(|line| {
         let (hash, name) = line.split_once("  ")?;
@@ -444,6 +466,23 @@ mod tests {
         assert_eq!(fs::read(&target).unwrap(), b"new version");
         assert!(!temp.exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rejects_plain_http() {
+        assert!(
+            matches!(metadata("http://localhost/"), Err(err) if err.to_string().contains("HTTPS") || err.to_string().contains("https"))
+        );
+    }
+
+    #[test]
+    #[ignore = "requires GitHub access"]
+    fn downloads_release_manifest() {
+        let bytes = metadata(&format!(
+            "https://github.com/{REPO}/releases/download/v0.2.0/SHA256SUMS"
+        ))
+        .unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("eirene-Linux-amd64-0.2.0.tar.gz"));
     }
 
     #[test]

@@ -30,11 +30,11 @@ fancy=0
 if [[ -t 1 && "${TERM:-dumb}" != dumb && -z "${NO_COLOR+x}" ]]; then fancy=1; fi
 if [[ "$fancy" == 1 ]]; then
   reset=$'\033[0m' bold=$'\033[1m' dim=$'\033[2m' green=$'\033[38;2;120;220;150m'
-  cyan=$'\033[38;2;90;200;255m' violet=$'\033[38;2;190;130;255m' red=$'\033[38;2;255;120;120m'
+  cyan=$'\033[38;2;90;200;255m' red=$'\033[38;2;255;120;120m'
   yellow=$'\033[38;2;240;200;110m'
   pad='  ' error_mark="  $red✗$reset " warning_mark="  $yellow!$reset "
 else
-  reset='' bold='' dim='' green='' cyan='' violet='' red='' yellow=''
+  reset='' bold='' dim='' green='' cyan='' red='' yellow=''
   pad='' error_mark='error: ' warning_mark='warning: '
 fi
 spinner=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
@@ -88,8 +88,11 @@ megabytes() { awk -v bytes="$1" 'BEGIN { printf "%.1f", bytes / 1048576 }'; }
 
 show_portrait() {
   [[ "$fancy" == 1 && ${COLUMNS:-$(tput cols 2>/dev/null || echo 80)} -ge 56 ]] || return 0
-  local rows=() row index=0 count red_value green_value
-  while IFS= read -r row; do rows+=("$row"); done <<'EIRENE_ART'
+  local row
+  printf '\n'
+  while IFS= read -r row; do
+    printf '%s%s%s\n' "$cyan" "$row" "$reset"
+  done <<'EIRENE_ART'
                     ⠠⠤⣤⣀⡀
                        ⠙⠻⣷⣄
          ⡀              ⣤⠈⠻⣷⡄  ⢰⣿
@@ -111,14 +114,6 @@ show_portrait() {
           ⠤⠄⡠⠂     ⢾⠇⣼⠟⠁⠂ ⠊⠈⠁
            ⠈⠁      ⠈ ⠁
 EIRENE_ART
-  count=${#rows[@]}
-  printf '\n'
-  for row in "${rows[@]}"; do
-    red_value=$((90 + 100 * index / (count - 1)))
-    green_value=$((200 - 70 * index / (count - 1)))
-    printf '\033[38;2;%d;%d;255m%s%s\n' "$red_value" "$green_value" "$row" "$reset"
-    index=$((index + 1))
-  done
 }
 
 step='checking this computer'
@@ -375,14 +370,14 @@ download() {
         track="$track─"
         index=$((index + 1))
       done
-      printf '\r\033[2K    %s%s%s%s%s %3d%%  %s / %s MB' "$violet" "$bar" "$reset" "$dim" "$track" \
+      printf '\r\033[2K    %s%s%s%s%s %3d%%  %s / %s MB' "$cyan" "$bar" "$reset" "$dim" "$track" \
         $((got * 100 / total)) "$(megabytes "$got")" "$(megabytes "$total")"
       if ((rate > 0)); then
         printf '  %s MB/s  %ss left' "$(megabytes "$rate")" $(((total - got) / rate))
       fi
       printf '%s' "$reset"
     else
-      printf '\r\033[2K    %s%s%s %s MB' "$violet" "${spinner[tick % 10]}" "$reset" "$(megabytes "$got")"
+      printf '\r\033[2K    %s%s%s %s MB' "$cyan" "${spinner[tick % 10]}" "$reset" "$(megabytes "$got")"
     fi
     tick=$((tick + 1))
     sleep 0.1

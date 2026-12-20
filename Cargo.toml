@@ -1,6 +1,6 @@
 [package]
 name = "eirene"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
 regex = "1.11.1"
 base64 = "0.22"
 flate2 = "1"

@@ -2052,6 +2052,7 @@ struct Chat {
     goal_running: bool,
     paste: Option<PendingPaste>,
     clipboard: String,
+    update_notice: Option<(String, Instant)>,
     copy_feedback: Option<(usize, Instant)>,
     draft_images: DraftImages,
     composer_drag: bool,
@@ -2515,6 +2516,7 @@ pub fn run(
         goal_running: false,
         paste: None,
         clipboard: String::new(),
+        update_notice: None,
         copy_feedback: None,
         draft_images: DraftImages::default(),
         composer_drag: false,
@@ -2599,6 +2601,12 @@ pub fn run(
     let mut process_watch_refresh = Instant::now();
     let mut theme_refresh = Instant::now();
     let mut next_remote_snapshot = Instant::now();
+    let (sender, startup_release) = mpsc::channel();
+    std::thread::spawn(move || {
+        if let Ok(Some(tag)) = crate::update::available_stable() {
+            let _ = sender.send(tag);
+        }
+    });
     chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
     loop {
         #[cfg(unix)]
@@ -2644,6 +2652,18 @@ pub fn run(
                 next_remote_snapshot = Instant::now() + Duration::from_millis(interval);
             }
             repaint |= chat.poll_remote(refresh);
+        }
+        if let Ok(tag) = startup_release.try_recv() {
+            chat.update_notice = Some((tag, Instant::now() + Duration::from_secs(10)));
+            repaint = true;
+        }
+        if chat
+            .update_notice
+            .as_ref()
+            .is_some_and(|(_, until)| Instant::now() >= *until)
+        {
+            chat.update_notice = None;
+            repaint = true;
         }
         if chat
             .copy_feedback
@@ -10672,14 +10692,19 @@ impl Chat {
         height: u16,
         border: Option<u16>,
     ) -> Option<Placement> {
-        self.companion.placement(
+        let placement = self.companion.placement(
             width,
             height,
             border,
             self.accessible_icons,
             self.reduce_motion,
             self.answer_row.is_some(),
-        )
+        )?;
+        Some(if self.update_notice.is_some() {
+            placement.with_update()
+        } else {
+            placement
+        })
     }
 
     fn clear_slash_scroll(&mut self) {
@@ -10775,22 +10800,40 @@ impl Chat {
             }
         }
         frame.companion = self.companion_placement(width, height, frame.composer_border);
-        if let Some((count, _)) = self.copy_feedback
-            && let Some(border) = frame.composer_border
-        {
+        let feedback = if let Some((count, _)) = self.copy_feedback {
             let unit = if count == 1 {
                 "character"
             } else {
                 "characters"
             };
-            let label = format!(" Copied {count} {unit} ");
-            let cells = label.len() as u16;
+            Some(format!(" Copied {count} {unit} "))
+        } else {
+            self.update_notice
+                .as_ref()
+                .filter(|_| !frame.companion.is_some_and(Placement::has_update))
+                .map(|(tag, _)| {
+                    let right = frame
+                        .companion
+                        .map_or(frame.dock_start.unwrap_or(width), |p| p.column());
+                    let tail = if frame.companion.is_some() { "▶" } else { "" };
+                    let full = format!(" Eirene {tag} available · /update {tail}");
+                    if full.chars().count() < usize::from(right) {
+                        full
+                    } else {
+                        format!(" {tag} /update {tail}")
+                    }
+                })
+        };
+        if let Some(label) = feedback
+            && let Some(border) = frame.composer_border
+        {
+            let cells = label.chars().count().min(65534) as u16;
             let (row, right) = frame.companion.map_or(
                 (border.saturating_sub(1), frame.dock_start.unwrap_or(width)),
                 |placement| (placement.rows().end - 1, placement.column()),
             );
             if let Some(column) = right.checked_sub(cells + 1) {
-                frame.copy_badge = Some(BottomLink {
+                frame.feedback_badge = Some(BottomLink {
                     row,
                     column,
                     cells,
@@ -13334,7 +13377,7 @@ struct Frame {
     transcript_scrollbar: Option<Scrollbar>,
     secondary_scrollbar: Option<Scrollbar>,
     bottom_link: Option<BottomLink>,
-    copy_badge: Option<BottomLink>,
+    feedback_badge: Option<BottomLink>,
     artifact_hit: Option<(u16, std::ops::Range<u16>, Option<String>)>,
     transcript_top: usize,
     transcript_rows: usize,
@@ -13454,7 +13497,7 @@ impl Frame {
             transcript_scrollbar: None,
             secondary_scrollbar: None,
             bottom_link: None,
-            copy_badge: None,
+            feedback_badge: None,
             artifact_hit: None,
             transcript_top: 0,
             transcript_rows: 0,
@@ -13621,8 +13664,8 @@ impl Frame {
                 .into_iter()
                 .flatten()
                 .any(|link| link.row == row);
-        let copy_changed = self.copy_badge != old.copy_badge
-            && [&self.copy_badge, &old.copy_badge]
+        let feedback_changed = self.feedback_badge != old.feedback_badge
+            && [&self.feedback_badge, &old.feedback_badge]
                 .into_iter()
                 .flatten()
                 .any(|badge| badge.row == row);
@@ -13632,7 +13675,7 @@ impl Frame {
             || scrollbar_cell(self) != scrollbar_cell(old)
             || secondary_cell(self) != secondary_cell(old)
             || bottom_changed
-            || copy_changed
+            || feedback_changed
             || previews_changed
             || self.caret != old.caret && old.caret.is_some_and(|(_, y)| y == row)
     }
@@ -13911,7 +13954,7 @@ impl Frame {
                 }
             }
         }
-        for link in [&self.bottom_link, &self.copy_badge]
+        for link in [&self.bottom_link, &self.feedback_badge]
             .into_iter()
             .flatten()
             .filter(|link| dirty(usize::from(link.row)))

@@ -16,10 +16,10 @@ if ($fancy) {
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
     $reset = "$esc[0m"; $bold = "$esc[1m"; $dim = "$esc[2m"
     $green = "$esc[38;2;120;220;150m"; $cyan = "$esc[38;2;90;200;255m"
-    $violet = "$esc[38;2;190;130;255m"; $yellow = "$esc[38;2;240;200;110m"
+    $yellow = "$esc[38;2;240;200;110m"
     $pad = '  '
 } else {
-    $reset = ''; $bold = ''; $dim = ''; $green = ''; $cyan = ''; $violet = ''; $yellow = ''; $pad = ''
+    $reset = ''; $bold = ''; $dim = ''; $green = ''; $cyan = ''; $yellow = ''; $pad = ''
 }
 $checkMark = [string][char]0x2713
 $middleDot = [string][char]0x00B7
@@ -82,13 +82,9 @@ function Show-eirene {
           \u2824\u2804\u2860\u2802     \u28be\u2807\u28fc\u281f\u2801\u2802 \u280a\u2808\u2801
            \u2808\u2801      \u2808 \u2801
 '@)
-    $rows = $portrait -split "`n"
-    $count = $rows.Count
     Write-Raw "`n"
-    for ($index = 0; $index -lt $count; $index++) {
-        $red = 90 + [int](100 * $index / ($count - 1))
-        $greenValue = 200 - [int](70 * $index / ($count - 1))
-        Write-Raw "$esc[38;2;$red;$greenValue;255m$($rows[$index].TrimEnd("`r"))$reset`n"
+    foreach ($row in ($portrait -split "`n")) {
+        Write-Raw "$cyan$($row.TrimEnd("`r"))$reset`n"
     }
 }
 
@@ -206,7 +202,7 @@ function Write-DownloadBar([long]$Received, [long]$Length, [double]$Speed) {
     $width = 28
     $megabytes = '{0:N1}' -f ($Received / 1MB)
     if ($Length -le 0) {
-        Write-Raw ("`r$esc[2K    $violet$spinnerFrame$reset $megabytes MB")
+        Write-Raw ("`r$esc[2K    $cyan$spinnerFrame$reset $megabytes MB")
         return
     }
     $fill = [int][Math]::Floor($Received * $width * 8 / $Length)
@@ -219,7 +215,7 @@ function Write-DownloadBar([long]$Received, [long]$Length, [double]$Speed) {
     if ($Speed -gt 0) {
         $status += '  {0:N1} MB/s  {1}s left' -f ($Speed / 1MB), [int][Math]::Max(0, ($Length - $Received) / $Speed)
     }
-    Write-Raw ("`r$esc[2K    $violet$bar$reset$dim$track $status$reset")
+    Write-Raw ("`r$esc[2K    $cyan$bar$reset$dim$track $status$reset")
 }
 
 function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgress) {
