@@ -5,8 +5,8 @@ use serde_json::{Value, json};
 use std::{io, time::Duration};
 
 pub(crate) fn valid(provider: Protocol, level: &str) -> bool {
-    // ChatGPT advertises model-specific effort IDs that can change independently of Eirene.
-    if provider == Protocol::ChatGptPlan {
+    // ChatGPT and Ollama advertise model-specific effort IDs that can change independently of Eirene.
+    if provider == Protocol::ChatGptPlan || provider.uses_ollama() {
         return !level.is_empty()
             && level
                 .bytes()
@@ -150,7 +150,20 @@ fn fallback(provider: Protocol, model: &str, row: &Value) -> &'static [&'static 
                 &[]
             }
         }
-        Ollama | OllamaCloud if name.starts_with("gpt-oss") => STANDARD,
+        Ollama | OllamaCloud
+            if row["capabilities"]
+                .as_array()
+                .is_some_and(|a| !a.iter().any(|v| v == "thinking")) =>
+        {
+            &[]
+        }
+        Ollama | OllamaCloud
+            if name.starts_with("gpt-oss")
+                || row["details"]["family"] == "gptoss"
+                || row["model_info"]["general.architecture"] == "gptoss" =>
+        {
+            STANDARD
+        }
         Ollama | OllamaCloud
             if row["capabilities"]
                 .as_array()
@@ -263,7 +276,11 @@ fn choices(provider: Protocol, model: &str, catalog: &Value) -> Vec<ReasoningOpt
         &row["thinking"]["default"],
     ]
     .iter()
-    .find_map(|v| v.as_str().filter(|x| valid(provider, x)));
+    .find_map(|v| {
+        v.as_str()
+            .filter(|x| valid(provider, x))
+            .or_else(|| v.as_bool().map(|b| if b { "on" } else { "off" }))
+    });
     let mut result = vec![ReasoningOption {
         key: "default".into(),
         label: "model default".into(),
@@ -404,6 +421,23 @@ mod tests {
         assert_eq!(
             keys(Ollama, "local", json!({"thinking":{"values":[true,false]}})),
             ["default", "off", "on"]
+        );
+        assert_eq!(
+            keys(
+                Ollama,
+                "alias",
+                json!({"details":{"family":"gptoss"},"capabilities":["thinking"]})
+            ),
+            ["default", "low", "medium", "high"]
+        );
+        assert!(keys(Ollama, "gpt-oss", json!({"capabilities":["completion"]})).is_empty());
+        assert_eq!(
+            keys(
+                Ollama,
+                "alias",
+                json!({"thinking":{"values":["low","high","extended"]}})
+            ),
+            ["default", "extended", "low", "high"]
         );
         assert!(keys(OllamaCloud, "local", json!({"thinking":{"values":[false]}})).is_empty());
         assert_eq!(

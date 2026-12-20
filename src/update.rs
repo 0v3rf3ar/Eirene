@@ -11,7 +11,11 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 static EXECUTABLE: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn remember_executable() {
-    if let Ok(path) = std::env::current_exe().and_then(|path| path.canonicalize()) {
+    let path = std::env::current_exe();
+    // Windows PowerShell and Process.Path use ordinary Win32 paths.
+    #[cfg(unix)]
+    let path = path.and_then(|path| path.canonicalize());
+    if let Ok(path) = path {
         let _ = EXECUTABLE.set(path);
     }
 }
@@ -181,39 +185,73 @@ fn checksum(path: &Path) -> io::Result<String> {
         .ok_or_else(|| io::Error::other("could not read archive checksum"))
 }
 
-pub enum Status {
-    Message(String),
-    #[cfg(windows)]
-    ExitForInstall(String),
+#[cfg(any(windows, test))]
+fn windows_command(path: &str, edge: bool) -> String {
+    // PowerShell treats typographic apostrophes as quotes too.
+    let mut escaped = String::new();
+    for c in path.chars() {
+        if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
+            escaped.push('\'');
+        }
+        escaped.push(c);
+    }
+    let path = escaped;
+    let channel = if edge { "edge" } else { "stable" };
+    format!(
+        "Start-Process -Wait -NoNewWindow -FilePath '{path}' -ArgumentList '--apply-update','{channel}'"
+    )
 }
 
-pub fn run(args: &str) -> io::Result<Status> {
+pub fn run(args: &str) -> io::Result<String> {
     let (edge, check) = arguments(args)?;
+    #[cfg(windows)]
+    if !check {
+        let path = executable()?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("invalid executable path"))?;
+        return Ok(windows_command(path, edge));
+    }
+    apply(edge, check)
+}
+
+#[cfg(windows)]
+pub fn apply_windows(channel: &str) -> io::Result<String> {
+    let edge = match channel {
+        "stable" => false,
+        "edge" => true,
+        _ => return Err(io::Error::other("expected stable or edge")),
+    };
+    apply(edge, false)
+}
+
+fn apply(edge: bool, check: bool) -> io::Result<String> {
     let (platform, extension) = target()?;
     let Some((tag, asset)) = find_release(edge, platform, extension)? else {
-        return Ok(Status::Message(format!(
+        return Ok(format!(
             "No newer {} release for {platform}. eirene {VERSION} is installed.",
             if edge { "edge" } else { "stable" }
-        )));
+        ));
     };
     if check {
-        return Ok(Status::Message(format!(
+        return Ok(format!(
             "eirene {tag} is available for {platform}. Installed version is {VERSION}."
-        )));
+        ));
     }
     let executable = executable()?;
     let temp = executable.with_file_name(format!(".eirene-update-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temp)?;
     let result = install(executable, &temp, &tag, &asset);
     #[cfg(windows)]
-    if matches!(result, Ok(Status::ExitForInstall(_))) {
+    // The PowerShell child owns cleanup after a successful spawn.
+    if result.is_ok() {
         return result;
     }
     let _ = fs::remove_dir_all(&temp);
     result
 }
 
-fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result<Status> {
+fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result<String> {
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let archive = temp.join(asset);
     output(
@@ -268,19 +306,39 @@ fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result
     #[cfg(unix)]
     {
         fs::rename(staged, executable)?;
-        Ok(Status::Message(format!(
-            "Installed eirene {tag}. Run /restart to load it."
-        )))
+        Ok(format!("Installed eirene {tag}. Run /restart to load it."))
     }
     #[cfg(windows)]
     {
         // Windows locks an executing image. The installer waits for this process to exit.
-        Command::new("powershell.exe")
+        windows_installer(executable, temp, &staged).spawn()?;
+        Ok(format!(
+            "Verified eirene {tag}. Closing active sessions and installing."
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn windows_installer(executable: &Path, temp: &Path, staged: &Path) -> Command {
+    let mut command = Command::new("powershell.exe");
+    command
             .args(["-NoProfile", "-NonInteractive", "-Command", r#"
                 $ErrorActionPreference = 'Stop'
                 try {
-                    Wait-Process -Id ([int]$env:EIRENE_UPDATE_PID) -Timeout 30 -ErrorAction SilentlyContinue
-                    [IO.File]::Replace($env:EIRENE_UPDATE_STAGED, $env:EIRENE_UPDATE_EXE, $null)
+                    $parent = Get-Process -Id ([int]$env:EIRENE_UPDATE_PID) -ErrorAction SilentlyContinue
+                    if ($parent -and -not $parent.WaitForExit(30000)) { throw 'Updater did not exit.' }
+                    $target = $env:EIRENE_UPDATE_EXE
+                    $name = [IO.Path]::GetFileNameWithoutExtension($target)
+                    $sessions = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object {
+                        $_.Path -and $_.Path -ieq $target
+                    })
+                    foreach ($session in $sessions) {
+                        if (-not $session.HasExited) { $session.Kill() }
+                    }
+                    foreach ($session in $sessions) {
+                        if (-not $session.WaitForExit(10000)) { throw 'Could not stop eirene.' }
+                    }
+                    [IO.File]::Replace($env:EIRENE_UPDATE_STAGED, $target, [NullString]::Value)
                     Write-Host 'eirene updated. Run eirene to start the new version.'
                 } finally {
                     Remove-Item -LiteralPath $env:EIRENE_UPDATE_TEMP -Recurse -Force
@@ -289,12 +347,8 @@ fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result
             .env("EIRENE_UPDATE_PID", std::process::id().to_string())
             .env("EIRENE_UPDATE_STAGED", staged)
             .env("EIRENE_UPDATE_EXE", executable)
-            .env("EIRENE_UPDATE_TEMP", temp)
-            .spawn()?;
-        Ok(Status::ExitForInstall(format!(
-            "Verified eirene {tag}. Installing after this process exits."
-        )))
-    }
+            .env("EIRENE_UPDATE_TEMP", temp);
+    command
 }
 
 pub fn restart(
@@ -336,6 +390,62 @@ pub fn restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_update_is_one_copyable_command() {
+        let path = r"C:\User's Apps\eirene.exe";
+        assert_eq!(
+            windows_command(path, false),
+            r"Start-Process -Wait -NoNewWindow -FilePath 'C:\User''s Apps\eirene.exe' -ArgumentList '--apply-update','stable'"
+        );
+        assert!(windows_command(path, true).ends_with("'--apply-update','edge'"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_installer_stops_only_sessions_of_the_selected_copy() {
+        let root = std::env::temp_dir().join(format!("eirene update {}", uuid::Uuid::new_v4()));
+        let temp = root.join("stage");
+        let other = root.join("other");
+        fs::create_dir_all(&temp).unwrap();
+        fs::create_dir(&other).unwrap();
+        let target = root.join("eirene.exe");
+        let staged = temp.join("eirene.exe");
+        fs::write(&staged, b"new version").unwrap();
+        let shell = std::env::var_os("ComSpec").unwrap();
+        let launch = |path: &Path| {
+            Command::new(path)
+                .args(["/d", "/q"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        fs::copy(&shell, &target).unwrap();
+        fs::copy(&shell, other.join("eirene.exe")).unwrap();
+        let mut unrelated = launch(&other.join("eirene.exe"));
+        let mut sessions = [launch(&target), launch(&target)];
+        let result = windows_installer(&target, &temp, &staged)
+            .env("EIRENE_UPDATE_PID", "2147483647")
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            sessions
+                .iter_mut()
+                .all(|child| child.try_wait().unwrap().is_some())
+        );
+        assert!(unrelated.try_wait().unwrap().is_none());
+        unrelated.kill().unwrap();
+        unrelated.wait().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new version");
+        assert!(!temp.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn compares_releases_without_downgrading() {
         assert!(newer("v1.0.0", "v1.0.0-rc.1"));

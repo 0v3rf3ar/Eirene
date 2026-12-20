@@ -182,7 +182,8 @@ impl Turn {
             think: connection
                 .protocol
                 .supports_local_thinking()
-                .then_some(connection.think.unwrap_or(true)),
+                .then_some(connection.think)
+                .flatten(),
         };
         let api_key = connection.api_key;
         Ok(Self {
@@ -240,20 +241,15 @@ impl Turn {
         } else {
             model_window(&self.model) as u32
         };
-        let mut window = if local {
-            // Architecture maximum is not the memory allocated to a running
-            // model. Don't silently request a much larger KV cache.
-            configured.or(limits.input).unwrap_or(fallback)
-        } else {
-            configured
-                .or(limits.context)
-                .or(limits.input)
-                .unwrap_or(fallback)
-        };
+        let mut window = configured
+            .or(limits.context)
+            .or(limits.input)
+            .unwrap_or(fallback);
         if let Some(max) = limits.context {
             window = window.min(max);
         }
-        if local && configured.is_some() {
+        // num_ctx replaces any smaller allocation reported by /api/ps.
+        if local && configured.or(limits.context).is_some() {
             limits.input = None;
             self.options.context_tokens = Some(window);
             self.options.context_resolved = true;
@@ -1052,7 +1048,8 @@ impl Turn {
                     .flatten(),
                 think: protocol
                     .supports_local_thinking()
-                    .then_some(connection.think.unwrap_or(true)),
+                    .then_some(connection.think)
+                    .flatten(),
                 deepseek_effort: if protocol == providers::Protocol::DeepSeek {
                     config.deepseek_effort(model)?
                 } else {

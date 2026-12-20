@@ -131,7 +131,8 @@ fn request(
                 .flatten(),
             think: protocol
                 .supports_local_thinking()
-                .then_some(connection.think.unwrap_or(true)),
+                .then_some(connection.think)
+                .flatten(),
             deepseek_effort: (protocol == providers::Protocol::DeepSeek)
                 .then_some(providers::DeepSeekEffort::Off),
             ..Default::default()

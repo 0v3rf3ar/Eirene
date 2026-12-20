@@ -838,12 +838,7 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     return Ok(());
                 }
                 if command.eq_ignore_ascii_case("/update") {
-                    let result = update::run(args)?;
-                    report.output = match result {
-                        update::Status::Message(message) => message,
-                        #[cfg(windows)]
-                        update::Status::ExitForInstall(message) => message,
-                    };
+                    report.output = update::run(args)?;
                     if stream {
                         write_json_event(
                             &mut output,
@@ -1478,6 +1473,20 @@ fn main() -> ExitCode {
         return code;
     }
     update::remember_executable();
+    #[cfg(windows)]
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--apply-update")) {
+        let channel = env::args_os().nth(2).unwrap_or_default();
+        return match update::apply_windows(&channel.to_string_lossy()) {
+            Ok(message) => {
+                println!("{message}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("Update failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let command = {
         let args = env::args_os().skip(1).collect::<Vec<_>>();
         if matches!(

@@ -173,6 +173,8 @@ struct Decoder {
     partial_inputs: HashMap<u64, String>,
     seen_text: HashMap<(u64, u64), String>,
     last_index: Option<u64>,
+    ollama_prefix: String,
+    ollama_thinking: bool,
     tool_finish: bool,
     has_call: bool,
 }
@@ -432,7 +434,40 @@ impl Decoder {
         self.end
             .reasoning
             .push_str(message["thinking"].as_str().unwrap_or_default());
-        self.emit(message["content"].as_str().unwrap_or_default(), on_text)?;
+        let content = message["content"].as_str().unwrap_or_default();
+        // Some local templates stream a leading <think> block in content.
+        // Match across chunks without scanning code examples in the answer.
+        if self.end.text.is_empty() {
+            self.ollama_prefix.push_str(content);
+            loop {
+                let pending = self.ollama_prefix.trim_start();
+                if self.ollama_thinking {
+                    let Some((_, rest)) = pending.split_once("</think>") else {
+                        // Only a partial closing tag needs to survive the next frame.
+                        self.ollama_prefix = pending
+                            .rfind('<')
+                            .map(|i| &pending[i..])
+                            .filter(|tail| "</think>".starts_with(tail))
+                            .unwrap_or_default()
+                            .into();
+                        break;
+                    };
+                    self.ollama_prefix = rest.trim_start().into();
+                    self.ollama_thinking = false;
+                } else if let Some(rest) = pending.strip_prefix("<think>") {
+                    self.ollama_prefix = rest.into();
+                    self.ollama_thinking = true;
+                } else {
+                    if frame["done"] == true || !"<think>".starts_with(pending) {
+                        let answer = std::mem::take(&mut self.ollama_prefix);
+                        self.emit(&answer, on_text)?;
+                    }
+                    break;
+                }
+            }
+        } else {
+            self.emit(content, on_text)?;
+        }
         for call in message["tool_calls"].as_array().into_iter().flatten() {
             self.has_call = true;
             self.end.response_items.push(call.clone());
@@ -886,6 +921,21 @@ mod tests {
         assert!(route("HTTP_STATUS=401\nTURN_STATE=untrusted").is_none());
         assert!(route("HTTP_STATUS=200\nTURN_STATE=a\rb").is_none());
         assert!(route(&format!("HTTP_STATUS=200\nTURN_STATE={}", "x".repeat(4097))).is_none());
+    }
+
+    #[test]
+    fn ollama_only_streams_the_answer() {
+        let reply = stream(
+            Protocol::Ollama,
+            r#"{"message":{"thinking":"private","content":"<thi"}}
+{"message":{"content":"nk>private</th"}}
+{"message":{"content":"ink>OK"}}
+{"done":true,"prompt_eval_count":4657,"eval_count":18}
+HTTP_STATUS=200"#,
+        );
+        assert_eq!(reply.text, "OK");
+        assert_eq!(reply.usage.input_tokens, 4657);
+        assert_eq!(reply.usage.output_tokens, 18);
     }
 
     #[test]

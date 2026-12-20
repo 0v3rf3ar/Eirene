@@ -424,6 +424,7 @@ pub(crate) fn model_limits(
         )
         .unwrap_or_default();
         if protocol == Protocol::Ollama
+            && limits.context.is_none()
             && let Ok(endpoint) = protocol.url(base_url, "/api/ps")
             && let Ok(response) = get(protocol, &endpoint, api_key, cancellation, remaining())
         {

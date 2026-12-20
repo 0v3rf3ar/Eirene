@@ -313,16 +313,17 @@ pub fn prompt(
         );
     }
     let mut options = options;
-    if let Some(context_tokens) = options.context_tokens {
-        let show_timeout = PROMPT_PROBE_TIMEOUT.min(deadline.unwrap_or(Duration::MAX));
-        let limit = (!options.context_resolved)
-            .then(|| {
-                advertised_context(base_url, model, show_timeout, api_key, cancellation)
-                    .ok()
-                    .flatten()
-            })
+    if protocol == Protocol::Ollama && !options.context_resolved {
+        let timeout = PROMPT_PROBE_TIMEOUT.min(deadline.unwrap_or(Duration::MAX));
+        let advertised = advertised_context(base_url, model, timeout, api_key, cancellation)
+            .ok()
             .flatten();
-        options.context_tokens = Some(limit.map_or(context_tokens, |n| n.min(context_tokens)));
+        if let Some(size) = options.context_tokens.or(advertised) {
+            let window = size.min(advertised.unwrap_or(size));
+            options.context_tokens = Some(window);
+            options.window = Some(window);
+            options.limits.input = None;
+        }
     }
     if let Some(cancellation) = cancellation {
         cancellation.check()?;

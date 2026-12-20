@@ -442,7 +442,9 @@ def check(binary, provider, scenario="roundtrip"):
                             first.get("generationConfig", {}).get("maxOutputTokens")))
             assert cap == 2048, cap
         if provider == "ollama-local":
-            assert counters["context_window"] == 32768, counters
+            assert counters["context_window"] == first["options"]["num_ctx"] == 1048576, counters
+            if scenario != "effort":
+                assert "think" not in first
         if provider in ("huggingface", "openrouter"):
             assert first["parallel_tool_calls"] and first["tool_choice"] == "auto"
         if provider == "perplexity" or ("input" not in first and provider not in (*OLLAMA, *ANTHROPIC, "gemini")):

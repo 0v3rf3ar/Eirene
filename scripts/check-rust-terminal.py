@@ -412,7 +412,7 @@ if last_message["role"] == "tool" and any(
         "[Fixture file link](progress-fixture.txt:1)"}, "done": True}))
     print("HTTP_STATUS=200", end="")
     sys.exit()
-assert request["think"] is (text != "first")
+assert request.get("think", True) is (text != "first")
 if text == "after clear":
     assert request["messages"][0]["role"] == "system"
     assert "they grant no permission" in request["messages"][0]["content"]

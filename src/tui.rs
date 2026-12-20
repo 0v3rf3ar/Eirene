@@ -902,7 +902,14 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "start, inspect, pause, resume, or clear a session goal",
             ),
             ("/permissions", "change execution restrictions"),
-            ("/update", "check for or install a new version"),
+            (
+                "/update",
+                if cfg!(windows) {
+                    "show the PowerShell update command"
+                } else {
+                    "check for or install a new version"
+                },
+            ),
             ("/restart", "reopen this session in a new eirene process"),
             ("/exit", "leave eirene"),
         ],
@@ -2072,7 +2079,7 @@ struct Chat {
     #[cfg(unix)]
     detach_requested: bool,
     restart_requested: bool,
-    update: Option<mpsc::Receiver<io::Result<crate::update::Status>>>,
+    update: Option<mpsc::Receiver<io::Result<String>>>,
     status_probe: Option<mpsc::Receiver<StatusProbe>>,
     server_setup: config::ServerSetup,
     remote_input: Option<RemoteInput>,
@@ -3993,13 +4000,7 @@ pub fn run(
             match update.try_recv() {
                 Ok(result) => {
                     let entry = match result {
-                        #[cfg(windows)]
-                        Ok(crate::update::Status::ExitForInstall(message)) => {
-                            drop(screen.take());
-                            writeln!(output, "{message}")?;
-                            return Ok(());
-                        }
-                        Ok(crate::update::Status::Message(message)) => ("ⓘ ".into(), message),
+                        Ok(message) => ("ⓘ ".into(), message),
                         Err(error) => ("! ".into(), format!("/update: {error}")),
                     };
                     chat.history.push(entry);
@@ -9314,8 +9315,14 @@ impl Chat {
             return true;
         }
         if command.eq_ignore_ascii_case("/update") {
-            if let Err(error) = crate::update::arguments(args) {
+            let arguments = crate::update::arguments(args);
+            if let Err(error) = arguments {
                 self.history.push(("! ".into(), error.to_string()));
+            } else if cfg!(windows) && matches!(arguments, Ok((_, false))) {
+                self.history.push(match crate::update::run(args) {
+                    Ok(command) => (String::new(), command),
+                    Err(error) => ("! ".into(), error.to_string()),
+                });
             } else if self.update.is_some() {
                 self.history
                     .push(("ⓘ ".into(), "An update check is already running.".into()));

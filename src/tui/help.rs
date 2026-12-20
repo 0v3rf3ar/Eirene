@@ -759,6 +759,10 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "Choose where commands can write. Read-only restricts edits and workspace-write allows project edits. Full access removes sandbox isolation. Check /sandbox after changing permissions.",
             "/permissions\n/permissions read-only\n/permissions workspace-write\n/permissions danger-full-access",
         ),
+        "/update" if cfg!(windows) => (
+            "Copy the command into a separate PowerShell window. Save your work first. Once the download is verified, the command forcibly closes all sessions running this copy of Eirene and replaces it. Use check for availability only.",
+            "/update check\n/update\n/update edge",
+        ),
         "/update" => (
             "Check for a newer release or start an update. Use check to inspect availability before installing. The edge channel offers development builds.",
             "/update check\n/update\n/update edge check",
