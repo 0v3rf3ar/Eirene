@@ -58,6 +58,9 @@ pub(super) fn profile(
         // Restrict filesystem paths, not anonymous runtime objects (including
         // inherited pipes). dyld also reads shared caches outside /System.
         policy.push_str("(deny file-read-data (subpath \"/\"))\n");
+        // macOS shell startup reads the root directory. Match only that
+        // directory, leaving all descendants subject to the grants below.
+        policy.push_str("(allow file-read-data (literal \"/\"))\n");
         for root in [
             "/System",
             "/usr",
@@ -152,7 +155,10 @@ mod tests {
         };
         assert!(helper(std::slice::from_ref(&data)).is_err());
         let restricted = helper(std::slice::from_ref(&secret))?;
-        assert!(restricted.contains("(deny file-read-data (subpath \"/\"))"));
+        assert!(restricted.contains(
+            "(deny file-read-data (subpath \"/\"))\n(allow file-read-data (literal \"/\"))"
+        ));
+        assert!(!restricted.contains("(allow file-read-data (subpath \"/\"))"));
         assert!(!restricted.contains("(allow file-read-data (subpath \"/private\"))"));
         fs::remove_dir_all(root)
     }
