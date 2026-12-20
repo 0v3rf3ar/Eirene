@@ -313,13 +313,16 @@ pub(crate) fn run() -> io::Result<i32> {
     let cwd = snapshot
         .map(&env::current_dir()?.canonicalize()?)
         .ok_or_else(denied)?;
-    let args: Vec<_> = env::args()
+    let mut args: Vec<_> = env::args()
         .skip(2)
         .map(|arg| snapshot.rewrite(&arg))
         .collect();
     if args.is_empty() || !Path::new(&args[0]).is_absolute() {
         return Err(denied());
     }
+    // cmd.exe parses the raw command line, including argv[0]. A forward
+    // slash in its executable path can be interpreted as a /c switch.
+    args[0] = args[0].replace('/', r"\");
     let temp = snapshot.root.join("home");
     fs::create_dir(&temp)?;
     profile.grant(&temp, true)?;
@@ -374,6 +377,10 @@ pub(crate) fn run() -> io::Result<i32> {
         }
         vars.insert(key, snapshot.rewrite(&value));
     }
+    vars.insert(
+        "EIRENE_SANDBOX_CWD".into(),
+        cwd.to_str().ok_or_else(denied)?.to_owned(),
+    );
     let block: Vec<_> = vars
         .into_iter()
         .flat_map(|(k, v)| wide(format!("{k}={v}")))

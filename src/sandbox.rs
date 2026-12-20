@@ -1040,6 +1040,16 @@ foreach ($assemblyName in 'Microsoft.PowerShell.Commands.Management','Microsoft.
     $assembly = [Reflection.Assembly]::LoadWithPartialName($assemblyName)
     if ($null -ne $assembly) { Import-Module -Assembly $assembly -ErrorAction SilentlyContinue }
 }
+# PowerShell's provider location is separate from the process cwd. The
+# AppContainer cannot enumerate drive roots during provider initialization.
+$ErrorActionPreference = 'Stop'
+[Environment]::CurrentDirectory = $env:EIRENE_SANDBOX_CWD
+try {
+    Set-Location -LiteralPath $env:EIRENE_SANDBOX_CWD
+} catch {
+    $null = New-PSDrive -Name Workspace -PSProvider FileSystem -Root $env:EIRENE_SANDBOX_CWD
+    Set-Location -LiteralPath 'Workspace:\'
+}
 "#
     };
     let script = format!(

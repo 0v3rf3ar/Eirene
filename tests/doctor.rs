@@ -227,6 +227,7 @@ fn windows_writeback() {
         .arg(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"))
         .args([
             "/d",
+            "/s",
             "/c",
             "echo written>result.txt && echo changed>original.txt && del remove.txt && mkdir empty",
         ])
