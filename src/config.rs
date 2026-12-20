@@ -11,9 +11,25 @@ pub struct Config {
 
 #[derive(Default)]
 pub struct ConnectionDraft {
+    pub profile: Option<CustomProfile>,
     pub key: Option<String>,
     pub base_url: Option<String>,
     pub reasoning_effort: Option<String>,
+}
+
+pub enum CustomProfile {
+    New,
+    Saved(String, Value),
+}
+
+impl ConnectionDraft {
+    pub fn entry<'a>(&'a self, config: &'a Config, protocol: Protocol) -> &'a Value {
+        match &self.profile {
+            Some(CustomProfile::New) => &Value::Null,
+            Some(CustomProfile::Saved(_, entry)) => entry,
+            None => &config.setting("providers")[protocol.key()],
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,6 +124,42 @@ impl Config {
         Ok(path)
     }
 
+    pub fn saved_profiles(&self, protocol: Protocol) -> Option<&serde_json::Map<String, Value>> {
+        self.setting("custom_profiles")[protocol.key()].as_object()
+    }
+
+    // Keep the selected profile in providers so all existing request paths,
+    // including resumed sessions and CLI commands, read the same settings.
+    fn activate_profile(&mut self, protocol: Protocol, profile: &CustomProfile) -> io::Result<()> {
+        let key = protocol.key();
+        let previous = self.setting("providers")[key].clone();
+        let profiles = object(
+            section_setting(&mut self.data, "connection", "custom_profiles")?,
+            "custom profiles",
+        )?;
+        let saved = object(profiles.entry(key).or_insert(Value::Null), key)?;
+        let next = match profile {
+            CustomProfile::New => json!({}),
+            CustomProfile::Saved(id, entry) => {
+                if saved.get(id) != Some(entry) {
+                    return Err(io::Error::other(
+                        "Saved connection changed. Open /connect again.",
+                    ));
+                }
+                saved.remove(id).unwrap()
+            }
+        };
+        if text(&previous["base_url"]).is_some() {
+            saved.insert(uuid::Uuid::new_v4().to_string(), previous);
+        }
+        object(
+            section_setting(&mut self.data, "connection", "providers")?,
+            "providers",
+        )?
+        .insert(key.into(), next);
+        Ok(())
+    }
+
     pub fn save_provider_model(
         provider: Option<&str>,
         model: &str,
@@ -115,6 +167,9 @@ impl Config {
     ) -> io::Result<()> {
         Self::update(|config| {
             let protocol = config.connection_with_draft(provider, draft)?.protocol;
+            if let Some(profile) = &draft.profile {
+                config.activate_profile(protocol, profile)?;
+            }
             let provider = protocol.key();
             let data = &mut config.data;
             for (key, value) in [("provider", provider), ("model", model)] {
@@ -733,6 +788,7 @@ impl Config {
 
     pub fn connection(&self, provider: Option<&str>) -> io::Result<Connection<'_>> {
         const EMPTY: ConnectionDraft = ConnectionDraft {
+            profile: None,
             key: None,
             base_url: None,
             reasoning_effort: None,
@@ -753,7 +809,7 @@ impl Config {
                 "unsupported provider {provider:?}; use --list-providers to see support status"
             ))
         })?;
-        let entry = &self.setting("providers")[protocol.key()];
+        let entry = draft.entry(self, protocol);
         let variable = protocol.key_variable();
         let environment = match (protocol, std::env::var(variable)) {
             (Protocol::OpenRouter, Ok(key)) if key.is_empty() => {
@@ -770,7 +826,13 @@ impl Config {
             }
             (_, environment) => environment,
         };
+        let profile_key = draft.key.as_deref().or_else(|| text(&entry["api_key"]));
         let api_key = match environment {
+            _ if matches!(protocol, Protocol::CustomOpenAi | Protocol::CustomAnthropic)
+                && profile_key.is_some() =>
+            {
+                profile_key.filter(|key| !key.is_empty()).map(str::to_owned)
+            }
             Ok(key) if !key.is_empty() => Some(key),
             Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(io::Error::other(format!("{variable} must be UTF-8")));
@@ -900,7 +962,63 @@ fn text(value: &Value) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, ConnectionDraft, CustomProfile, Protocol};
+    use serde_json::json;
+
+    #[test]
+    fn custom_profiles_keep_credentials_and_model_settings_together() {
+        let mut cfg = Config::default();
+        for protocol in [Protocol::CustomOpenAi, Protocol::CustomAnthropic] {
+            let key = protocol.key();
+            for n in 0..128 {
+                let draft = ConnectionDraft {
+                    profile: Some(CustomProfile::New),
+                    base_url: Some(format!("https://example.test/{n}")),
+                    key: Some(format!("{key}-{n}")),
+                    ..Default::default()
+                };
+                let conn = cfg.connection_with_draft(Some(key), &draft).unwrap();
+                assert_eq!(conn.api_key, draft.key);
+                cfg.activate_profile(protocol, draft.profile.as_ref().unwrap())
+                    .unwrap();
+                cfg.data["connection"]["providers"][key] = json!({
+                    "api_key": draft.key, "base_url": draft.base_url, "model": "alias",
+                    "reasoning_efforts": {"alias": format!("level-{n}")}
+                });
+            }
+        }
+        for protocol in [Protocol::CustomOpenAi, Protocol::CustomAnthropic] {
+            let key = protocol.key();
+            let saved = cfg.saved_profiles(protocol).unwrap();
+            assert_eq!(saved.len(), 127);
+            let (id, entry) = saved
+                .iter()
+                .find(|(_, e)| e["base_url"] == "https://example.test/0")
+                .unwrap();
+            let draft = ConnectionDraft {
+                profile: Some(CustomProfile::Saved(id.clone(), entry.clone())),
+                ..Default::default()
+            };
+            let preview = cfg.connection_with_draft(Some(key), &draft).unwrap();
+            assert_eq!(preview.api_key, Some(format!("{key}-0")));
+            assert_eq!(
+                cfg.connection(Some(key)).unwrap().api_key,
+                Some(format!("{key}-127"))
+            );
+            cfg.activate_profile(protocol, draft.profile.as_ref().unwrap())
+                .unwrap();
+            assert_eq!(
+                cfg.connection(Some(key)).unwrap().api_key,
+                Some(format!("{key}-0"))
+            );
+            assert_eq!(cfg.reasoning_effort(protocol, "alias"), Some("level-0"));
+            assert_eq!(cfg.saved_profiles(protocol).unwrap().len(), 127);
+            assert!(
+                cfg.activate_profile(protocol, draft.profile.as_ref().unwrap())
+                    .is_err()
+            );
+        }
+    }
 
     #[test]
     fn price_only_known_disjoint_token_classes() {

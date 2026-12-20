@@ -1,7 +1,7 @@
 //! HTTP transport, cancellation and bounded recovery. Completed tools are
 //! outside this retry boundary. Retried text is reconciled before publication.
 use super::{
-    Cancellation, PromptOptions, Protocol,
+    Cancellation, PromptOptions, Protocol, Usage,
     anthropic::{ANTHROPIC_FAST_COOLDOWN, anthropic_fast_cooling},
     chatgpt, deadline_error,
     http::{
@@ -26,6 +26,7 @@ pub(super) struct Transport<'a> {
     cancellation: Option<&'a Cancellation>,
     remaining: &'a dyn Fn() -> Duration,
     attempts: u64,
+    prior_usage: Usage,
     // Retain a server-supplied route only within this prompt's tool loop.
     turn_state: Option<String>,
     route_credential: Option<[u8; 32]>,
@@ -46,6 +47,7 @@ impl<'a> Transport<'a> {
             cancellation,
             remaining,
             attempts: 0,
+            prior_usage: Usage::default(),
             turn_state: None,
             route_credential: None,
         }
@@ -225,10 +227,18 @@ impl<'a> Transport<'a> {
         self.attempts = self.attempts.saturating_add(1);
         let mut pipe = child.stdin.take().expect("curl stdin is piped");
         let reader = BufReader::new(child.stdout.take().expect("curl stdout is piped"));
+        let prior = &self.prior_usage;
         let transfer = move || {
             pipe.write_all(&input)?;
             drop(pipe);
-            read_provider_stream_with_shape(reader, protocol, responses, on_text)
+            read_provider_stream_with_shape(reader, protocol, responses, on_text, |partial| {
+                if let Some(progress) = options.progress {
+                    let mut snapshot = prior.clone();
+                    snapshot.observe(&partial);
+                    snapshot.streaming = true;
+                    progress(&snapshot);
+                }
+            })
         };
         let (result, status) = finish_transfer(child, cancellation, transfer)?;
         if let Some(seconds) = options.timeout
@@ -390,8 +400,10 @@ impl<'a> Transport<'a> {
     pub(super) fn request(
         &mut self,
         body: &mut Value,
+        prior: &Usage,
         on_text: Publish<'_>,
     ) -> io::Result<StreamEnd> {
+        self.prior_usage.clone_from(prior);
         let standard = || {
             let mut body = body.clone();
             body.as_object_mut()
@@ -433,6 +445,29 @@ impl<'a> Transport<'a> {
                 break;
             }
             stream = self.send(body, on_text)?;
+        }
+        // Some Messages proxies only accept block-level cache hints.
+        if self.target.wire.protocol == Protocol::CustomAnthropic {
+            while matches!(stream.status, Some(400 | 422))
+                && stream.text.is_empty()
+                && stream.response_items.is_empty()
+                && stream
+                    .provider_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("cache_control"))
+            {
+                if body
+                    .as_object_mut()
+                    .and_then(|fields| fields.remove("cache_control"))
+                    .is_none()
+                {
+                    let Some(system) = body["system"][0]["text"].as_str() else {
+                        break;
+                    };
+                    body["system"] = serde_json::json!(system);
+                }
+                stream = self.send(body, on_text)?;
+            }
         }
         // A plan endpoint may lag model support. Remove only our optional
         // marker, once for the whole turn, before any output or tool dispatch.

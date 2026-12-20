@@ -643,7 +643,7 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/sessions\n/sessions search release notes\n/sessions export ID PATH\n/sessions import PATH",
         ),
         "/usage" => (
-            "Inspect token use for this session and the context occupied by the latest request. You can open this panel while a turn is running.",
+            "Inspect token use for this session and the context occupied by the latest request. The panel updates during a turn. A ~ marks an estimate until the provider reports counts.",
             "/usage",
         ),
         "/connect" => (

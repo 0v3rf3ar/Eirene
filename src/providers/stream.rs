@@ -783,6 +783,7 @@ pub(super) fn read_provider_stream_with_shape(
     protocol: Protocol,
     responses: bool,
     mut on_text: impl FnMut(&str) -> io::Result<()>,
+    mut on_usage: impl FnMut(Usage),
 ) -> io::Result<StreamEnd> {
     let mut decoder = Decoder::default();
     let mut headers = HashMap::new();
@@ -887,7 +888,11 @@ pub(super) fn read_provider_stream_with_shape(
             }
         };
         pending.clear();
+        let before = decoder.meters;
         decoder.frame(protocol, responses, &event, &value, &mut on_text)?;
+        if decoder.meters != before {
+            on_usage(decoder.meters.finish(protocol));
+        }
     }
     // Never dispatch an apparently complete prefix after a bad later frame.
     // The transport can safely retry the same unmodified request.
@@ -900,12 +905,17 @@ mod tests {
     fn stream(protocol: Protocol, source: &str) -> StreamEnd {
         let responses = matches!(protocol, Protocol::Xai | Protocol::ChatGptPlan);
         let mut visible = String::new();
-        let reply =
-            read_provider_stream_with_shape(source.as_bytes(), protocol, responses, |chunk| {
+        let reply = read_provider_stream_with_shape(
+            source.as_bytes(),
+            protocol,
+            responses,
+            |chunk| {
                 visible.push_str(chunk);
                 Ok(())
-            })
-            .unwrap();
+            },
+            |_| {},
+        )
+        .unwrap();
         assert_eq!(visible, reply.text);
         assert!(!visible.contains("private"));
         reply

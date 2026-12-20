@@ -434,7 +434,7 @@ def check(binary, provider, scenario="roundtrip"):
                 followup = json.loads((root / "request-0.json").read_text())
                 assert followup["prompt_cache_key"] == first["prompt_cache_key"]
                 assert "Verify again." in str(followup["input"])
-        if provider == "anthropic":
+        if provider in ANTHROPIC:
             assert first["cache_control"] == first["system"][0]["cache_control"] == {"type": "ephemeral"}
         if provider in (*SHARED, "anthropic", "gemini", "xai"):
             assert counters["context_window"] == 1048576, counters

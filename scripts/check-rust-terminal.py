@@ -327,6 +327,10 @@ if url == "https://api.openai.com/v1/models":
     print('{"data":[{"id":"gpt-5"}]}')
     print("HTTP_STATUS=200", end="")
     sys.exit()
+if url == "http://second.invalid/v1/models":
+    print('{"data":[],"models":[{"name":"second-model","supported_reasoning_efforts":["medium","xhigh"]}]}')
+    print("HTTP_STATUS=200", end="")
+    sys.exit()
 if url == "http://fixture.invalid/v1/models":
     print('{"data":[],"models":[{"name":"alternate"},"alternate"]}')
     print("HTTP_STATUS=200", end="")
@@ -462,6 +466,13 @@ if text == "progress request":
     sys.exit()
 if text == "cancel":
     print('{"message":{"content":"partial fixture"},"done":false}', flush=True)
+    for n in (1345, 1346):
+        gate = Path(os.environ["EIRENE_HOME"]) / f"usage-{n}"
+        deadline = time.monotonic() + 60
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        gate.unlink()
+        print(json.dumps({"message":{"content":""}, "done":False, "eval_count":n, "prompt_eval_count":125}), flush=True)
     time.sleep(60)
 if text == "second\nline":
     assert "--max-time" not in sys.argv
@@ -1078,7 +1089,12 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             os.write(terminal, b"/usage\r")
             wait_for(terminal, b"Usage", b"In progress", b"Context", b"Cache hit", b"Tab details", b"Budget")
             os.write(terminal, b"\t")
-            wait_for(terminal, b"Current request context", b"Prompt budget")
+            wait_for(terminal, b"Current request context", b"Prompt budget", b"Output ~")
+            (home / "usage-1345").touch()
+            # The previous turn contributed three output tokens.
+            wait_for(terminal, b"Output 1348")
+            (home / "usage-1346").touch()
+            wait_for(terminal, b"Output 1349")
             os.write(terminal, b"\x1b[Z")
             wait_for(terminal, b"Tab details", b"In progress")
             # The compact popup may not cover the active reply. Resize to
@@ -1315,6 +1331,30 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
                 "api_key": "synthetic-key", "base_url": "http://fixture.invalid/v1",
                 "model": "alternate", "reasoning_efforts": {"alternate": "high"},
             }
+            os.write(terminal, b"/connect custom-openai\r")
+            wait_for(terminal, b"Add a new connection", b"fixture.invalid")
+            os.write(terminal, b"\x1b[B\r")
+            wait_for(terminal, b"base URL")
+            os.write(terminal, b"http://second.invalid/v1\r")
+            wait_for(terminal, b"API key")
+            os.write(terminal, b"synthetic-key\r")
+            wait_for(terminal, b"models (1)", b"second-model")
+            os.write(terminal, b"\r")
+            wait_for(terminal, b"reasoning level for second-model", b"xhigh")
+            os.write(terminal, b"\x1b[F\r")
+            wait_for(terminal, b"using second-model")
+            os.write(terminal, b"/connect custom-openai\r")
+            wait_for(terminal, b"second.invalid", b"fixture.invalid")
+            os.write(terminal, b"\x1b[B\r")
+            wait_for(terminal, b"models (1)", b"alternate")
+            os.write(terminal, b"\r")
+            wait_for(terminal, b"reasoning level for alternate")
+            os.write(terminal, b"\r")
+            wait_for(terminal, b"using alternate")
+            restored = json.loads(config.read_text())["connection"]
+            assert restored["providers"]["custom-openai"] == connection["providers"]["custom-openai"]
+            saved, = restored["custom_profiles"]["custom-openai"].values()
+            assert saved["reasoning_efforts"] == {"second-model": "xhigh"}
             before_replace = config.read_bytes()
             os.write(terminal, b"/connect custom-openai!\r")
             wait_for(terminal, b"Enter for http://fixture.invalid/v1")

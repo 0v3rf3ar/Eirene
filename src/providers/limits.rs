@@ -49,6 +49,7 @@ pub(super) fn model_entry<'a>(catalog: &'a Value, model: &str) -> Option<&'a Val
     }
     let rows = catalog["data"]
         .as_array()
+        .filter(|rows| !rows.is_empty())
         .or_else(|| catalog["models"].as_array());
     let Some(rows) = rows else {
         return Some(catalog);

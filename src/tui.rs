@@ -2000,6 +2000,7 @@ struct Chat {
     previous_turns: u64,
     live_usage: sessions::SessionUsage,
     active_usage: Option<serde_json::Value>,
+    unmetered_output: u64,
     rate_limits: HashMap<(&'static str, String), (Instant, Vec<String>)>,
     prompt_started: Instant,
     prompt_activity: Instant,
@@ -2466,6 +2467,7 @@ pub fn run(
         previous_turns,
         live_usage: sessions::SessionUsage::default(),
         active_usage: None,
+        unmetered_output: 0,
         rate_limits: HashMap::new(),
         prompt_started: Instant::now(),
         prompt_activity: Instant::now(),
@@ -4620,6 +4622,28 @@ impl Chat {
     }
 
     fn receive(&mut self) -> bool {
+        let repaint = self.receive_updates();
+        if repaint
+            && let Some(panel) = self
+                .reference
+                .as_mut()
+                .and_then(|popup| popup.usage.as_mut())
+        {
+            if self.answer_row.is_some() {
+                panel.refresh(
+                    self.active_usage.as_ref(),
+                    self.unmetered_output,
+                    self.session_opened.elapsed().as_secs(),
+                );
+            } else if panel.running {
+                let page = panel.page;
+                self.refresh_usage(Some(page));
+            }
+        }
+        repaint
+    }
+
+    fn receive_updates(&mut self) -> bool {
         let Some(updates) = &self.updates else {
             return false;
         };
@@ -4674,6 +4698,10 @@ impl Chat {
                     return true;
                 }
                 Update::Text(text) => {
+                    // Providers often send a token at a time, but may batch text.
+                    self.unmetered_output = self
+                        .unmetered_output
+                        .saturating_add(text.len().div_ceil(3) as u64);
                     self.prompt_activity = Instant::now();
                     if let Some(row) = self.answer_row {
                         if !text.trim().is_empty()
@@ -4688,6 +4716,7 @@ impl Chat {
                     self.prompt_activity = Instant::now();
                     let kind = event["activity"].as_str().unwrap_or_default();
                     if kind == "usage" {
+                        self.unmetered_output = 0;
                         self.active_usage = Some(event);
                         continue;
                     }
@@ -4782,6 +4811,8 @@ impl Chat {
                         ) {
                             self.active_tools.insert(id.to_owned(), row);
                         }
+                        self.active_usage = None;
+                        self.unmetered_output = 0;
                         self.answer_row = Some(self.history.len());
                         self.history.push((String::new(), String::new()));
                     } else if existing.is_some() && process_id.is_none() {
@@ -6070,9 +6101,34 @@ impl Chat {
                             Some(provider.key().to_owned()),
                             config::ConnectionDraft::default(),
                         ),
+                        "add" => {
+                            self.prompt_connection(provider);
+                            if let Some(prompt) = &mut self.connection_prompt {
+                                prompt.default_url = None;
+                                prompt.draft.profile = Some(config::CustomProfile::New);
+                            }
+                        }
                         "replace" => self.prompt_connection(provider),
                         "forget" => self.forget_provider(provider),
-                        _ => unreachable!("unknown saved key action"),
+                        _ => {
+                            let saved = config::Config::load()
+                                .ok()
+                                .and_then(|cfg| cfg.saved_profiles(provider)?.get(&id).cloned());
+                            if let Some(entry) = saved {
+                                self.open_models_for(
+                                    Some(provider.key().into()),
+                                    config::ConnectionDraft {
+                                        profile: Some(config::CustomProfile::Saved(id, entry)),
+                                        ..Default::default()
+                                    },
+                                );
+                            } else {
+                                self.history.push((
+                                    "ⓘ ".into(),
+                                    "Saved connection changed. Open /connect again.".into(),
+                                ));
+                            }
+                        }
                     },
                 }
                 return;
@@ -6330,6 +6386,50 @@ impl Chat {
                 return;
             }
             let config = config::Config::load();
+            if !force
+                && matches!(
+                    protocol,
+                    providers::Protocol::CustomOpenAi | providers::Protocol::CustomAnthropic
+                )
+                && let Ok(cfg) = &config
+            {
+                let current = &cfg.setting("providers")[protocol.key()];
+                let mut results = Vec::new();
+                let label = |entry: &serde_json::Value| {
+                    let url = entry["base_url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or_default();
+                    let model = entry["model"].as_str().unwrap_or_default();
+                    format!("{url} · {model}")
+                };
+                let has_current = current["base_url"].is_string();
+                if has_current {
+                    results.push((label(current), "use".into()));
+                }
+                if let Some(saved) = cfg.saved_profiles(protocol) {
+                    for (id, entry) in saved {
+                        results.push((label(entry), id.clone()));
+                    }
+                }
+                if !results.is_empty() {
+                    results.push(("Add a new connection".into(), "add".into()));
+                    if has_current {
+                        results.push(("replace the current key".into(), "replace".into()));
+                        results.push(("forget it (current connection)".into(), "forget".into()));
+                    }
+                    self.picker = Some(Picker {
+                        kind: PickKind::SavedKey(protocol),
+                        title: format!("{} connections", protocol.label()),
+                        results,
+                        selected: 0,
+                        filter: String::new(),
+                    });
+                    return;
+                }
+            }
             if !force
                 && config
                     .as_ref()
@@ -6906,7 +7006,11 @@ impl Chat {
                 )?;
                 let provider = connection.protocol;
                 let saved_model = connection.model.map(str::to_owned);
-                let preferred = if current_provider == Some(provider.key()) {
+                let preferred = if draft.profile.is_some() || draft.base_url.is_some() {
+                    draft.entry(&config, provider)["model"]
+                        .as_str()
+                        .map(str::to_owned)
+                } else if current_provider == Some(provider.key()) {
                     current_model.or(saved_model)
                 } else {
                     saved_model
@@ -7003,7 +7107,7 @@ impl Chat {
         let config = config::Config::load().ok();
         let saved = config
             .as_ref()
-            .and_then(|config| config.reasoning_effort(provider, &model));
+            .and_then(|config| draft.entry(config, provider)["reasoning_efforts"][&model].as_str());
         let selected = options
             .iter()
             .position(|option| Some(option.key.as_str()) == saved)
@@ -7061,7 +7165,7 @@ impl Chat {
         }
     }
 
-    fn show_usage(&mut self) {
+    fn refresh_usage(&mut self, restore_page: Option<usize>) {
         let id = self.resume.as_ref().or(self.pending_id.as_ref());
         let Some(id) = id else { return };
         let mut usage = self
@@ -7072,10 +7176,7 @@ impl Chat {
         let turns = self
             .previous_turns
             .saturating_add(self.live_usage.totals.recorded_turns as u64);
-        let running = self.active_usage.is_some();
-        if let Some(record) = &self.active_usage {
-            usage.include_turn(record["model"].as_str().unwrap_or("unknown"), record);
-        }
+        let running = self.answer_row.is_some();
         let turns = turns.max(usage.totals.recorded_turns as u64);
         let pricing = config::Config::load().ok();
         let mut catalog_models = std::mem::take(&mut usage.huggingface);
@@ -7130,7 +7231,10 @@ impl Chat {
             .collect();
         let model = crate::plain(model);
         usage.id = id.clone();
-        let panel = usage::Panel {
+        let mut panel = usage::Panel {
+            baseline: usage.clone(),
+            pricing,
+            estimated_output: false,
             usage,
             model,
             provider: crate::plain(&provider),
@@ -7141,8 +7245,15 @@ impl Chat {
             rates,
             limits,
             account: None,
-            page: 0,
+            page: restore_page.unwrap_or(0),
         };
+        if running {
+            panel.refresh(
+                self.active_usage.as_ref(),
+                self.unmetered_output,
+                self.session_opened.elapsed().as_secs(),
+            );
+        }
         self.reference = Some(ReferencePopup {
             help: None,
             title: "Usage".into(),
@@ -7156,6 +7267,9 @@ impl Chat {
             position: None,
             drag: None,
         });
+        if restore_page.is_some() {
+            return;
+        }
         if !catalog_models.is_empty() {
             let (send, receiver) = mpsc::channel();
             let cancellation = Arc::new(Cancellation::default());
@@ -9456,7 +9570,7 @@ impl Chat {
             command if command.starts_with("/memory ") => self.memory_command(&command[8..]),
             "/plan" => self.show_plan(""),
             command if command.starts_with("/plan ") => self.show_plan(&command[6..]),
-            "/usage" => self.show_usage(),
+            "/usage" => self.refresh_usage(None),
             "/status" => self.open_status(),
             "/compact" => self.compact(),
             "/steer" => self.history.push((
@@ -10273,6 +10387,8 @@ impl Chat {
         let pending_shell = self.pending_shell.clone();
         let prompt_row = self.history.len();
         self.history.push(("❯ ".into(), input.clone()));
+        self.active_usage = None;
+        self.unmetered_output = 0;
         self.answer_row = Some(self.history.len());
         self.history.push((String::new(), String::new()));
         let cancellation = Arc::new(Cancellation::default());
@@ -11441,7 +11557,9 @@ impl Chat {
                         let hint = match id.as_str() {
                             "use" => "keep the saved key",
                             "replace" => "enter a new one",
-                            _ => "remove the saved key",
+                            "forget" => "remove the saved key",
+                            "add" => "enter URL and key",
+                            _ => "use saved connection",
                         };
                         (head, 2, hint.to_owned())
                     }

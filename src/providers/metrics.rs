@@ -1,10 +1,11 @@
 //! One provider event can update only part of a request's cumulative counters.
-//! Normalize exactly once, at end of stream, before adding a request to a turn.
+//! Partial snapshots are for display. Only completed requests enter turn totals.
 use super::Protocol;
 use serde_json::Value;
 
 #[derive(Clone, Debug, Default)]
 pub struct Usage {
+    pub(crate) streaming: bool,
     pub cost_usd: Option<f64>,
     pub truncated: bool,
     /// Inclusive input and output. Cached reads and writes are subsets of
@@ -74,7 +75,7 @@ impl Usage {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Meters {
     input: Option<u64>,
     output: Option<u64>,

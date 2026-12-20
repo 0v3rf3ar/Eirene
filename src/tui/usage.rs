@@ -8,6 +8,9 @@ type Line = (String, Vec<Range<usize>>);
 
 pub(super) struct Panel {
     pub usage: sessions::SessionUsage,
+    pub baseline: sessions::SessionUsage,
+    pub pricing: Option<crate::config::Config>,
+    pub estimated_output: bool,
     pub model: String,
     pub provider: String,
     pub turns: u64,
@@ -101,6 +104,50 @@ fn account_rows(width: usize, rows: &[String]) -> Vec<String> {
 }
 
 impl Panel {
+    // Replace the current turn on each repaint. Progress events are cumulative,
+    // and the on-disk session can already contain the turn before Finished.
+    pub fn refresh(&mut self, active: Option<&serde_json::Value>, extra: u64, seconds: u64) {
+        self.running = true;
+        self.elapsed = sessions::elapsed_label(seconds);
+        self.estimated_output = extra > 0;
+        self.usage.clone_from(&self.baseline);
+        if active.is_none() && extra == 0 {
+            return;
+        }
+        let mut record = active.cloned().unwrap_or_else(|| serde_json::json!({}));
+        if extra > 0 {
+            let count = record["output_tokens"].as_u64().unwrap_or_default();
+            record["output_tokens"] = count.saturating_add(extra).into();
+            record["output_reported"] = true.into();
+            record["provider_total_tokens"] = serde_json::Value::Null;
+            record["cost_usd"] = serde_json::Value::Null;
+        }
+        let model = record["model"].as_str().unwrap_or(&self.model);
+        self.usage.include_turn(model, &record);
+        self.turns = self.usage.totals.recorded_turns as u64;
+        if let Some(config) = &self.pricing {
+            self.usage.estimate_cost(config);
+        }
+    }
+
+    fn output_count(&self) -> String {
+        let count = self.usage.totals.output_tokens;
+        if self.estimated_output {
+            format!("~{count}")
+        } else {
+            count.to_string()
+        }
+    }
+
+    fn total_count(&self) -> String {
+        let t = &self.usage.totals;
+        if self.estimated_output || (self.running && t.missing_counts) {
+            format!("~{}", t.displayed_total())
+        } else {
+            t.displayed_total().to_string()
+        }
+    }
+
     fn detail_rows(&self, width: usize) -> Vec<String> {
         let mut lines = Vec::new();
         if let Some((title, rows)) = &self.account {
@@ -118,8 +165,8 @@ impl Panel {
         lines.push(format!(
             "Input {}  ·  Output {}  ·  Total {}",
             totals.displayed_input(),
-            totals.output_tokens,
-            totals.displayed_total()
+            self.output_count(),
+            self.total_count()
         ));
         lines.push(format!("Raw input {}", totals.input_tokens));
         if !totals.missing_cache || totals.cached_input_tokens > 0 {
@@ -327,8 +374,14 @@ impl Panel {
             let context = meter(w, "Context", &context, u.context_percent);
             let cache = meter(w, "Cache hit", &cached, u.cache_hit_percent);
             let input = metric((t.turns_with_input_count > 0).then_some(t.displayed_input()));
-            let output = metric((t.turns_with_output_count > 0).then_some(t.output_tokens));
-            let total = if t.missing_counts {
+            let output = if self.running && t.turns_with_output_count > 0 {
+                self.output_count()
+            } else {
+                metric((t.turns_with_output_count > 0).then_some(t.output_tokens))
+            };
+            let total = if self.running && t.turns_with_output_count > 0 {
+                self.total_count()
+            } else if t.missing_counts {
                 "—".into()
             } else {
                 token_count(t.displayed_total())
@@ -423,6 +476,9 @@ mod tests {
         );
         usage.estimate_cost(&crate::config::Config::default());
         Panel {
+            baseline: usage.clone(),
+            pricing: None,
+            estimated_output: false,
             usage,
             model: "org/Model-35B".into(),
             provider: "Hugging Face · high".into(),
@@ -435,6 +491,34 @@ mod tests {
             account: None,
             page: 0,
         }
+    }
+
+    #[test]
+    fn live_counts_replace_estimates_and_keep_the_selected_page() {
+        let mut panel = sample();
+        panel.page = 1;
+        let record =
+            serde_json::json!({"input_tokens":10,"output_tokens":5,"cached_input_tokens":2});
+        panel.refresh(Some(&record), 3, 10);
+        assert_eq!(panel.output_count(), "~31491");
+        panel.refresh(Some(&record), 4, 11);
+        assert_eq!(panel.output_count(), "~31492");
+        panel.refresh(Some(&record), 0, 12);
+        assert_eq!(panel.output_count(), "31488");
+        assert_eq!(panel.usage.totals.recorded_turns, 2);
+        assert_eq!(panel.page, 1);
+        assert!(
+            panel
+                .overview(80, 20)
+                .iter()
+                .any(|row| row.contains("31488"))
+        );
+        assert!(
+            panel
+                .detail_rows(80)
+                .iter()
+                .any(|row| row.contains("Output 31488"))
+        );
     }
 
     #[test]

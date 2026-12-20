@@ -43,19 +43,22 @@ pub(super) fn anthropic_models(
                 break;
             }
         };
-        catalog.extend(response["data"].as_array().into_iter().flatten().cloned());
-        names.extend(
-            response["data"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|model| {
-                    model["id"]
-                        .as_str()
-                        .filter(|id| !id.is_empty())
-                        .map(str::to_owned)
-                }),
-        );
+        let rows = response["data"]
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .or_else(|| response["models"].as_array());
+        for row in rows.into_iter().flatten() {
+            if let Some(name) = row["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .or_else(|| row["name"].as_str())
+                .or_else(|| row.as_str())
+                .filter(|name| !name.is_empty())
+            {
+                names.insert(name.to_owned());
+                catalog.push(row.clone());
+            }
+        }
         let Some(token) = response["last_id"]
             .as_str()
             .filter(|token| !token.is_empty() && response["has_more"] == true)

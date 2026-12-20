@@ -382,7 +382,7 @@ pub fn prompt(
         let mut overflows = 0;
         let mut stream = loop {
             let mut published = false;
-            let response = transport.request(&mut body, &mut |chunk| {
+            let response = transport.request(&mut body, &usage, &mut |chunk| {
                 published |= !chunk.is_empty();
                 on_text(chunk)
             });
@@ -669,5 +669,5 @@ fn read_provider_stream(
     on_text: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<StreamEnd> {
     let responses = matches!(protocol, Protocol::Xai | Protocol::ChatGptPlan);
-    read_provider_stream_with_shape(reader, protocol, responses, on_text)
+    read_provider_stream_with_shape(reader, protocol, responses, on_text, |_| {})
 }

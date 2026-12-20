@@ -87,18 +87,15 @@ pub(super) fn build(
     } else {
         let mut body = json!({"model": model, "messages": history, "stream": true});
         if protocol.uses_anthropic() {
-            if protocol == Protocol::Anthropic
-                && official_endpoint(base_url, "api.anthropic.com")
-                && options.response_tools.is_some()
-            {
+            let cache = protocol == Protocol::CustomAnthropic
+                || official_endpoint(base_url, "api.anthropic.com");
+            if cache && options.response_tools.is_some() {
                 // A moving breakpoint covers the growing message prefix.
                 // Keep the explicit system boundary stable across turns.
                 body["cache_control"] = json!({"type":"ephemeral"});
             }
             if let Some(system) = system {
-                body["system"] = if protocol == Protocol::Anthropic
-                    && official_endpoint(base_url, "api.anthropic.com")
-                    && (options.response_tools.is_some() || history.len() > 1)
+                body["system"] = if cache && (options.response_tools.is_some() || history.len() > 1)
                 {
                     json!([{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}])
                 } else {

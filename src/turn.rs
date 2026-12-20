@@ -727,7 +727,9 @@ impl Turn {
         let provider = self.provider();
         let model = self.model.clone();
         let track_usage = |usage: &providers::Usage| {
-            progress.replace(usage.clone());
+            if !usage.streaming {
+                progress.replace(usage.clone());
+            }
             if ui.artifacts {
                 let mut event = sessions::counters(usage);
                 event["activity"] = "usage".into();
@@ -924,7 +926,9 @@ impl Turn {
             cancellation,
             Interaction {
                 progress: Some(&|usage| {
-                    progress.replace(usage.clone());
+                    if !usage.streaming {
+                        progress.replace(usage.clone());
+                    }
                 }),
                 ..Default::default()
             },
