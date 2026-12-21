@@ -1,9 +1,54 @@
 name: Windows runtime
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      packages:
+        description: Build and test downloadable Windows installers without publishing a release
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
+  packages:
+    if: github.event_name == 'workflow_dispatch' && inputs.packages
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: amd64
+          - runner: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build local Windows packages
+        run: ./installer/package.ps1
+      - name: Verify the exact installer and portable executable
+        run: |
+          $arch = '${{ matrix.arch }}'
+          $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'eirene').version
+          $out = "target/packages/Windows-$arch/$version"
+          $asset = "$out/eirene-Windows-$arch-$version"
+          Expand-Archive -LiteralPath "$asset.zip" -DestinationPath unpacked
+          ./installer/test.ps1 -Arch $arch -Binary unpacked/eirene.exe -Candidate "$asset.msi"
+          "PACKAGE_DIR=$out" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v7
+        with:
+          name: eirene-Windows-${{ matrix.arch }}
+          path: |
+            ${{ env.PACKAGE_DIR }}/*.msi
+            ${{ env.PACKAGE_DIR }}/*.zip
+            ${{ env.PACKAGE_DIR }}/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+
   sandbox:
+    if: github.event_name != 'workflow_dispatch' || !inputs.packages
     strategy:
       fail-fast: false
       matrix:
