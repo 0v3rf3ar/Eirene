@@ -27,7 +27,7 @@ jobs:
             python: python
           - asset: Windows-arm64
             target: aarch64-pc-windows-msvc
-            runs-on: windows-latest
+            runs-on: windows-11-arm
             python: python
           - asset: MacOS-silicon
             target: aarch64-apple-darwin
@@ -62,6 +62,24 @@ jobs:
             exit 1
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Check Windows signing configuration
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG }}
+        run: |
+          missing=0
+          for key in SIGNPATH_API_TOKEN SIGNPATH_ORGANIZATION_ID SIGNPATH_PROJECT_SLUG SIGNPATH_POLICY_SLUG; do
+            if [[ -z "${!key}" ]]; then
+              echo "::error::Missing $key in GitHub Actions settings"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ !endsWith(matrix.target, '-musl') }}
