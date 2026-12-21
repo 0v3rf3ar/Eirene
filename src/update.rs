@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const REPO: &str = "0v3rf3ar/eirene";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -113,7 +113,66 @@ fn output(command: &mut Command) -> io::Result<Vec<u8>> {
 
 const ARCHIVE_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 
-fn download(url: &str, timeout: Duration, limit: u64, mut dest: impl io::Write) -> io::Result<()> {
+pub enum Progress {
+    Stage(&'static str),
+    Download {
+        bytes: u64,
+        total: Option<u64>,
+        elapsed: Duration,
+    },
+}
+
+impl Progress {
+    pub fn lines(&self, width: usize) -> Vec<String> {
+        let (bytes, total, elapsed) = match *self {
+            Self::Stage(stage) => return vec![stage.to_owned()],
+            Self::Download {
+                bytes,
+                total,
+                elapsed,
+            } => (bytes, total, elapsed),
+        };
+        let mb = |n: u64| format!("{:.1}", n as f64 / 1048576.0);
+
+        let Some(total) = total.filter(|&n| n > 0) else {
+            let spin = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+            return vec![format!(
+                "{} Downloading  {} MB",
+                spin[(elapsed.as_millis() / 100 % 10) as usize],
+                mb(bytes)
+            )];
+        };
+        let cells = width.saturating_sub(6).min(28);
+        let got = bytes.min(total);
+        let fill = (got * cells as u64 * 8 / total) as usize;
+        let part = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"][fill % 8];
+        let bar = format!(
+            "{}{}{}  {:3}%",
+            "█".repeat(fill / 8),
+            part,
+            "─".repeat(cells - fill.div_ceil(8)),
+            got * 100 / total
+        );
+        let mut lines = vec![bar, format!("{} / {} MB", mb(bytes), mb(total))];
+        if bytes > 0 && elapsed.as_secs() > 0 {
+            let rate = bytes as f64 / elapsed.as_secs_f64();
+            lines.push(format!(
+                "{} MB/s  {}s left",
+                mb(rate as u64),
+                ((total - got) as f64 / rate).ceil() as u64
+            ));
+        }
+        lines
+    }
+}
+
+fn download(
+    url: &str,
+    timeout: Duration,
+    limit: u64,
+    mut dest: impl io::Write,
+    progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
     use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
     let agent = ureq::Agent::config_builder()
         .https_only(true)
@@ -138,14 +197,56 @@ fn download(url: &str, timeout: Duration, limit: u64, mut dest: impl io::Write) 
             response.status()
         )));
     }
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok()?.parse().ok());
     let mut reader = response.body_mut().with_config().limit(limit).reader();
-    io::copy(&mut reader, &mut dest)?;
+    copy_download(&mut reader, &mut dest, total, progress)?;
     dest.flush()
+}
+
+fn copy_download(
+    mut reader: impl io::Read,
+    mut dest: impl io::Write,
+    total: Option<u64>,
+    progress: &mut dyn FnMut(Progress),
+) -> io::Result<()> {
+    let start = Instant::now();
+    let mut last = Duration::ZERO;
+    let mut bytes = 0;
+    let mut buf = [0; 32768];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        dest.write_all(&buf[..n])?;
+        bytes += n as u64;
+        let elapsed = start.elapsed();
+        if n == 0 || bytes == n as u64 || elapsed - last >= Duration::from_millis(100) {
+            progress(Progress::Download {
+                bytes,
+                total,
+                elapsed,
+            });
+            last = elapsed;
+        }
+        if n == 0 {
+            return Ok(());
+        }
+    }
 }
 
 fn metadata(url: &str) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    download(url, Duration::from_secs(90), 128 * 1024 * 1024, &mut bytes)?;
+    download(
+        url,
+        Duration::from_secs(90),
+        128 * 1024 * 1024,
+        &mut bytes,
+        &mut |_| {},
+    )?;
     Ok(bytes)
 }
 
@@ -223,7 +324,7 @@ fn windows_command(path: &str, edge: bool) -> String {
     )
 }
 
-pub fn run(args: &str) -> io::Result<String> {
+pub fn run(args: &str, mut progress: impl FnMut(Progress)) -> io::Result<String> {
     let (edge, check) = arguments(args)?;
     #[cfg(windows)]
     if !check {
@@ -233,7 +334,7 @@ pub fn run(args: &str) -> io::Result<String> {
             .ok_or_else(|| io::Error::other("invalid executable path"))?;
         return Ok(windows_command(path, edge));
     }
-    apply(edge, check)
+    apply(edge, check, &mut progress)
 }
 
 #[cfg(windows)]
@@ -243,10 +344,10 @@ pub fn apply_windows(channel: &str) -> io::Result<String> {
         "edge" => true,
         _ => return Err(io::Error::other("expected stable or edge")),
     };
-    apply(edge, false)
+    apply(edge, false, &mut |_| {})
 }
 
-fn apply(edge: bool, check: bool) -> io::Result<String> {
+fn apply(edge: bool, check: bool, progress: &mut dyn FnMut(Progress)) -> io::Result<String> {
     let (platform, extension) = target()?;
     let Some((tag, asset)) = find_release(edge, platform, extension)? else {
         return Ok(format!(
@@ -262,7 +363,7 @@ fn apply(edge: bool, check: bool) -> io::Result<String> {
     let executable = executable()?;
     let temp = executable.with_file_name(format!(".eirene-update-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temp)?;
-    let result = install(executable, &temp, &tag, &asset);
+    let result = install(executable, &temp, &tag, &asset, progress);
     #[cfg(windows)]
     // The PowerShell child owns cleanup after a successful spawn.
     if result.is_ok() {
@@ -272,15 +373,24 @@ fn apply(edge: bool, check: bool) -> io::Result<String> {
     result
 }
 
-fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result<String> {
+fn install(
+    executable: &Path,
+    temp: &Path,
+    tag: &str,
+    asset: &str,
+    progress: &mut dyn FnMut(Progress),
+) -> io::Result<String> {
     let base = format!("https://github.com/{REPO}/releases/download/{tag}");
     let archive = temp.join(asset);
+    progress(Progress::Stage("Starting download…"));
     download(
         &format!("{base}/{asset}"),
         Duration::from_secs(1800),
         ARCHIVE_LIMIT,
         fs::File::create_new(&archive)?,
+        progress,
     )?;
+    progress(Progress::Stage("Verifying SHA-256…"));
     let manifest = metadata(&format!("{base}/SHA256SUMS"))?;
     let manifest = String::from_utf8_lossy(&manifest);
     let mut hashes = manifest.lines().filter_map(|line| {
@@ -297,6 +407,7 @@ fn install(executable: &Path, temp: &Path, tag: &str, asset: &str) -> io::Result
     if !checksum(&archive)?.eq_ignore_ascii_case(expected) {
         return Err(io::Error::other("release archive checksum does not match"));
     }
+    progress(Progress::Stage("Installing Eirene…"));
     let member = if cfg!(windows) {
         "eirene.exe"
     } else {
@@ -412,6 +523,36 @@ pub fn restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn update_meter_tracks_written_bytes_and_handles_unknown_size() {
+        let bytes = vec![42u8; 100_000];
+        let mut dest = Vec::new();
+        let mut frames = vec![];
+        copy_download(&bytes[..], &mut dest, Some(bytes.len() as u64), &mut |p| {
+            frames.push(p.lines(34))
+        })
+        .unwrap();
+        assert_eq!(bytes, dest);
+        assert!(frames.first().unwrap()[0].ends_with("32%"));
+        assert_eq!(
+            frames.last().unwrap()[0],
+            format!("{}  100%", "█".repeat(28))
+        );
+        let mut progress = Progress::Download {
+            bytes: 1048576,
+            total: Some(4194304),
+            elapsed: Duration::from_millis(1250),
+        };
+        let lines = progress.lines(34);
+        assert!(lines[0].starts_with("███████─"));
+        assert_eq!(lines[1], "1.0 / 4.0 MB");
+        assert_eq!(lines[2], "0.8 MB/s  4s left");
+        if let Progress::Download { total, .. } = &mut progress {
+            *total = None;
+        }
+        assert!(progress.lines(34)[0].ends_with("1.0 MB"));
+    }
+
     #[test]
     fn windows_update_is_one_copyable_command() {
         let path = r"C:\User's Apps\eirene.exe";

@@ -31,10 +31,10 @@ if [[ -t 1 && "${TERM:-dumb}" != dumb && -z "${NO_COLOR+x}" ]]; then fancy=1; fi
 if [[ "$fancy" == 1 ]]; then
   reset=$'\033[0m' bold=$'\033[1m' dim=$'\033[2m' green=$'\033[38;2;120;220;150m'
   cyan=$'\033[38;2;90;200;255m' red=$'\033[38;2;255;120;120m'
-  yellow=$'\033[38;2;240;200;110m'
+  yellow=$'\033[38;2;240;200;110m' white=$'\033[38;2;255;255;255m'
   pad='  ' error_mark="  $red✗$reset " warning_mark="  $yellow!$reset "
 else
-  reset='' bold='' dim='' green='' cyan='' red='' yellow=''
+  reset='' bold='' dim='' green='' cyan='' red='' yellow='' white=''
   pad='' error_mark='error: ' warning_mark='warning: '
 fi
 spinner=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
@@ -91,7 +91,7 @@ show_portrait() {
   local row
   printf '\n'
   while IFS= read -r row; do
-    printf '%s%s%s\n' "$cyan" "$row" "$reset"
+    printf '%s%s%s\n' "$white" "$row" "$reset"
   done <<'EIRENE_ART'
                     ⠠⠤⣤⣀⡀
                        ⠙⠻⣷⣄
@@ -370,7 +370,7 @@ download() {
         track="$track─"
         index=$((index + 1))
       done
-      printf '\r\033[2K    %s%s%s%s%s %3d%%  %s / %s MB' "$cyan" "$bar" "$reset" "$dim" "$track" \
+      printf '\r\033[2K    %s%s%s%s%s %3d%%  %s / %s MB' "$white" "$bar" "$reset" "$dim" "$track" \
         $((got * 100 / total)) "$(megabytes "$got")" "$(megabytes "$total")"
       if ((rate > 0)); then
         printf '  %s MB/s  %ss left' "$(megabytes "$rate")" $(((total - got) / rate))

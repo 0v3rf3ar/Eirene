@@ -866,6 +866,16 @@ fn tool_summary(
                     || event["group_kind"].is_string()
             })
             .cloned()
+            .map(|mut event| {
+                if let Some(changes) = event.get_mut("changes").and_then(Value::as_array_mut) {
+                    for card in changes {
+                        if let Some(fixed) = crate::tool_cards::restore_change(card) {
+                            *card = fixed;
+                        }
+                    }
+                }
+                event
+            })
             .or_else(|| {
                 if field(record, "name").is_empty() && call.is_none() {
                     return None;

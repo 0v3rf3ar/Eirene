@@ -6,8 +6,9 @@ use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 const SIDE: usize = 128;
-const BUBBLE_WIDTH: usize = 168;
+const BUBBLE_HEIGHT: usize = SIDE / 2;
 const HEIGHT: u16 = 6;
+const BUBBLE_ROWS: u16 = HEIGHT / 2;
 const IMAGE_ID: u32 = 0x454952;
 
 macro_rules! portrait {
@@ -65,25 +66,24 @@ pub struct Placement {
     column: u16,
     columns: u16,
     pose: usize,
-    bubble_columns: u16,
+    bubble_rows: u16,
 }
 
 impl Placement {
     pub fn with_update(mut self) -> Self {
-        let extra = (usize::from(self.columns) * BUBBLE_WIDTH).div_ceil(SIDE);
-        if extra < usize::from(self.column) && BUBBLE.is_some() {
-            self.bubble_columns = extra as u16;
-            self.column -= self.bubble_columns;
+        if self.row >= BUBBLE_ROWS && BUBBLE.is_some() {
+            self.bubble_rows = BUBBLE_ROWS;
+            self.row -= BUBBLE_ROWS;
         }
         self
     }
 
     pub fn has_update(self) -> bool {
-        self.bubble_columns != 0
+        self.bubble_rows != 0
     }
 
     pub fn rows(self) -> std::ops::Range<u16> {
-        self.row..self.row + HEIGHT
+        self.row..self.row + self.bubble_rows + HEIGHT
     }
 
     pub fn column(self) -> u16 {
@@ -238,7 +238,7 @@ impl Companion {
         Some(Placement {
             row: border.saturating_sub(HEIGHT),
             column: width - columns - 1,
-            bubble_columns: 0,
+            bubble_rows: 0,
             columns,
             pose,
         })
@@ -268,14 +268,13 @@ impl Companion {
 
     pub fn poke(&mut self, placement: Option<Placement>, x: u16, y: u16) -> bool {
         let Some(place) = placement else { return false };
-        let left = place.column + place.bubble_columns;
-        if !(left..left + place.columns).contains(&x)
-            || !(place.row..place.row + HEIGHT).contains(&y)
-        {
+        let left = place.column;
+        let top = place.row + place.bubble_rows;
+        if !(left..left + place.columns).contains(&x) || !(top..top + HEIGHT).contains(&y) {
             return false;
         }
         let x = usize::from(x - left) * SIDE;
-        let y = usize::from(y - place.row) * SIDE;
+        let y = usize::from(y - top) * SIDE;
         let columns = usize::from(place.columns);
         let rows = usize::from(HEIGHT);
         let Some(pixels) = FRAMES[place.pose].as_ref() else {
@@ -313,9 +312,10 @@ impl Companion {
             return Ok(());
         };
         let key = (place.pose, place.has_update());
-        let columns = place.columns + place.bubble_columns;
-        let width = if place.has_update() {
-            SIDE + BUBBLE_WIDTH
+        let columns = place.columns;
+        let rows = HEIGHT + place.bubble_rows;
+        let height = if place.has_update() {
+            SIDE + BUBBLE_HEIGHT
         } else {
             SIDE
         };
@@ -338,7 +338,7 @@ impl Companion {
                     old_image = previous.map(|(_, id)| id);
                     // Place the next sprite before releasing the visible one.
                     image_id += u32::from(old_image == Some(IMAGE_ID));
-                    let data = kitty_frame(place.pose, pixels, width)?;
+                    let data = kitty_frame(place.pose, pixels, height)?;
                     for (offset, chunk) in data.as_bytes().chunks(4096).enumerate() {
                         let more = usize::from((offset + 1) * 4096 < data.len());
                         let _ = write!(
@@ -359,22 +359,23 @@ impl Companion {
         if self.protocol == Some(Protocol::Kitty) {
             let _ = write!(
                 sequence,
-                "\x1b_Ga=p,i={image_id},p=1,c={},r={HEIGHT},z=1,C=1,q=2\x1b\\",
-                columns
+                "\x1b_Ga=p,i={image_id},p=1,c={columns},r={rows},z=1,C=1,q=2\x1b\\"
             );
         } else {
-            if self.sixel.as_ref().is_none_or(|(pose, columns, _)| {
-                (*pose, *columns) != (key, place.columns + place.bubble_columns)
-            }) {
+            if self
+                .sixel
+                .as_ref()
+                .is_none_or(|(pose, columns, _)| (*pose, *columns) != (key, place.columns))
+            {
                 self.sixel = Some((
                     key,
                     columns,
                     encode_sixel(
                         pixels,
-                        width,
                         SIDE,
+                        height,
                         usize::from(columns) * usize::from(self.cell.0),
-                        usize::from(HEIGHT) * usize::from(self.cell.1),
+                        usize::from(rows) * usize::from(self.cell.1),
                     ),
                 ));
             }
@@ -630,28 +631,20 @@ static BUBBLE: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
     let image = image::load_from_memory(portrait!("update"))
         .ok()?
         .into_rgba8();
-    (image.dimensions() == (BUBBLE_WIDTH as u32, SIDE as u32)).then(|| image.into_raw())
+    (image.dimensions() == (SIDE as u32, BUBBLE_HEIGHT as u32)).then(|| image.into_raw())
 });
 
 fn with_bubble(sprite: &[u8]) -> Vec<u8> {
     let bubble = BUBBLE.as_ref().expect("checked during placement");
-    let mut pixels = Vec::with_capacity((BUBBLE_WIDTH + SIDE) * SIDE * 4);
-    for (left, right) in bubble
-        .chunks_exact(BUBBLE_WIDTH * 4)
-        .zip(sprite.chunks_exact(SIDE * 4))
-    {
-        pixels.extend_from_slice(left);
-        pixels.extend_from_slice(right);
-    }
-    pixels
+    [bubble.as_slice(), sprite].concat()
 }
 
-fn kitty_frame(pose: usize, pixels: &[u8], width: usize) -> io::Result<String> {
-    if width == SIDE && matches!(pose, IDLE | WORK | SLEEP | ANGRY | FURIOUS) {
+fn kitty_frame(pose: usize, pixels: &[u8], height: usize) -> io::Result<String> {
+    if height == SIDE && matches!(pose, IDLE | WORK | SLEEP | ANGRY | FURIOUS) {
         return Ok(STANDARD.encode(ASSETS[pose]));
     }
     let mut png = Vec::new();
-    let mut encoder = png::Encoder::new(&mut png, width as u32, SIDE as u32);
+    let mut encoder = png::Encoder::new(&mut png, SIDE as u32, height as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder
         .write_header()

@@ -515,41 +515,7 @@ fn update(source: &str, body: &[&str], check: impl Fn() -> io::Result<()>) -> io
     Ok(result)
 }
 
-fn hunk(diff: &mut String, before: &str, after: &str) {
-    let left = before.split_inclusive('\n').collect::<Vec<_>>();
-    let right = after.split_inclusive('\n').collect::<Vec<_>>();
-    let prefix = left.iter().zip(&right).take_while(|(a, b)| a == b).count();
-    let suffix = left[prefix..]
-        .iter()
-        .rev()
-        .zip(right[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let start = prefix.saturating_sub(3);
-    let tail = suffix.saturating_sub(3);
-    let old_count = left.len() - start - tail;
-    let new_count = right.len() - start - tail;
-    writeln!(
-        diff,
-        "@@ -{},{old_count} +{},{new_count} @@",
-        start + usize::from(old_count != 0),
-        start + usize::from(new_count != 0)
-    )
-    .unwrap();
-    let mut push = |marker: char, lines: &[&str]| {
-        for line in lines {
-            diff.push(marker);
-            diff.push_str(line);
-            if !line.ends_with('\n') {
-                diff.push_str("\n\\ No newline at end of file\n");
-            }
-        }
-    };
-    push(' ', &left[start..prefix]);
-    push('-', &left[prefix..left.len() - suffix]);
-    push('+', &right[prefix..right.len() - suffix]);
-    push(' ', &left[left.len() - suffix..left.len() - tail]);
-}
+use crate::line_diff::hunk;
 
 #[cfg(test)]
 mod tests {

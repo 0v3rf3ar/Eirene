@@ -21,6 +21,7 @@ mod goal;
 mod herdr;
 mod identity;
 mod interrupt;
+mod line_diff;
 mod local_time;
 mod marketplace;
 mod mcp;
@@ -839,7 +840,22 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
                     return Ok(());
                 }
                 if command.eq_ignore_ascii_case("/update") {
-                    report.output = update::run(args)?;
+                    let visible = !json && !stream && io::stderr().is_terminal();
+                    let mut shown = false;
+                    let result = update::run(args, |progress| {
+                        if visible {
+                            let width =
+                                crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w));
+                            let meter = progress.lines(width.saturating_sub(1)).join("  ");
+                            let (meter, _) = terminal_cells::clip(&meter, width.saturating_sub(1));
+                            eprint!("\r\x1b[2K\x1b[97m{meter}\x1b[0m");
+                            shown = true;
+                        }
+                    });
+                    if shown {
+                        eprint!("\r\x1b[2K");
+                    }
+                    report.output = result?;
                     if stream {
                         write_json_event(
                             &mut output,

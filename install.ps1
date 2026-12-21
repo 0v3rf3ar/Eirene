@@ -16,10 +16,10 @@ if ($fancy) {
     [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false
     $reset = "$esc[0m"; $bold = "$esc[1m"; $dim = "$esc[2m"
     $green = "$esc[38;2;120;220;150m"; $cyan = "$esc[38;2;90;200;255m"
-    $yellow = "$esc[38;2;240;200;110m"
+    $yellow = "$esc[38;2;240;200;110m"; $white = "$esc[38;2;255;255;255m"
     $pad = '  '
 } else {
-    $reset = ''; $bold = ''; $dim = ''; $green = ''; $cyan = ''; $yellow = ''; $pad = ''
+    $reset = ''; $bold = ''; $dim = ''; $green = ''; $cyan = ''; $yellow = ''; $white = ''; $pad = ''
 }
 $checkMark = [string][char]0x2713
 $middleDot = [string][char]0x00B7
@@ -84,7 +84,7 @@ function Show-eirene {
 '@)
     Write-Raw "`n"
     foreach ($row in ($portrait -split "`n")) {
-        Write-Raw "$cyan$($row.TrimEnd("`r"))$reset`n"
+        Write-Raw "$white$($row.TrimEnd("`r"))$reset`n"
     }
 }
 
@@ -215,7 +215,7 @@ function Write-DownloadBar([long]$Received, [long]$Length, [double]$Speed) {
     if ($Speed -gt 0) {
         $status += '  {0:N1} MB/s  {1}s left' -f ($Speed / 1MB), [int][Math]::Max(0, ($Length - $Received) / $Speed)
     }
-    Write-Raw ("`r$esc[2K    $cyan$bar$reset$dim$track $status$reset")
+    Write-Raw ("`r$esc[2K    $white$bar$reset$dim$track $status$reset")
 }
 
 function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgress) {

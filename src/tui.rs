@@ -1993,6 +1993,17 @@ impl CaretBlink {
     }
 }
 
+enum UpdatePopup<'a> {
+    Available(&'a str),
+    Running(&'a crate::update::Progress),
+}
+
+struct UpdateJob {
+    result: mpsc::Receiver<io::Result<String>>,
+    progress: mpsc::Receiver<crate::update::Progress>,
+    latest: Option<crate::update::Progress>,
+}
+
 struct Chat {
     caret: CaretBlink,
     agent_state: &'static str,
@@ -2111,7 +2122,7 @@ struct Chat {
     #[cfg(unix)]
     detach_requested: bool,
     restart_requested: bool,
-    update: Option<mpsc::Receiver<io::Result<String>>>,
+    update: Option<UpdateJob>,
     status_probe: Option<mpsc::Receiver<StatusProbe>>,
     server_setup: config::ServerSetup,
     remote_input: Option<RemoteInput>,
@@ -2687,7 +2698,12 @@ pub fn run(
             }
             repaint |= chat.poll_remote(refresh);
         }
-        if let Ok(tag) = startup_release.try_recv() {
+        if chat.reference.is_none()
+            && chat.picker.is_none()
+            && chat.connection_prompt.is_none()
+            && let Ok(tag) = startup_release.try_recv()
+            && chat.update.is_none()
+        {
             chat.update_notice = Some((tag, Instant::now() + Duration::from_secs(10)));
             repaint = true;
         }
@@ -2780,6 +2796,8 @@ pub fn run(
             Duration::from_millis(16)
         } else if chat.remote_device.is_some() {
             Duration::from_millis(25)
+        } else if chat.update.is_some() {
+            Duration::from_millis(100)
         } else if chat.art_started.is_some()
             || chat.suggestion_task.is_some()
             || chat.recap_task.is_some()
@@ -4078,8 +4096,12 @@ pub fn run(
         if chat.restart_requested {
             break;
         }
-        if let Some(update) = &chat.update {
-            match update.try_recv() {
+        if let Some(update) = &mut chat.update {
+            if let Some(progress) = update.progress.try_iter().last() {
+                update.latest = Some(progress);
+                repaint = true;
+            }
+            match update.result.try_recv() {
                 Ok(result) => {
                     let entry = match result {
                         Ok(message) => ("ⓘ ".into(), message),
@@ -9548,23 +9570,33 @@ impl Chat {
         }
         if command.eq_ignore_ascii_case("/update") {
             let arguments = crate::update::arguments(args);
+            if arguments.is_ok() {
+                self.update_notice = None;
+            }
             if let Err(error) = arguments {
                 self.history.push(("! ".into(), error.to_string()));
             } else if cfg!(windows) && matches!(arguments, Ok((_, false))) {
-                self.history.push(match crate::update::run(args) {
+                self.history.push(match crate::update::run(args, |_| {}) {
                     Ok(command) => (String::new(), command),
                     Err(error) => ("! ".into(), error.to_string()),
                 });
             } else if self.update.is_some() {
                 self.history
-                    .push(("ⓘ ".into(), "An update check is already running.".into()));
+                    .push(("ⓘ ".into(), "An update is already running.".into()));
             } else {
                 let (send, receive) = mpsc::channel();
+                let (report, progress) = mpsc::channel();
                 let args = args.to_owned();
                 std::thread::spawn(move || {
-                    let _ = send.send(crate::update::run(&args));
+                    let _ = send.send(crate::update::run(&args, |event| {
+                        let _ = report.send(event);
+                    }));
                 });
-                self.update = Some(receive);
+                self.update = Some(UpdateJob {
+                    result: receive,
+                    progress,
+                    latest: None,
+                });
                 self.history
                     .push(("ⓘ ".into(), "Checking for an eirene release…".into()));
             }
@@ -11030,6 +11062,13 @@ impl Chat {
             }
         }
         frame.companion = self.companion_placement(width, height, frame.composer_border);
+        if frame.overlay.is_none() && self.picker.is_none() && self.connection_prompt.is_none() {
+            if let Some(progress) = self.update.as_ref().and_then(|job| job.latest.as_ref()) {
+                frame.update_popup(self.palette, UpdatePopup::Running(progress));
+            } else if let Some((tag, _)) = &self.update_notice {
+                frame.update_popup(self.palette, UpdatePopup::Available(tag));
+            }
+        }
         let feedback = if let Some((count, _)) = self.copy_feedback {
             let unit = if count == 1 {
                 "character"
@@ -11038,21 +11077,7 @@ impl Chat {
             };
             Some(format!(" Copied {count} {unit} "))
         } else {
-            self.update_notice
-                .as_ref()
-                .filter(|_| !frame.companion.is_some_and(Placement::has_update))
-                .map(|(tag, _)| {
-                    let right = frame
-                        .companion
-                        .map_or(frame.dock_start.unwrap_or(width), |p| p.column());
-                    let tail = if frame.companion.is_some() { "▶" } else { "" };
-                    let full = format!(" Eirene {tag} available · /update {tail}");
-                    if full.chars().count() < usize::from(right) {
-                        full
-                    } else {
-                        format!(" {tag} /update {tail}")
-                    }
-                })
+            None
         };
         if let Some(label) = feedback
             && let Some(border) = frame.composer_border
@@ -13644,6 +13669,7 @@ struct Frame {
     secondary_scrollbar: Option<Scrollbar>,
     bottom_link: Option<BottomLink>,
     feedback_badge: Option<BottomLink>,
+    update_popup: Vec<BottomLink>,
     artifact_hit: Option<(u16, std::ops::Range<u16>, Option<String>)>,
     transcript_top: usize,
     transcript_rows: usize,
@@ -13739,6 +13765,83 @@ impl Frame {
         })
     }
 
+    fn update_popup(&mut self, palette: Palette, popup: UpdatePopup<'_>) {
+        if self.width < 18 || self.rows.len() < 6 {
+            if self.rows.is_empty() || self.width < 2 {
+                return;
+            }
+            let limit = usize::from(self.width - 1);
+            let text = match popup {
+                UpdatePopup::Available(_) => "/update".to_owned(),
+                UpdatePopup::Running(progress) => progress.lines(limit).remove(0),
+            };
+            let (label, cells) = terminal_cells::clip(&text, limit);
+            self.update_popup = vec![BottomLink {
+                row: 0,
+                column: 0,
+                label,
+                cells: cells as u16,
+                foreground: tui_theme::readable(palette.accent, palette.surface),
+                background: palette.surface,
+            }];
+            return;
+        }
+        let cells = self.width.saturating_sub(2).min(42);
+        let inner = usize::from(cells - 4);
+        let bg = palette.surface;
+        let accent = tui_theme::readable(palette.accent, bg);
+        let ink = tui_theme::readable(palette.foreground, bg);
+        let mut lines = match popup {
+            UpdatePopup::Available(tag) => vec![
+                ("Update available".to_owned(), accent),
+                (format!("Current  v{}", env!("CARGO_PKG_VERSION")), ink),
+                (format!("New      {tag}"), ink),
+                ("Run /update".to_owned(), accent),
+            ],
+            UpdatePopup::Running(progress) => {
+                let mut lines = vec![("Updating Eirene".to_owned(), accent)];
+                lines.extend(
+                    progress
+                        .lines(inner)
+                        .into_iter()
+                        .map(|line| (line, tui_theme::readable(Color::White, bg))),
+                );
+                lines
+            }
+        };
+        let rule = "─".repeat(inner + 2);
+        for (text, _) in &mut lines {
+            let (label, used) = terminal_cells::clip(text, inner);
+            *text = format!("│ {label}{} │", " ".repeat(inner - used));
+        }
+        lines.insert(0, (format!("╭{rule}╮"), accent));
+        lines.push((format!("╰{rule}╯"), accent));
+        let top = u16::from(self.rows.len() > lines.len() + 1);
+        let mut column = (self.width - cells) / 2;
+        if let Some(place) = self.companion
+            && place.rows().start < top + lines.len() as u16
+            && place.column() < column + cells
+        {
+            if place.column() >= cells {
+                column = place.column() - cells;
+            } else {
+                self.companion = None;
+            }
+        }
+        self.update_popup = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, foreground))| BottomLink {
+                row: top + i as u16,
+                column,
+                cells,
+                label,
+                foreground,
+                background: bg,
+            })
+            .collect();
+    }
+
     fn new(width: u16, height: u16, background: Color) -> Self {
         Self {
             width,
@@ -13767,6 +13870,7 @@ impl Frame {
             secondary_scrollbar: None,
             bottom_link: None,
             feedback_badge: None,
+            update_popup: Vec::new(),
             artifact_hit: None,
             transcript_top: 0,
             transcript_rows: 0,
@@ -13948,6 +14052,12 @@ impl Frame {
             || secondary_cell(self) != secondary_cell(old)
             || bottom_changed
             || feedback_changed
+            || self.update_popup != old.update_popup
+                && self
+                    .update_popup
+                    .iter()
+                    .chain(&old.update_popup)
+                    .any(|line| line.row == row)
             || previews_changed
             || self.caret != old.caret && old.caret.is_some_and(|(_, y)| y == row)
     }
@@ -14232,6 +14342,7 @@ impl Frame {
         for link in [&self.bottom_link, &self.feedback_badge]
             .into_iter()
             .flatten()
+            .chain(&self.update_popup)
             .filter(|link| dirty(usize::from(link.row)))
         {
             queue!(
@@ -14679,6 +14790,54 @@ fn wrap_line(line: &str, width: usize, result: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn update_popup_paints_without_companion_and_clears() {
+        let palette = super::Palette::named("default");
+        let blank = super::Frame::new(80, 24, palette.background);
+        let mut frame = super::Frame::new(80, 24, palette.background);
+        frame.update_popup(palette, super::UpdatePopup::Available("v9.8.7"));
+        let mut output = Vec::new();
+        frame.paint(Some(&blank), &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        for label in [
+            "Update available",
+            env!("CARGO_PKG_VERSION"),
+            "v9.8.7",
+            "/update",
+        ] {
+            assert!(text.contains(label), "{text:?}");
+        }
+        for line in &frame.update_popup {
+            assert!(blank.row_changed(&frame, usize::from(line.row)));
+        }
+        for (width, height) in [(12, 8), (40, 4)] {
+            let mut tiny = super::Frame::new(width, height, palette.background);
+            tiny.update_popup(palette, super::UpdatePopup::Available("v9.8.7"));
+            assert_eq!(tiny.update_popup[0].label, "/update");
+        }
+        let mut narrow = super::Frame::new(30, 8, palette.background);
+        narrow.update_popup(
+            palette,
+            super::UpdatePopup::Running(&crate::update::Progress::Download {
+                bytes: 42,
+                total: Some(100),
+                elapsed: std::time::Duration::from_secs(2),
+            }),
+        );
+        assert!(
+            narrow
+                .update_popup
+                .iter()
+                .any(|line| line.label.contains("42%"))
+        );
+        assert!(
+            narrow
+                .update_popup
+                .iter()
+                .all(|line| line.label.chars().count() == 28)
+        );
+    }
+
     #[test]
     fn shell_circle_tracks_status_while_command_keeps_theme_colors() {
         for (name, _, palette) in crate::tui_theme::THEMES {

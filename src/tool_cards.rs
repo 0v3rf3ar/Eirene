@@ -243,80 +243,20 @@ impl Appearance {
 }
 
 // Use the original before/after snapshots captured by the recovery journal.
-// Limit the edit-distance table so large rewrites remain responsive.
 pub fn file_change(path: &std::path::Path, old: Option<&[u8]>, new: &[u8]) -> Option<Value> {
-    let before: Vec<_> = std::str::from_utf8(old.unwrap_or_default())
-        .ok()?
-        .lines()
-        .collect();
-    let after: Vec<_> = std::str::from_utf8(new).ok()?.lines().collect();
-    let prefix = before
-        .iter()
-        .zip(&after)
-        .take_while(|(a, b)| a == b)
-        .count();
-    let suffix = before[prefix..]
-        .iter()
-        .rev()
-        .zip(after[prefix..].iter().rev())
-        .take_while(|(a, b)| a == b)
-        .count();
-    let left = &before[prefix..before.len() - suffix];
-    let right = &after[prefix..after.len() - suffix];
-    let columns = right.len() + 1;
-    let size = (left.len() + 1).saturating_mul(columns);
-    let mut scores = if size <= 250_000 {
-        vec![0u32; size]
-    } else {
-        Vec::new()
-    };
-    if !scores.is_empty() {
-        for i in (0..left.len()).rev() {
-            for j in (0..right.len()).rev() {
-                scores[i * columns + j] = if left[i] == right[j] {
-                    1 + scores[(i + 1) * columns + j + 1]
-                } else {
-                    scores[(i + 1) * columns + j].max(scores[i * columns + j + 1])
-                };
-            }
-        }
-    }
-    let mut rows = DiffRows::default();
-    let (mut added, mut removed) = (0, 0);
-    let mut record = |sign, number, text: &str| {
-        added += usize::from(sign == '+');
-        removed += usize::from(sign == '-');
-        rows.push(sign, number as u64, text);
-    };
-    let leading = prefix.saturating_sub(3);
-    for (index, line) in after[leading..prefix].iter().enumerate() {
-        record(' ', leading + index + 1, line);
-    }
-    let (mut i, mut j) = (0, 0);
-    while i < left.len() || j < right.len() {
-        if i < left.len() && j < right.len() && left[i] == right[j] {
-            record(' ', prefix + j + 1, right[j]);
-            i += 1;
-            j += 1;
-        } else if i < left.len()
-            && (j == right.len()
-                || scores.is_empty()
-                || scores[(i + 1) * columns + j] >= scores[i * columns + j + 1])
-        {
-            record('-', prefix + i + 1, left[i]);
-            i += 1;
-        } else {
-            record('+', prefix + j + 1, right[j]);
-            j += 1;
-        }
-    }
-    for (index, line) in after[after.len() - suffix..].iter().take(3).enumerate() {
-        record(' ', after.len() - suffix + index + 1, line);
-    }
-    Some(rows.finish(json!({
-        "path": path.to_string_lossy(), "action": if old.is_some() { "Update" } else { "Create" },
-        "added": added, "removed": removed,
-    })))
+    let mut diff = String::new();
+    crate::line_diff::hunk(
+        &mut diff,
+        std::str::from_utf8(old.unwrap_or_default()).ok()?,
+        std::str::from_utf8(new).ok()?,
+    );
+    let mut card = saved_change(
+        &path.to_string_lossy(),
+        &diff,
+        if old.is_some() { "Update" } else { "Create" },
+    );
+    card["diff_version"] = 2.into();
+    Some(card)
 }
 
 pub fn patch_changes(diff: &str, fallback: &str) -> Vec<Value> {
@@ -366,7 +306,64 @@ pub fn patch_changes(diff: &str, fallback: &str) -> Vec<Value> {
         .collect()
 }
 
+// Older cards stored one oversized replacement when the comparison table
+// exceeded 250,000 cells. Recover only complete, contiguous snapshots.
+pub(crate) fn restore_change(card: &Value) -> Option<Value> {
+    let added = card["added"].as_u64()?;
+    let removed = card["removed"].as_u64()?;
+    if card["diff_version"].is_number()
+        || card["action"] != "Update"
+        || added == 0
+        || removed == 0
+        || added.checked_add(1)?.checked_mul(removed.checked_add(1)?)? <= 250_000
+    {
+        return None;
+    }
+    let rows = card["rows"].as_array()?;
+    let offset = rows.first()?[1].as_u64()?.checked_sub(1)?;
+    let mut before = String::new();
+    let mut after = String::new();
+    let (mut old, mut new) = (offset, offset);
+    let mut append = |row: &Value| -> Option<()> {
+        let sign = row[0].as_str()?;
+        let text = row[2].as_str()?;
+        if !matches!(sign, " " | "-" | "+") || text.contains('\n') {
+            return None;
+        }
+        if sign != "+" {
+            old = old.checked_add(1)?;
+            before.push_str(text);
+            before.push('\n');
+        }
+        if sign != "-" {
+            new = new.checked_add(1)?;
+            after.push_str(text);
+            after.push('\n');
+        }
+        (row[1].as_u64()? == if sign == "-" { old } else { new }).then_some(())
+    };
+    for row in rows {
+        append(row)?;
+    }
+    let mut count = 0;
+    for row in serde_json::Deserializer::from_str(card["tail"].as_str()?).into_iter::<Value>() {
+        append(&row.ok()?)?;
+        count += 1;
+    }
+    if card["hidden"].as_u64()? != count || old - offset < removed || new - offset < added {
+        return None;
+    }
+    let mut diff = String::new();
+    crate::line_diff::hunk(&mut diff, &before, &after);
+    let result = saved_change_at(card["path"].as_str()?, &diff, "Update", offset);
+    (result["added"].as_u64()? < added && result["removed"].as_u64()? < removed).then_some(result)
+}
+
 pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
+    saved_change_at(path, diff, action, 0)
+}
+
+fn saved_change_at(path: &str, diff: &str, action: &str, offset: u64) -> Value {
     static HUNK: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@").expect("diff hunk")
     });
@@ -412,7 +409,7 @@ pub fn saved_change(path: &str, diff: &str, action: &str) -> Value {
                 row
             }
         };
-        rows.push(sign, number, content);
+        rows.push(sign, number.saturating_add(offset), content);
     }
     rows.finish(json!({"path": path, "action": action, "added": added, "removed": removed}))
 }
@@ -724,6 +721,30 @@ mod tests {
         assert!(hidden("poll_process") && hidden("list_processes"));
         assert!(hidden("stop_process") && hidden("write_stdin"));
         assert!(!hidden("run_command") && !hidden("start_process"));
+    }
+
+    #[test]
+    fn distant_edits_preserve_numbers_and_repair_saved_cards() {
+        let middle = "unchanged\n".repeat(12_000);
+        let before = format!("first\n{middle}last\n");
+        let after = format!("new\nextra\n{middle}end\n");
+        let card = file_change("file".as_ref(), Some(before.as_bytes()), after.as_bytes()).unwrap();
+        assert_eq!(card["added"], 3);
+        assert_eq!(card["removed"], 2);
+        assert_eq!(card["rows"].as_array().unwrap().len(), 11);
+        let mut rows = DiffRows::default();
+        for (sign, source) in [('-', before), ('+', after)] {
+            for (i, line) in source.lines().enumerate() {
+                rows.push(sign, 1996 + i as u64, line);
+            }
+        }
+        let legacy =
+            rows.finish(json!({"path":"file","action":"Update","added":12003,"removed":12002}));
+        let fixed = restore_change(&legacy).unwrap();
+        assert_eq!(fixed["added"], 3);
+        assert_eq!(fixed["removed"], 2);
+        assert_eq!(fixed["rows"][0][1], 1996);
+        assert_eq!(fixed["rows"][10][1], 13998);
     }
 
     #[test]
