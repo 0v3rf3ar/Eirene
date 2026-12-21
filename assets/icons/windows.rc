@@ -1,1 +1,24 @@
 1 ICON "eirene.ico"
+
+1 VERSIONINFO
+FILEVERSION VERSION_NUM
+PRODUCTVERSION VERSION_NUM
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Eirene"
+            VALUE "FileVersion", VERSION_STR
+            VALUE "OriginalFilename", "eirene.exe"
+            VALUE "ProductName", "Eirene"
+            VALUE "ProductVersion", VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

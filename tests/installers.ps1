@@ -99,11 +99,10 @@ function Invoke-WebRequest {
         [IO.File]::WriteAllText($OutFile, ('{"tag_name":"v' + $fixtureVersion + '"}'))
     } elseif ($Uri -ceq "https://github.com/0v3rf3ar/eirene/releases/download/v$fixtureVersion/SHA256SUMS") {
         $hash = if ($corrupt) { '0' * 64 } else { $checksumFixture }
-        $shellHash = (Get-FileHash -LiteralPath (Join-Path $root 'install.sh') -Algorithm SHA256).Hash
-        [IO.File]::WriteAllText($OutFile, "$hash  $fixtureAsset`n$shellHash  install.sh`n")
+        [IO.File]::WriteAllText($OutFile, "$hash  $fixtureAsset`n")
     } elseif ($Uri -ceq "https://github.com/0v3rf3ar/eirene/releases/download/v$fixtureVersion/$fixtureAsset") {
         Copy-Item -LiteralPath $archiveFixture -Destination $OutFile
-    } elseif ($Uri.EndsWith('/install.sh')) {
+    } elseif ($Uri -match '^https://raw\.githubusercontent\.com/0v3rf3ar/eirene/[0-9a-f]{40}/install\.sh$') {
         Copy-Item -LiteralPath (Join-Path $root 'install.sh') -Destination $OutFile
     } else {
         throw "Unexpected download: $Uri"

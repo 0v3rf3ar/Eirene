@@ -8,7 +8,11 @@ license = "Apache-2.0"
 name = "eirene"
 path = "src/main.rs"
 
+[features]
+external-copilot = ["dep:tar"]
+
 [dependencies]
+tar = { version = "0.4", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = { version = "3.6", default-features = false, features = ["native-tls"] }
@@ -18,7 +22,7 @@ flate2 = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 zstd = { version = "0.13", default-features = false }
 
-# Eirene embeds the pinned native runtime itself (see build.rs).
+# Eirene manages the pinned native runtime itself (see build.rs).
 copilot-sdk = { version = "=2.0.14", default-features = false, features = ["local-runtime"] }
 tempfile = "3"
 async-trait = "0.1"

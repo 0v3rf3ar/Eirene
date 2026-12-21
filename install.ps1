@@ -148,14 +148,13 @@ if ($InstallDir.IndexOfAny(@([char]10, [char]13, [IO.Path]::PathSeparator)) -ge 
 
 function Get-ShellInstaller {
     $shellInstaller = Join-Path $temporary 'install.sh'
+    # Pin the source helper and its digest together, independently of release assets.
+    $revision = 'f6d3362c7ec9c790035ac6afd65d8018e6a26087'
+    $expected = 'e7231114e9d3645e856469358e145cbd11aeda9cb06628dd87eccc72eb364399'
     if (-not (Test-Path -LiteralPath $shellInstaller)) {
-        Get-ReleaseFile "$base/install.sh" $shellInstaller | Out-Host
+        Get-ReleaseFile "https://raw.githubusercontent.com/$repo/$revision/install.sh" $shellInstaller | Out-Host
     }
-    $installerPattern = '^([0-9a-fA-F]{64})  install\.sh$'
-    $installerHashes = @(foreach ($line in (Get-Content -LiteralPath $checksums)) {
-        if ($line -match $installerPattern) { $Matches[1] }
-    })
-    if ($installerHashes.Count -ne 1 -or (Get-FileHash -LiteralPath $shellInstaller -Algorithm SHA256).Hash -ne $installerHashes[0]) {
+    if ((Get-FileHash -LiteralPath $shellInstaller -Algorithm SHA256).Hash -ne $expected) {
         throw 'Shell installer checksum mismatch.'
     }
     return $shellInstaller
@@ -355,8 +354,7 @@ function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgre
         Write-Done 'Setup completed. Open a new terminal to run eirene.'
         return
     }
-    if (-not $onWindows -and $osName -eq 'Linux' -and
-        (Select-String -LiteralPath $checksums -Pattern '^[0-9a-fA-F]{64}  install\.sh$' -Quiet)) {
+    if (-not $onWindows -and $osName -eq 'Linux') {
         $phase = 'checking Linux dependencies'
         $helper = Get-ShellInstaller
         if ([IO.File]::ReadAllText($helper).Contains('--install-dependencies')) {

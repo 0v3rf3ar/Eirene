@@ -37,10 +37,22 @@ pub(super) fn library() -> io::Result<PathBuf> {
 }
 
 fn install(dir: &Path) -> io::Result<PathBuf> {
+    #[cfg(feature = "external-copilot")]
+    if FILES
+        .iter()
+        .any(|(name, hash, _)| !verified(&dir.join(name), hash).unwrap_or(false))
+    {
+        fetch_runtime(dir)?;
+    }
     let mut library = None;
     for &(name, hash, compressed) in FILES {
         let path = dir.join(name);
-        if !verified(&path, hash)? {
+        if compressed.is_empty() && !verified(&path, hash)? {
+            return Err(io::Error::other(
+                "missing or invalid external Copilot library",
+            ));
+        }
+        if !compressed.is_empty() && !verified(&path, hash)? {
             let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
             zstd::stream::copy_decode(compressed, tmp.as_file_mut())?;
             if !verified(tmp.path(), hash)? {
@@ -69,5 +81,60 @@ fn reuses_and_repairs_cached_library() -> io::Result<()> {
     fs::write(&path, b"broken")?;
     install(dir.path())?;
     assert_eq!(fs::metadata(path)?.len(), original.len());
+    Ok(())
+}
+
+#[cfg(feature = "external-copilot")]
+fn fetch_runtime(dir: &Path) -> io::Result<()> {
+    let mut archive = tempfile::NamedTempFile::new_in(dir)?;
+    if let Some(path) = std::env::var_os("EIRENE_COPILOT_ARCHIVE") {
+        io::copy(&mut fs::File::open(path)?, &mut archive)?;
+    } else {
+        crate::update::download(
+            env!("COPILOT_ARCHIVE_URL"),
+            std::time::Duration::from_secs(300),
+            512 * 1024 * 1024,
+            &mut archive,
+            &mut |_| {},
+        )?;
+    }
+    if !verified(archive.path(), env!("COPILOT_ARCHIVE_HASH"))? {
+        return Err(io::Error::other("invalid Copilot archive checksum"));
+    }
+    let reader = flate2::read::GzDecoder::new(archive.reopen()?);
+    for entry in tar::Archive::new(reader).entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?;
+        if !entry.header().entry_type().is_file()
+            || path.components().count() != 4
+            || !path.starts_with("package/prebuilds")
+        {
+            continue;
+        }
+        let Some((name, hash, _)) = FILES.iter().find(|(name, _, _)| {
+            let source =
+                if name.starts_with("libcopilot_runtime.") || *name == "copilot_runtime.dll" {
+                    "runtime.node"
+                } else {
+                    *name
+                };
+            path.ends_with(source)
+        }) else {
+            continue;
+        };
+        let dest = dir.join(name);
+        if !verified(&dest, hash)? {
+            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+            io::copy(&mut entry, &mut tmp)?;
+            if !verified(tmp.path(), hash)? {
+                return Err(io::Error::other("invalid Copilot runtime file"));
+            }
+            if let Err(error) = tmp.persist(&dest)
+                && !verified(&dest, hash)?
+            {
+                return Err(error.error);
+            }
+        }
+    }
     Ok(())
 }

@@ -167,7 +167,7 @@ impl Progress {
     }
 }
 
-fn download(
+pub(crate) fn download(
     url: &str,
     timeout: Duration,
     limit: u64,

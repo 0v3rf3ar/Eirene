@@ -24,7 +24,19 @@ fn main() {
     let resource = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/icons");
     let status = Command::new(&compiler)
         .current_dir(resource)
-        .args(["/nologo", "/fo"])
+        .arg("/nologo")
+        .arg("/d")
+        .arg(format!(
+            "VERSION_NUM={},0",
+            env!("CARGO_PKG_VERSION")
+                .split(['-', '+'])
+                .next()
+                .unwrap()
+                .replace('.', ",")
+        ))
+        .arg("/d")
+        .arg(format!("VERSION_STR=\"{}\"", env!("CARGO_PKG_VERSION")))
+        .arg("/fo")
         .arg(&destination)
         .arg("windows.rc")
         .status()
@@ -198,6 +210,10 @@ fn bundle_copilot() -> io::Result<()> {
         let mut data = Vec::new();
         entry.read_to_end(&mut data)?;
         let sha = hash(&data);
+        if cfg!(feature = "external-copilot") {
+            manifest.push_str(&format!("({name:?}, {sha:?}, &[]),\n"));
+            continue;
+        }
         let level = if env::var("PROFILE").unwrap() == "release" {
             19
         } else {
@@ -214,6 +230,10 @@ fn bundle_copilot() -> io::Result<()> {
     }
     assert!(found, "missing runtime.node");
     manifest.push(']');
+    println!("cargo:rustc-env=COPILOT_ARCHIVE_HASH={expected}");
+    println!(
+        "cargo:rustc-env=COPILOT_ARCHIVE_URL=https://github.com/github/copilot-cli/releases/download/v{version}/{filename}"
+    );
     println!("cargo:rustc-env=EIRENE_RUNTIME_ID={version}-{platform}-{expected}");
     fs::write(out.join("copilot.rs"), manifest)
 }
