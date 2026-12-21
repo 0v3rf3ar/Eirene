@@ -95,6 +95,7 @@ pub struct Companion {
     protocol: Option<Protocol>,
     cell: (u16, u16),
     snow: Option<SnowDisplay>,
+    pub foreground: Option<crossterm::style::Color>,
     pub enabled: bool,
     pub asked: bool,
     last_interaction: Instant,
@@ -110,12 +111,13 @@ pub struct Companion {
 
 impl Companion {
     pub fn new(output: &mut impl Write, accessible: bool, enabled: bool) -> io::Result<Self> {
-        let (protocol, cell, snow) = probe(output, accessible)?;
+        let (protocol, cell, snow, foreground) = probe(output, accessible)?;
         let now = Instant::now();
         Ok(Self {
             protocol,
             cell,
             snow,
+            foreground,
             enabled,
             asked: false,
             last_interaction: now,
@@ -132,10 +134,11 @@ impl Companion {
 
     #[cfg(unix)]
     pub fn refresh_kitty(&mut self, output: &mut impl Write, accessible: bool) -> io::Result<()> {
-        let (protocol, cell, snow) = probe(output, accessible)?;
+        let (protocol, cell, snow, foreground) = probe(output, accessible)?;
         self.protocol = protocol;
         self.cell = cell;
         self.snow = snow;
+        self.foreground = foreground;
         self.refresh_image = true;
         self.uploaded = None;
         self.sixel = None;
@@ -439,7 +442,12 @@ pub struct SnowDisplay {
     pub background: Option<crossterm::style::Color>,
 }
 
-type GraphicsProbe = (Option<Protocol>, (u16, u16), Option<SnowDisplay>);
+type GraphicsProbe = (
+    Option<Protocol>,
+    (u16, u16),
+    Option<SnowDisplay>,
+    Option<crossterm::style::Color>,
+);
 
 #[cfg(windows)]
 fn read_console_reply(reply: &mut Vec<u8>, deadline: Instant) -> bool {
@@ -499,7 +507,7 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
         || !io::stdin().is_terminal()
         || !io::stdout().is_terminal()
     {
-        return Ok((None, (10, 20), None));
+        return Ok((None, (10, 20), None, None));
     }
     let measured = measured_cell();
     write_terminal(output, "\x1b_Gi=4549,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\")?;
@@ -508,7 +516,7 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
     }
     let direct = std::env::var_os("TMUX").is_none() && std::env::var_os("STY").is_none();
     if direct {
-        output.write_all(b"\x1b]11;?\x1b\\")?;
+        output.write_all(b"\x1b]10;?\x1b\\\x1b]11;?\x1b\\")?;
     }
     output.write_all(b"\x1b[c")?;
     output.flush()?;
@@ -601,20 +609,20 @@ fn graphics_reply(reply: &str, measured: Option<(u16, u16)>, direct: bool) -> Gr
         None
     };
     let cell = actual_cell.unwrap_or((10, 20));
-    (protocol, cell, snow_display)
+    (protocol, cell, snow_display, default_color(reply, "10"))
 }
 
 #[test]
 fn windows_terminal_graphics_reply() {
-    let (protocol, cell, snow) = graphics_reply("\x1b[6;21;10t\x1b[?61;4;6;22c", None, true);
+    let (protocol, cell, snow, _) = graphics_reply("\x1b[6;21;10t\x1b[?61;4;6;22c", None, true);
     assert!(matches!(protocol, Some(Protocol::Sixel)));
     assert_eq!(cell, (10, 21));
     let display = snow.unwrap();
     assert!(display.sixel);
     assert_eq!(display.cell, cell);
-    let (_, _, delayed) = graphics_reply("\x1b[?61;4;6c\x1b[6;18;9t", None, true);
+    let (_, _, delayed, _) = graphics_reply("\x1b[?61;4;6c\x1b[6;18;9t", None, true);
     assert_eq!(delayed.unwrap().cell, (9, 18));
-    let (protocol, _, snow) = graphics_reply("\x1b[6;21;10t\x1b[?61;24c", None, true);
+    let (protocol, _, snow, _) = graphics_reply("\x1b[6;21;10t\x1b[?61;24c", None, true);
     assert!(protocol.is_none() && snow.is_none());
 }
 

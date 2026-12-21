@@ -77,6 +77,13 @@ impl Config {
         Self::load().is_ok_and(|c| c.data["interface"]["artifacts"] == true)
     }
 
+    pub fn save_voice(enabled: bool) -> io::Result<()> {
+        Self::update(|config| {
+            *section_setting(&mut config.data, "interface", "voice")? = json!(enabled);
+            Ok(())
+        })
+    }
+
     pub fn save_artifacts(enabled: bool) -> io::Result<()> {
         Self::update(|config| {
             *section_setting(&mut config.data, "interface", "artifacts")? = json!(enabled);

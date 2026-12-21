@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    build_voice().expect("could not build voice support");
     bundle_copilot().expect("could not bundle Copilot runtime");
     embed_skills().expect("could not bundle eirene skills");
     println!("cargo:rerun-if-changed=assets/icons/windows.rc");
@@ -236,4 +237,94 @@ fn bundle_copilot() -> io::Result<()> {
     );
     println!("cargo:rustc-env=EIRENE_RUNTIME_ID={version}-{platform}-{expected}");
     fs::write(out.join("copilot.rs"), manifest)
+}
+
+fn build_voice() -> io::Result<()> {
+    use ring::digest::{SHA256, digest};
+    use std::fs;
+    println!("cargo:rerun-if-changed=native/voice");
+    println!("cargo:rerun-if-env-changed=EIRENE_VOICE_SOURCES");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let sources = env::var_os("EIRENE_VOICE_SOURCES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out.clone());
+    for (name, url, hash) in [
+        (
+            "whisper-1.9.5.tar.gz",
+            "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.5",
+            "ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720",
+        ),
+        (
+            "miniaudio-0.11.23.h",
+            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.23/miniaudio.h",
+            "7e4f3f13c8fe66df2080ac3dd12a89193e3c2463cb7f067c798abd7331cd8ee6",
+        ),
+    ] {
+        let path = sources.join(name);
+        if !path.exists() {
+            let tmp = out.join("voice.part");
+            assert!(
+                Command::new("curl")
+                    .args(["-fsSL", "--retry", "3", "-o"])
+                    .arg(&tmp)
+                    .arg(url)
+                    .status()?
+                    .success(),
+                "failed to download {name}"
+            );
+            fs::rename(tmp, &path)?;
+        }
+        let bytes = fs::read(&path)?;
+        let actual: String = digest(&SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, hash, "invalid {name}");
+        if name.ends_with(".gz") {
+            tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(&out)?;
+        } else {
+            fs::write(out.join("miniaudio.h"), bytes)?;
+        }
+    }
+    let build = out.join("voice-build");
+    let mut cmake = Command::new("cmake");
+    cmake
+        .args(["-S", "native/voice", "-B"])
+        .arg(&build)
+        .arg("-DCMAKE_BUILD_TYPE=Release")
+        .arg(format!("-DSOURCE_DIR={}", out.display()));
+    if env::var("TARGET").unwrap() == "aarch64-pc-windows-msvc" {
+        cmake.args(["-A", "ARM64"]);
+    }
+    assert!(cmake.status()?.success(), "voice configuration failed");
+    assert!(
+        Command::new("cmake")
+            .arg("--build")
+            .arg(&build)
+            .args([
+                "--config",
+                "Release",
+                "--target",
+                "eirene_voice",
+                "--parallel",
+                "4"
+            ])
+            .status()?
+            .success(),
+        "voice compilation failed"
+    );
+    println!(
+        "cargo:rustc-link-search=native={}",
+        build.join("lib").display()
+    );
+    for lib in ["eirene_voice", "whisper", "ggml", "ggml-cpu", "ggml-base"] {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+        "macos" => println!("cargo:rustc-link-lib=c++"),
+        "linux" => println!("cargo:rustc-link-lib=stdc++"),
+        _ => {}
+    }
+    Ok(())
 }

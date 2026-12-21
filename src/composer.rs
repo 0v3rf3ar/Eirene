@@ -201,6 +201,46 @@ impl Composer {
         self.replace(self.range().unwrap_or(self.cursor..self.cursor), input);
     }
 
+    pub fn dictate(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let range = self.range().unwrap_or(self.cursor..self.cursor);
+        let before = self.chars[..range.start]
+            .last()
+            .is_some_and(|c| !c.is_whitespace());
+        let after = self
+            .chars
+            .get(range.end)
+            .is_some_and(|c| c.is_alphanumeric());
+        self.insert(
+            before
+                .then_some(' ')
+                .into_iter()
+                .chain(text.chars())
+                .chain(after.then_some(' ')),
+        );
+    }
+
+    // Render an ephemeral draft. Its selection marks provisional text for the
+    // renderer, leaving the real draft, attachments and selection untouched.
+    pub fn voice_preview(&self, text: &str) -> Self {
+        let mut view = Self {
+            chars: self.chars.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            ..Self::default()
+        };
+        let end = self.range().map_or(self.cursor, |r| r.end);
+        let suffix = self.chars.get(end).is_some_and(|c| c.is_alphanumeric());
+        view.dictate(text);
+        if suffix && !text.is_empty() {
+            view.cursor -= 1;
+        }
+        view.anchor = Some(view.cursor.saturating_sub(text.chars().count()));
+        view
+    }
+
     pub fn newline_after_backslash(&mut self) -> bool {
         if self.range().is_some() || self.cursor == 0 || self.chars[self.cursor - 1] != '\\' {
             return false;

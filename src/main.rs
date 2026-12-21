@@ -50,11 +50,13 @@ mod tui;
 mod tui_companion;
 mod tui_effects;
 mod tui_image_preview;
+mod tui_wave;
 mod tui_snow;
 mod tui_theme;
 mod turn;
 mod update;
 mod user_shell;
+mod voice;
 #[cfg(windows)]
 mod windows_process;
 

@@ -623,6 +623,10 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "Erase the current session history and reset the chat. Export a copy with /sessions export before clearing a conversation you want to keep. Workspace files stay in place.",
             "/clear",
         ),
+        "/voice" => (
+            "Choose On or Off for offline English dictation with Whisper Tiny. Eirene saves your choice. Hold Space to speak, release to finish, or press Esc to cancel. Gray words may change. Tap Space to type a space. Review the draft and press Enter to send.",
+            "/voice\n/voice off",
+        ),
         "/compact" => (
             "Summarize earlier messages to reduce the context used by a long conversation. Check /usage first to see how much context the session is using.",
             "/compact",

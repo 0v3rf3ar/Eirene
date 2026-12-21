@@ -50,3 +50,10 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Voice dictation embeds the English Whisper Tiny weights (OpenAI, MIT,
+see assets/voice/LICENSE), quantized to Q5_1 by whisper.cpp and compressed
+with zstd. Source: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-tiny.en-q5_1.bin
+Original SHA-256: c77c5766f1cef09b6b7d47f21b546cbddd4157886b3b5d6d4f709e91e66c7c2b
+The binary links whisper.cpp 1.9.5 (MIT, see assets/voice/whisper.cpp.LICENSE)
+and miniaudio 0.11.23 by David Reid (public domain).

@@ -174,6 +174,8 @@ fn resolve_chat_file<'a>(
 
 struct Screen {
     native_paste: bool,
+    #[cfg(unix)]
+    voice_keys: bool,
 }
 
 impl Screen {
@@ -181,6 +183,8 @@ impl Screen {
         terminal::enable_raw_mode()?;
         let screen = Self {
             native_paste: false,
+            #[cfg(unix)]
+            voice_keys: false,
         };
         #[cfg(windows)]
         execute!(output, EnterAlternateScreen, EnableFocusChange, Hide)?;
@@ -531,6 +535,9 @@ enum PickKind {
     ArtifactRevisions,
     ClearMemory,
     Processes,
+    Voice {
+        current: bool,
+    },
     Fast {
         provider: providers::Protocol,
         model: String,
@@ -569,6 +576,7 @@ impl PickKind {
                 | PickKind::Model { .. }
                 | PickKind::ImplementPlan
                 | PickKind::ReasoningEffort { .. }
+                | PickKind::Voice { .. }
                 | PickKind::Fast { .. }
                 | PickKind::ClearMemory
         )
@@ -825,7 +833,13 @@ fn live_command(input: &crate::composer::Composer, selected: Option<&str>) -> bo
     let menus = [
         "/radio", "/raido", "/heatmap", "/usage", "/status", "/mcp", "/mcps",
     ];
-    let actions = ["/theme", "/notification", "/notifications", "/recap"];
+    let actions = [
+        "/voice",
+        "/theme",
+        "/notification",
+        "/notifications",
+        "/recap",
+    ];
     menus
         .iter()
         .chain(&actions)
@@ -841,6 +855,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/steer", "correct a running turn"),
             ("/clear", "wipe the session"),
             ("/compact", "summarise the chat"),
+            ("/voice", "configure local dictation · hold Space to speak"),
             ("/plan", "show or clear the plan"),
             ("/artifacts", "toggle creation or browse saved artifacts"),
             ("/sessions", "switch, search, import, export"),
@@ -1997,6 +2012,7 @@ struct UpdateJob {
 }
 
 struct Chat {
+    voice: Option<crate::voice::Voice>,
     caret: CaretBlink,
     agent_state: &'static str,
     /// Best-effort Herdr reports, present only inside a Herdr pane.
@@ -2497,6 +2513,7 @@ pub fn run(
         rate_limits: HashMap::new(),
         prompt_started: Instant::now(),
         prompt_activity: Instant::now(),
+        voice: None,
         caret: CaretBlink::new(Instant::now()),
         reduce_motion: force_reduce_motion || config.reduce_motion(),
         force_reduce_motion,
@@ -2610,6 +2627,9 @@ pub fn run(
     if screen.native_paste {
         execute!(output, Print(terminal_paste::ENABLE))?;
     }
+    if config.interface_flag("voice", false) {
+        chat.set_voice(true, false);
+    }
     let mut screen = Some(screen);
     let mut native_paste = terminal_paste::Paste::default();
     let mut attachment_limit = config.attachment_limit();
@@ -2644,6 +2664,7 @@ pub fn run(
     loop {
         #[cfg(unix)]
         if background.lost_terminal() {
+            chat.voice = None;
             chat.clear_slash_scroll();
             let _ = chat.snow_sprites.clear(&mut output);
             let _ = chat.draft_images.clear(&mut output);
@@ -2664,6 +2685,9 @@ pub fn run(
                 execute!(output, Print(terminal_paste::ENABLE))?;
             }
             screen = Some(current);
+            if config::Config::load().is_ok_and(|c| c.interface_flag("voice", false)) {
+                chat.set_voice(true, false);
+            }
             frame = None;
             mouse_captured = None;
             chat.link_pointer = false;
@@ -2677,6 +2701,32 @@ pub fn run(
             | chat.poll_diff()
             | chat.poll_after_turn()
             | chat.poll_paste();
+        if let Some(voice) = &mut chat.voice {
+            match voice.poll(&mut chat.input) {
+                Ok(changed) => repaint |= changed,
+                Err(error) => {
+                    chat.history
+                        .push(("! ".into(), format!("Voice stopped · {error}")));
+                    chat.voice = None;
+                    repaint = true;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Some(screen) = &mut screen
+            && screen.voice_keys != chat.voice.is_some()
+        {
+            screen.voice_keys = chat.voice.is_some();
+            // Replace the current Kitty flags without growing the screen's stack.
+            execute!(
+                output,
+                Print(if screen.voice_keys {
+                    "\x1b[=11u"
+                } else {
+                    "\x1b[=1u"
+                })
+            )?;
+        }
         if chat.remote.is_some() {
             let refresh = Instant::now() >= next_remote_snapshot;
             if refresh {
@@ -2777,7 +2827,10 @@ pub fn run(
             chat.snow = snowfall.then(Snow::new);
             repaint = true;
         }
-        let wait = if chat.updates.is_some() || chat.aside_updates.is_some() {
+        let wait = if chat.updates.is_some()
+            || chat.aside_updates.is_some()
+            || chat.voice.as_ref().is_some_and(|v| v.busy())
+        {
             Duration::from_millis(16)
         } else if chat.remote_device.is_some() {
             Duration::from_millis(25)
@@ -2869,6 +2922,12 @@ pub fn run(
                     repaint = true;
                 }
                 _ => {}
+            }
+            if let Some(voice) = &mut chat.voice
+                && voice.handle(&event, &mut chat.input)
+            {
+                chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
+                continue;
             }
             if screen.as_ref().is_some_and(|screen| screen.native_paste) {
                 let images = chat.mcp_input.is_none()
@@ -3743,6 +3802,17 @@ pub fn run(
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     chat.chat_selection = None;
                     match (key.code, key.modifiers) {
+                        (KeyCode::Char(' '), KeyModifiers::NONE)
+                            if chat.voice.as_ref().is_some_and(|v| v.ready())
+                                && !chat.input.is_shell()
+                                && chat.remote_input.is_none()
+                                && chat.memory_edit.is_none()
+                                && chat.freeform_answer.is_none() =>
+                        {
+                            if key.kind == KeyEventKind::Press {
+                                chat.voice.as_mut().unwrap().press();
+                            }
+                        }
                         (KeyCode::F(1), KeyModifiers::NONE) => {
                             chat.open_help(false);
                         }
@@ -4264,6 +4334,10 @@ pub fn run(
                 execute!(output, Print(terminal_paste::DISABLE))?;
             }
             if chat.open_config_editor(&mut output)? {
+                #[cfg(unix)]
+                if let Some(screen) = &mut screen {
+                    screen.voice_keys = false;
+                }
                 frame = None;
                 mouse_captured = None;
             }
@@ -4326,6 +4400,9 @@ pub fn run(
         }
     }
     chat.clear_slash_scroll();
+    if let Some(wave) = frame.as_ref().and_then(|f| f.wave.as_ref()) {
+        wave.clear(&mut output)?;
+    }
     chat.snow_sprites.clear(&mut output)?;
     chat.draft_images.clear(&mut output)?;
     chat.companion.clear(&mut output)?;
@@ -5917,6 +5994,7 @@ impl Chat {
                                 .push(("ⓘ ".into(), "nothing was cleared".into()));
                         }
                     }
+                    PickKind::Voice { .. } => self.set_voice(id == "on", true),
                     PickKind::Fast {
                         provider, model, ..
                     } => self.set_fast(id == "on", Some((provider, &model))),
@@ -9094,6 +9172,32 @@ impl Chat {
         self.history.push(("ⓘ ".into(), message));
     }
 
+    fn set_voice(&mut self, enabled: bool, save: bool) {
+        #[cfg(unix)]
+        if enabled
+            && self.voice.is_none()
+            && !terminal::supports_keyboard_enhancement().unwrap_or(false)
+        {
+            self.history.push((
+                "! ".into(),
+                "Voice needs a terminal with key release reporting, such as Kitty.".into(),
+            ));
+            return;
+        }
+        if save && let Err(error) = config::Config::save_voice(enabled) {
+            self.history.push((
+                "! ".into(),
+                format!("Could not save voice setting · {error}"),
+            ));
+            return;
+        }
+        if enabled {
+            self.voice.get_or_insert_with(crate::voice::Voice::new);
+        } else {
+            self.voice = None;
+        }
+    }
+
     fn open_fast(&mut self, args: &str) {
         let action = match args.trim().to_ascii_lowercase().as_str() {
             "off" | "disable" | "disabled" | "no" | "false" | "0" => {
@@ -9454,6 +9558,26 @@ impl Chat {
             owned = format!("{canonical} {args}");
             &owned
         };
+        if canonical == "/voice" {
+            match args.trim() {
+                "" => {
+                    let current = self.voice.is_some();
+                    self.picker = Some(Picker {
+                        kind: PickKind::Voice { current },
+                        title: "voice · hold Space to speak".into(),
+                        results: vec![("On".into(), "on".into()), ("Off".into(), "off".into())],
+                        selected: usize::from(!current),
+                        filter: String::new(),
+                    });
+                }
+                "on" => self.set_voice(true, true),
+                "off" => self.set_voice(false, true),
+                _ => self
+                    .history
+                    .push(("! ".into(), "Use /voice, /voice on or /voice off".into())),
+            }
+            return true;
+        }
         if canonical.eq_ignore_ascii_case("/snow") {
             // Consume locally before adding anything to history or sending a prompt.
             self.snow_mode
@@ -11106,6 +11230,11 @@ impl Chat {
 
         output.write_all(b"\x1b[?2026h")?;
         let result = (|| {
+            if let Some(wave) = old.and_then(|frame| frame.wave.as_ref())
+                && (repaint.is_none() || Some(wave) != frame.wave.as_ref())
+            {
+                wave.clear(output)?;
+            }
             if previews_changed {
                 self.draft_images.clear(output)?;
             }
@@ -11122,6 +11251,13 @@ impl Chat {
                 .paint(&frame.snowflakes, frame.snow_tint, output)?;
             if let Some(placement) = frame.companion.filter(|_| paint_companion) {
                 self.companion.paint(placement, output)?;
+            }
+            if let Some(wave) = &frame.wave
+                && repaint.is_none_or(|old| {
+                    old.wave != frame.wave || frame.row_changed(old, usize::from(wave.row))
+                })
+            {
+                wave.paint(output)?;
             }
             if paint_previews && !frame.previews.is_empty() {
                 self.draft_images.paint(&frame.previews, sixel, output)?;
@@ -11252,6 +11388,8 @@ impl Chat {
         let max_rows = usize::from(chrome_bottom - 4 - preview_rows).min(10);
         let mut placeholder = false;
         let mut aside_hint_start = None;
+        let preview = self.voice.as_ref().and_then(|v| v.preview(&self.input));
+        let display_input = preview.as_ref().unwrap_or(&self.input);
         let (input_rows, caret_row, caret_column) = if let Some(prompt) = &self.mcp_input {
             if prompt.input.is_empty() {
                 placeholder = true;
@@ -11296,13 +11434,17 @@ impl Chat {
             );
             rows.truncate(max_rows);
             (rows, 0, 0)
-        } else if self.input.is_empty() && self.picker.is_none() && !self.suggestion.is_empty() {
+        } else if display_input.is_empty()
+            && self.picker.is_none()
+            && !self.suggestion.is_empty()
+            && preview.is_none()
+        {
             placeholder = true;
             let mut rows = wrap_notice(&self.suggestion, input_width);
             rows.truncate(max_rows);
             (rows, 0, 0)
         } else {
-            let (mut rows, caret_row, caret_column) = self.input.visible(input_width, max_rows);
+            let (mut rows, caret_row, caret_column) = display_input.visible(input_width, max_rows);
             if self.input.is_command("/btw")
                 && let Some(row) = rows.first_mut().filter(|row| row.trim_end() == "/btw")
             {
@@ -11579,7 +11721,9 @@ impl Chat {
                     PickKind::Question(_) if id == "freeform" || label == "chat about this" => {
                         (head, 2, "type an answer instead".into())
                     }
-                    PickKind::Fast { current, .. } if (*current == (id == "on")) => {
+                    PickKind::Voice { current } | PickKind::Fast { current, .. }
+                        if (*current == (id == "on")) =>
+                    {
                         (head, 2, "current".into())
                     }
                     PickKind::Processes => (head, 2, crate::process_menu::hint(id).into()),
@@ -12382,16 +12526,14 @@ impl Chat {
         frame.composer_border = Some(composer);
         let mut selected_input = Vec::new();
         if self.mcp_input.is_none() && self.connection_prompt.is_none() {
-            let first = self.input.viewport_start(input_width, max_rows);
+            let first = display_input.viewport_start(input_width, max_rows);
             frame.composer_view = Some(ComposerView {
                 top: input_top,
                 rows: input_rows.len() as u16,
                 first,
                 width: input_width,
             });
-            selected_input = self
-                .input
-                .selected_bytes(input_width, first, input_rows.len());
+            selected_input = display_input.selected_bytes(input_width, first, input_rows.len());
         }
         let shell_lighting = self.shell_lighting();
         let shell_dim = shell_lighting == Some(true);
@@ -12403,6 +12545,29 @@ impl Chat {
         };
         let composer_rule_color = shell_color.unwrap_or(rule_color);
         frame.line_at(composer, 0, &rule, usize::from(width), composer_rule_color);
+        if let Some((label, levels)) = self.voice.as_ref().and_then(|voice| voice.status()) {
+            let display = self
+                .companion
+                .image_preview_cell()
+                .filter(|_| !self.accessible_icons)
+                .and_then(|cell| {
+                    let color = match composer_rule_color {
+                        Color::Reset => self.companion.foreground?,
+                        color => color,
+                    };
+                    let Color::Rgb { r, g, b } = color else {
+                        return None;
+                    };
+                    Some((cell, self.companion.is_sixel(), [r, g, b]))
+                });
+            frame.voice_badge(
+                composer,
+                usize::from(width),
+                label,
+                levels.as_ref().map_or(&[], |v| v.as_slice()),
+                display,
+            );
+        }
         for (index, row) in input_rows.iter().enumerate() {
             let prefix = if index == 0 { "❯ " } else { "  " };
             frame.line(
@@ -12419,6 +12584,19 @@ impl Chat {
                 .get(index)
                 .and_then(|range| range.as_ref())
                 .map(|range| range.start + prefix.len()..range.end + prefix.len());
+            if preview.is_some()
+                && let Some(range) = input.selection.take()
+            {
+                input.add_span(
+                    range,
+                    if plain {
+                        Color::DarkGrey
+                    } else {
+                        tui_theme::rgb(0x888888)
+                    },
+                    Attribute::Reset,
+                );
+            }
             input.marker = (index == 0).then_some(shell_color.unwrap_or(self.palette.accent));
             if shell_dim {
                 input.text_attribute = Attribute::Dim;
@@ -13582,6 +13760,7 @@ struct Frame {
     transcript_scrollbar: Option<Scrollbar>,
     secondary_scrollbar: Option<Scrollbar>,
     bottom_link: Option<BottomLink>,
+    wave: Option<crate::tui_wave::Wave>,
     feedback_badge: Option<BottomLink>,
     update_popup: Vec<BottomLink>,
     artifact_hit: Option<(u16, std::ops::Range<u16>, Option<String>)>,
@@ -13783,6 +13962,7 @@ impl Frame {
             transcript_scrollbar: None,
             secondary_scrollbar: None,
             bottom_link: None,
+            wave: None,
             feedback_badge: None,
             update_popup: Vec::new(),
             artifact_hit: None,
@@ -13802,6 +13982,47 @@ impl Frame {
 
     fn line(&mut self, row: u16, text: &str, width: usize, color: Color) {
         self.line_at(row, 1, text, width, color);
+    }
+
+    fn voice_badge(
+        &mut self,
+        border: u16,
+        width: usize,
+        label: &str,
+        levels: &[u8],
+        display: Option<((u16, u16), bool, [u8; 3])>,
+    ) {
+        let Some(row) = self.rows[usize::from(border)].as_mut() else {
+            return;
+        };
+        let (label, cells) = terminal_cells::clip(label, width.saturating_sub(4));
+        if label.is_empty() {
+            return;
+        }
+        row.text = "── ".into();
+        row.text.push_str(&label);
+        let mut remaining = width - cells - 4;
+        let count = remaining.saturating_sub(1).min(levels.len());
+        if count > 0 {
+            let tail = &levels[levels.len() - count..];
+            row.text.push(' ');
+            if let Some((cell, sixel, rgb)) = display {
+                self.wave = Some(crate::tui_wave::Wave {
+                    row: border,
+                    column: (cells + 4) as u16,
+                    levels: tail.to_vec(),
+                    cell,
+                    sixel,
+                    rgb,
+                });
+                row.text.push_str(&" ".repeat(count));
+            } else {
+                row.text.push_str(&crate::tui_wave::text(tail));
+            }
+            remaining -= count + 1;
+        }
+        row.text.push(' ');
+        row.text.push_str(&"─".repeat(remaining));
     }
 
     fn line_at(&mut self, row: u16, column: u16, text: &str, width: usize, color: Color) {
@@ -13958,7 +14179,12 @@ impl Frame {
                 .into_iter()
                 .flatten()
                 .any(|badge| badge.row == row);
-        self.sixel_snow.get(&index) != old.sixel_snow.get(&index)
+        self.wave != old.wave
+            && [&self.wave, &old.wave]
+                .into_iter()
+                .flatten()
+                .any(|w| w.sixel && w.row == row)
+            || self.sixel_snow.get(&index) != old.sixel_snow.get(&index)
             || self.rows.get(index) != old.rows.get(index)
             || self.dock_rows.get(index) != old.dock_rows.get(index)
             || overlay_changed
@@ -14930,6 +15156,59 @@ mod tests {
     }
 
     #[test]
+    fn voice_sixel_repaints_only_the_border_when_peaks_shrink_or_stop() {
+        let render = |levels: &[u8]| {
+            let color = crossterm::style::Color::Reset;
+            let mut frame = Frame::new(60, 10, color);
+            frame.line_at(6, 0, &"─".repeat(60), 60, color);
+            if !levels.is_empty() {
+                frame.voice_badge(
+                    6,
+                    60,
+                    "● Recording",
+                    levels,
+                    Some(((10, 20), true, [43, 87, 123])),
+                );
+            }
+            frame
+        };
+        let loud = render(&[255; 12]);
+        let quiet = render(&[0; 12]);
+        let stopped = render(&[]);
+        assert_eq!(loud.wave.as_ref().unwrap().column, 15);
+        for (old, new) in [(&loud, &quiet), (&quiet, &stopped)] {
+            let dirty: Vec<_> = (0..10).filter(|&i| new.row_changed(old, i)).collect();
+            assert_eq!(dirty, [6]);
+            let mut out = Vec::new();
+            new.paint(Some(old), &mut out).unwrap();
+            assert!(String::from_utf8(out).unwrap().contains("─"));
+        }
+    }
+
+    #[test]
+    fn voice_badge_stays_on_the_left_of_the_composer_border() {
+        for width in [10, 25, 80] {
+            let mut frame = Frame::new(width, 10, crossterm::style::Color::Reset);
+            let columns = usize::from(width);
+            frame.line_at(
+                6,
+                0,
+                &"─".repeat(columns),
+                columns,
+                crossterm::style::Color::Reset,
+            );
+            frame.voice_badge(6, columns, "● Recording", &[0, 128, 255], None);
+            let row = frame.rows[6].as_ref().unwrap();
+            assert_eq!(crate::terminal_cells::cells(&row.text), columns);
+            assert!(row.text.starts_with("── "));
+            if width >= 25 {
+                assert!(row.text.starts_with("── ● Recording ▁▅█ ─"));
+            }
+            assert!(row.spans.is_empty());
+        }
+    }
+
+    #[test]
     fn pins_artifact_label_to_the_right_edge_in_terminal_cells() {
         for columns in [22, 80, 140] {
             let (line, start) = super::artifact_status_line(
@@ -15385,6 +15664,8 @@ mod tests {
             "/mcp",
             "/mcps ",
             "/recap off",
+            "/voice",
+            "/voice off",
             "/notifications",
             "/notification test",
             "/theme dracula",
