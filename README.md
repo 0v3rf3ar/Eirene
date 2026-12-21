@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="img/eirene.png" alt="eirene" width="160">
+  <img src="img/eirene.svg" alt="eirene" width="160">
 </p>
 
 <h1 align="center">Eirene</h1>
