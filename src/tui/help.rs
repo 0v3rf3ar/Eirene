@@ -17,7 +17,7 @@ const SHORTCUTS: &[(&str, &str, &str)] = &[
     (
         "Ctrl + K",
         "Show keybindings",
-        "Open this section directly from chat. Search by key or action, then press Enter for details. The /keybindings command opens the same view.",
+        "Open this section directly from chat. Search by key or action, then press Enter for details. In /help, press Tab to switch sections.",
     ),
     (
         "F2",
@@ -469,7 +469,7 @@ impl Browser {
             let footer = if length > room {
                 "Esc  Back    ↑ ↓  Scroll    PgUp PgDn  Page"
             } else {
-                "Esc  Back to commands"
+                "Esc  Back to list"
             };
             (
                 format!("Help   ›   {}", topic.name),
@@ -499,11 +499,6 @@ impl Browser {
                 .selected
                 .saturating_sub(room / 2)
                 .min(length.saturating_sub(room));
-            let first = if self.query.is_empty() && topics[self.selected].group == KEYS {
-                first.max(self.topics.len() - SHORTCUTS.len() - HINTS.len())
-            } else {
-                first
-            };
             let label = if self.query.is_empty() {
                 topics.get(self.selected).map_or("", |t| t.group).to_owned()
             } else {
@@ -710,10 +705,6 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "Toggle desktop notifications or choose a setting explicitly. Send a test notification to verify that your desktop can display it.",
             "/notification test\n/notification on\n/notification off",
         ),
-        "/keybindings" => (
-            "Press Ctrl + K to browse shortcuts directly. In the help list, Tab jumps between commands, keybindings and tips. Search by key or action and press Enter for details.",
-            "/keybindings",
-        ),
         "/config" => (
             "Open the configuration file in your editor. Save your changes before returning to Eirene. Use /doctor to check the configuration.",
             "/config",
@@ -735,8 +726,8 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/pwd",
         ),
         "/help" => (
-            "Press F1 to browse commands. Type a name, alias or keyword to filter. Use ↑ and ↓ to select, Enter to read details and Esc to go back. In chat, type / and press Tab to complete a command.",
-            "/help\n/keybindings",
+            "Press F1 to open Help. Use Tab or Shift + Tab to switch between commands, keybindings and tips. Ctrl + K opens keybindings directly from chat. Type a name, alias or keyword to filter. Use ↑ and ↓ to select, Enter to read details and Esc to go back. In chat, type / and press Tab to complete a command.",
+            "/help",
         ),
         #[cfg(unix)]
         "/bg" => (
@@ -864,6 +855,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn scrolling_across_keybindings_moves_one_row_at_a_time() {
+        let mut browser = Browser::new(true, true);
+        let offset = |browser: &Browser| {
+            browser
+                .overlay(80, 24, Palette::named("dracula"), None)
+                .scrollbar
+                .unwrap()
+                .offset
+        };
+        browser.next_section(false);
+        let first = offset(&browser);
+        browser.key(KeyCode::Up, 80, 24);
+        assert_eq!(offset(&browser), first - 1);
+        browser.key(KeyCode::Down, 80, 24);
+        assert_eq!(offset(&browser), first);
+        browser.key(KeyCode::Down, 80, 24);
+        assert_eq!(offset(&browser), first + 1);
     }
 
     #[test]

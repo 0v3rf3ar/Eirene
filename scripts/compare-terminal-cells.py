@@ -331,9 +331,12 @@ def capture(command, root, workspace, rows, cols, theme, scenario, chat_fixture,
             collect(fd, (b"cancelled",), stream)
             frames["cancel-key"] = [(cols, bytes(stream))]
             return frames
-        if scenario in ("keys", "usage", "usage-reopened", "connect"):
+        if scenario == "keys":
+            os.write(fd, b"\x0b")
+            collect(fd, (b"Keybindings",), stream)
+            return {"open": [(cols, bytes(stream))]}
+        if scenario in ("usage", "usage-reopened", "connect"):
             command, marker = {
-                "keys": (b"/keybindings", b"Keybindings"),
                 "usage": (b"/usage", b"Usage"),
                 "usage-reopened": (b"/usage", b"Turns"),
                 "connect": (b"/connect", b"provider"),

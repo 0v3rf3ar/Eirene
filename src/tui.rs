@@ -757,15 +757,7 @@ impl ConnectionPrompt {
 const DIFF_DOCK_MIN_WIDTH: u16 = 100;
 
 const REMOTE_COMMANDS: &[&str] = &[
-    "/btw",
-    "/compact",
-    "/diff",
-    "/goal",
-    "/help",
-    "/keybindings",
-    "/plan",
-    "/pwd",
-    "/usage",
+    "/btw", "/compact", "/diff", "/goal", "/help", "/plan", "/pwd", "/usage",
 ];
 
 /// Aliases behave exactly like their canonical command. They are kept out of
@@ -885,7 +877,6 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/undo", "restore files changed by the last recorded turn"),
             ("/companion", "toggle the companion"),
             ("/notification", "desktop notifications on/off"),
-            ("/keybindings", "show keyboard shortcuts"),
             ("/config", "open the config file"),
             ("/rc", "pair a phone with this session"),
         ],
@@ -895,7 +886,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("/doctor", "check runtime health [--json] [--live-mcp]"),
             ("/pwd", "show the working directory"),
-            ("/help", "this menu"),
+            ("/help", "browse commands, keybindings and tips"),
             #[cfg(unix)]
             (
                 "/bg",
@@ -9690,7 +9681,6 @@ impl Chat {
             "/config" => self.edit_config = true,
             "/radio" => self.picker = Some(radio::picker()),
             "/help" => self.open_help(false),
-            "/keybindings" => self.open_help(true),
             "/pwd" => self
                 .history
                 .push(("ⓘ ".into(), self.workspace.display().to_string())),
