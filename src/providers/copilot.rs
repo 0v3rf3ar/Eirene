@@ -1,7 +1,7 @@
 //! GitHub Copilot provider built on the Microsoft Copilot SDK.
 //!
 //! The SDK hosts the Copilot runtime inside this process (the runtime ships
-//! with the `copilot-sdk` crate), so no GitHub Copilot CLI installation is
+//! inside the eirene executable), so no GitHub Copilot CLI installation is
 //! required. Sign-in uses the runtime's GitHub OAuth device flow: eirene
 //! shows the verification URL and user code, opens the browser, and polls
 //! until the account is saved in the runtime's credential store.
@@ -79,6 +79,8 @@ fn reset_client() {
     }
 }
 
+mod runtime;
+
 fn start_client() -> io::Result<copilot_sdk::Client> {
     // The runtime inherits this process environment. Scrub ambient GitHub
     // credentials so eirene only ever uses the account the user selected in
@@ -106,6 +108,12 @@ fn start_client() -> io::Result<copilot_sdk::Client> {
         unsafe { std::env::remove_var(name) };
     }
     let options = copilot_sdk::ClientOptions::new(copilot_sdk::ClientMode::CodingAgent)
+        .with_runtime(copilot_sdk::RuntimeConnection::for_in_process(
+            copilot_sdk::InProcessRuntimeOptions {
+                runtime_library_path: Some(runtime::library()?),
+                ..Default::default()
+            },
+        ))
         .with_observability(|group| group.with_disable_client_telemetry(true));
     host()
         .block_on(copilot_sdk::Client::start(options))

@@ -85,7 +85,7 @@ jobs:
           docker run --rm -v "$GITHUB_WORKSPACE:/project" -w /project \
             -e TARGET="${{ matrix.target }}" -e OPENSSL_STATIC=0 -e OPENSSL_NO_VENDOR=1 \
             -e RUSTFLAGS="-C target-feature=-crt-static" alpine:3.25 sh -ec '
-              apk add --no-cache cargo build-base pkgconf openssl-dev ca-certificates
+              apk add --no-cache curl cargo build-base pkgconf openssl-dev ca-certificates
               test "$(uname -m)" = "${TARGET%%-*}"
               cargo build --locked --release --target-dir "target/$TARGET"
               cargo test --locked --release --target-dir "target/$TARGET" --bin eirene \

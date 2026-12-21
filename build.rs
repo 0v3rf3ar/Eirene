@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
+    bundle_copilot().expect("could not bundle Copilot runtime");
     embed_skills().expect("could not bundle eirene skills");
     println!("cargo:rerun-if-changed=assets/icons/windows.rc");
     println!("cargo:rerun-if-changed=assets/icons/eirene.ico");
@@ -100,4 +101,119 @@ fn embed_skills() -> io::Result<()> {
         )?;
     }
     writeln!(output, "]")
+}
+
+fn bundle_copilot() -> io::Result<()> {
+    use ring::digest::{SHA256, digest};
+    use std::fs;
+    use std::io::Read;
+    println!("cargo:rerun-if-env-changed=EIRENE_COPILOT_ARCHIVE");
+    println!("cargo:rerun-if-changed=assets/copilot-runtime.txt");
+    let os = match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
+        "macos" => "darwin",
+        "windows" => "win32",
+        "linux" if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") => "linuxmusl",
+        "linux" => "linux",
+        other => panic!("unsupported Copilot OS {other}"),
+    };
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => panic!("unsupported Copilot architecture {other}"),
+    };
+    let platform = format!("{os}-{arch}");
+    let lookup = |key: &str| {
+        include_str!("assets/copilot-runtime.txt")
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(k, _)| *k == key)
+            .unwrap()
+            .1
+    };
+    let version = lookup("version");
+    let expected = lookup(&format!("copilot-{platform}"));
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let filename = format!("github-copilot-{version}-{platform}.tgz");
+    let path = if let Some(path) = env::var_os("EIRENE_COPILOT_ARCHIVE") {
+        let path = PathBuf::from(path);
+        println!("cargo:rerun-if-changed={}", path.display());
+        path
+    } else {
+        let path = out.join(&filename);
+        if !path.exists() {
+            let tmp = path.with_extension("part");
+            let url = format!(
+                "https://github.com/github/copilot-cli/releases/download/v{version}/{filename}"
+            );
+            let status = Command::new("curl")
+                .args(["-fsSL", "--retry", "3", "-o"])
+                .arg(&tmp)
+                .arg(url)
+                .status()?;
+            assert!(status.success(), "failed to download {filename}");
+            fs::rename(tmp, &path)?;
+        }
+        path
+    };
+    let bytes = fs::read(&path)?;
+    let hash = |data: &[u8]| {
+        digest(&SHA256, data)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    assert_eq!(
+        hash(&bytes),
+        expected,
+        "invalid Copilot archive {}",
+        path.display()
+    );
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice()));
+    let mut manifest = String::from("&[\n");
+    let mut found = false;
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if !entry.header().entry_type().is_file()
+            || path.components().count() != 4
+            || !path.starts_with("package/prebuilds")
+        {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let name = if name == "runtime.node" {
+            assert!(!found);
+            found = true;
+            match os {
+                "win32" => "copilot_runtime.dll",
+                "darwin" => "libcopilot_runtime.dylib",
+                _ => "libcopilot_runtime.so",
+            }
+        } else if name.ends_with(".dll") || name.ends_with(".dylib") || name.ends_with(".txt") {
+            name
+        } else {
+            continue;
+        };
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        let sha = hash(&data);
+        let level = if env::var("PROFILE").unwrap() == "release" {
+            19
+        } else {
+            3
+        };
+        let blob = format!("{sha}-{level}.zst");
+        let dest = out.join(&blob);
+        if !dest.exists() {
+            let tmp = dest.with_extension("part");
+            zstd::stream::copy_encode(data.as_slice(), fs::File::create(&tmp)?, level)?;
+            fs::rename(tmp, dest)?;
+        }
+        manifest.push_str(&format!("({name:?}, {sha:?}, include_bytes!({blob:?})),\n"));
+    }
+    assert!(found, "missing runtime.node");
+    manifest.push(']');
+    println!("cargo:rustc-env=EIRENE_RUNTIME_ID={version}-{platform}-{expected}");
+    fs::write(out.join("copilot.rs"), manifest)
 }

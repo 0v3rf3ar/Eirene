@@ -18,11 +18,9 @@ flate2 = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 zstd = { version = "0.13", default-features = false }
 
-# GitHub Copilot provider: the SDK hosts the Copilot runtime in-process, so
-# no GitHub Copilot CLI installation is required. Its build script downloads
-# and caches the platform runtime archive once per toolchain/target. The SDK
-# requires shared OpenSSL 3 and a dynamic C runtime on Linux, including musl.
-copilot-sdk = "2.0"
+# Eirene embeds the pinned native runtime itself (see build.rs).
+copilot-sdk = { version = "=2.0.14", default-features = false, features = ["local-runtime"] }
+tempfile = "3"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }
 
@@ -44,3 +42,14 @@ crossterm = { version = "0.29", default-features = false, features = ["events", 
 openssl = { version = "0.10.82", features = ["vendored"] }
 
 windows-sys = { version = "0.61", features = ["Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+ring = "0.17"
+zstd = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+strip = "symbols"

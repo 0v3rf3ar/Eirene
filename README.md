@@ -63,6 +63,18 @@ MCP. Enable network access only for servers that need it.
 On Windows, `/ps` manages running commands. Detached sessions (`/bg`) and
 scheduled routines (`/schedule` and `/routines`) are Unix-only.
 
+## Bundled Copilot runtime
+
+Linux, Windows and macOS builds include the native Copilot library. On first
+Copilot use, Eirene extracts it under `copilot-runtime` in its data directory
+and verifies the files before loading them. No CLI installation or runtime
+download is needed. You can remove this cache while Eirene is closed.
+
+Source builds require `curl` to fetch the target archive. For offline builds,
+set `EIRENE_COPILOT_ARCHIVE` to the local `github-copilot-<version>-<platform>.tgz`.
+The build checks its SHA-256 against `assets/copilot-runtime.txt`, which must
+be updated with the SDK's `cli-version-in-process.txt` when upgrading.
+
 ## Usage
 
 ```sh
