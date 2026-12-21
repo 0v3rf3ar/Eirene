@@ -50,7 +50,6 @@ mod tui;
 mod tui_companion;
 mod tui_effects;
 mod tui_image_preview;
-mod tui_rain;
 mod tui_snow;
 mod tui_theme;
 mod turn;

@@ -1,11 +1,7 @@
 //! ChatGPT account selection, browser sign-in and local credential storage.
 
 use super::CHATGPT_RESOURCE as RESOURCE;
-#[cfg(unix)]
-use crate::routines::scheduler;
 use crate::{cancellation::Cancellation, storage};
-#[cfg(unix)]
-use base64::engine::general_purpose::STANDARD;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::{
@@ -251,7 +247,9 @@ pub fn login(
     let jwt = tokens["id_token"]
         .as_str()
         .ok_or_else(|| io::Error::other("ChatGPT returned no identity token"))?;
-    let claims = verify(jwt, client, &nonce, parent)?;
+    let claims = verify(jwt, client, &nonce, || {
+        http_json("/.well-known/jwks.json", None)
+    })?;
     if previous
         .as_ref()
         .is_some_and(|record| claims["sub"] != record["subject"])
@@ -495,7 +493,12 @@ fn http_request(endpoint: &str, form: Option<&str>, revocation: bool) -> io::Res
     Ok(output.stdout)
 }
 
-fn verify(jwt: &str, client: &str, nonce: &str, dir: &Path) -> io::Result<Value> {
+fn verify(
+    jwt: &str,
+    client: &str,
+    nonce: &str,
+    fetch_keys: impl FnOnce() -> io::Result<Value>,
+) -> io::Result<Value> {
     let failure = || io::Error::other("ChatGPT identity token could not be verified");
     let (message, signature) = jwt.rsplit_once('.').ok_or_else(failure)?;
     let (header, claims) = message.split_once('.').ok_or_else(failure)?;
@@ -504,7 +507,7 @@ fn verify(jwt: &str, client: &str, nonce: &str, dir: &Path) -> io::Result<Value>
     if header["alg"] != "RS256" || !header["kid"].is_string() {
         return Err(failure());
     }
-    let keys = http_json("/.well-known/jwks.json", None)?;
+    let keys = fetch_keys()?;
     let key = keys["keys"]
         .as_array()
         .into_iter()
@@ -523,7 +526,6 @@ fn verify(jwt: &str, client: &str, nonce: &str, dir: &Path) -> io::Result<Value>
         &integer("e")?,
         message.as_bytes(),
         &decode(signature)?,
-        dir,
     )
     .map_err(|_| failure())?;
     let claims: Value = serde_json::from_slice(&decode(claims)?)?;
@@ -548,74 +550,29 @@ fn verify(jwt: &str, client: &str, nonce: &str, dir: &Path) -> io::Result<Value>
 }
 
 #[cfg(unix)]
-fn verify_rsa(
-    modulus: &[u8],
-    exponent: &[u8],
-    message: &[u8],
-    signature: &[u8],
-    dir: &Path,
-) -> io::Result<()> {
-    let integer = |bytes: &[u8]| {
-        let mut bytes = bytes.to_vec();
-        if bytes[0] & 0x80 != 0 {
-            bytes.insert(0, 0);
-        }
-        der(2, &bytes)
+fn verify_rsa(modulus: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> io::Result<()> {
+    use openssl::{
+        bn::BigNum,
+        hash::MessageDigest,
+        pkey::PKey,
+        rsa::{Padding, Rsa},
+        sign::Verifier,
     };
-    let rsa = der(0x30, &[integer(modulus), integer(exponent)].concat());
-    let algorithm = [
-        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-    ];
-    let bits = der(3, &[&[0u8][..], &rsa].concat());
-    let public = format!(
-        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
-        STANDARD
-            .encode(der(0x30, &[&algorithm[..], &bits].concat()))
-            .as_bytes()
-            .chunks(64)
-            .map(|chunk| std::str::from_utf8(chunk).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-    let scratch = dir.join(format!(".verify-{}", uuid::Uuid::new_v4()));
-    use std::os::unix::fs::DirBuilderExt;
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
-    let verified = (|| {
-        for (name, bytes) in [
-            ("key", public.as_bytes()),
-            ("message", message),
-            ("sig", signature),
-        ] {
-            storage::private_file()
-                .create_new(true)
-                .open(scratch.join(name))?
-                .write_all(bytes)?;
-        }
-        scheduler::checked(
-            Command::new("openssl").current_dir(&scratch).args([
-                "dgst",
-                "-sha256",
-                "-verify",
-                "key",
-                "-signature",
-                "sig",
-                "message",
-            ]),
-            Duration::from_secs(5),
-        )
-    })();
-    let _ = fs::remove_dir_all(&scratch);
-    verified.map(|_| ())
+
+    let rsa =
+        Rsa::from_public_components(BigNum::from_slice(modulus)?, BigNum::from_slice(exponent)?)?;
+    let key = PKey::from_rsa(rsa)?;
+    let mut verifier = Verifier::new(MessageDigest::sha256(), &key)?;
+    verifier.set_rsa_padding(Padding::PKCS1)?;
+    verifier.update(message)?;
+    if !verifier.verify(signature)? {
+        return Err(io::Error::other("Invalid RS256 signature"));
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
-fn verify_rsa(
-    modulus: &[u8],
-    exponent: &[u8],
-    message: &[u8],
-    signature: &[u8],
-    _dir: &Path,
-) -> io::Result<()> {
+fn verify_rsa(modulus: &[u8], exponent: &[u8], message: &[u8], signature: &[u8]) -> io::Result<()> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Security::Cryptography::{
         BCRYPT_PAD_PKCS1, BCRYPT_PKCS1_PADDING_INFO, BCRYPT_RSA_ALGORITHM, BCRYPT_RSAPUBLIC_BLOB,
@@ -682,21 +639,6 @@ fn verify_rsa(
     result
 }
 
-#[cfg(unix)]
-fn der(tag: u8, data: &[u8]) -> Vec<u8> {
-    let mut out = vec![tag];
-    if data.len() < 128 {
-        out.push(data.len() as u8);
-    } else {
-        let length = data.len().to_be_bytes();
-        let start = length.iter().position(|byte| *byte != 0).unwrap();
-        out.push(0x80 | (length.len() - start) as u8);
-        out.extend_from_slice(&length[start..]);
-    }
-    out.extend_from_slice(data);
-    out
-}
-
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -706,9 +648,7 @@ fn now() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    use super::der;
-    use super::query;
+    use super::*;
 
     #[test]
     fn binds_callback_to_the_expected_state() {
@@ -723,10 +663,28 @@ mod tests {
         assert!(query("/other?state=expected", "expected").is_none());
     }
 
-    #[cfg(unix)]
     #[test]
-    fn encodes_short_and_long_der_lengths() {
-        assert_eq!(der(2, b"abc"), [2, 3, b'a', b'b', b'c']);
-        assert_eq!(&der(0x30, &[0; 256])[..4], &[0x30, 0x82, 1, 0]);
+    fn verifies_signed_identity_and_rejects_modified_tokens() {
+        use openssl::{hash::MessageDigest, pkey::PKey, rsa::Rsa, sign::Signer};
+
+        let rsa = Rsa::generate(2048).unwrap();
+        let keys = json!({"keys": [{"kid":"test", "kty":"RSA",
+            "n":URL_SAFE_NO_PAD.encode(rsa.n().to_vec()),
+            "e":URL_SAFE_NO_PAD.encode(rsa.e().to_vec())}]});
+        let key = PKey::from_rsa(rsa).unwrap();
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"RS256","kid":"test"}"#);
+        let claims = json!({"iss":ISSUER,"aud":"client","nonce":"expected",
+            "sub":"account","iat":now(),"exp":now()+300});
+        let message = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+        signer.update(message.as_bytes()).unwrap();
+        let mut signature = signer.sign_to_vec().unwrap();
+        let token = format!("{message}.{}", URL_SAFE_NO_PAD.encode(&signature));
+        let check = |jwt: &str, nonce: &str| verify(jwt, "client", nonce, || Ok(keys.clone()));
+        assert_eq!(check(&token, "expected").unwrap(), claims);
+        assert!(check(&token, "wrong").is_err());
+        signature[0] ^= 1;
+        let modified = format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature));
+        assert!(check(&modified, "expected").is_err());
     }
 }

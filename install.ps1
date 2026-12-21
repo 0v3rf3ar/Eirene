@@ -104,7 +104,7 @@ if ($onWindows) {
     }
     $systemLabel = "Windows $middleDot $cpu"
     $binaryName = 'eirene.exe'
-    $extension = 'zip'
+    $extension = if ($InstallDir -or $NoPathUpdate -or $env:EIRENE_NO_PATH -eq '1') { 'zip' } else { 'msi' }
     if (-not $InstallDir) {
         $localPrograms = [Environment]::GetFolderPath('LocalApplicationData')
         if (-not $localPrograms) { throw 'Could not locate Local AppData. Set EIRENE_INSTALL_DIR to a writable directory.' }
@@ -306,15 +306,27 @@ function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgre
         $Version = (Get-Content -Raw -LiteralPath $metadata | ConvertFrom-Json).tag_name
     }
     if ($Version -cnotmatch '^v[0-9][A-Za-z0-9._+-]*$') { throw "Invalid release tag: $Version" }
-    $asset = "eirene-$target-$($Version.Substring(1)).$extension"
     $base = "https://github.com/$repo/releases/download/$Version"
-    $archive = Join-Path $temporary $asset
     $checksums = Join-Path $temporary 'SHA256SUMS'
     Write-Done "eirene $Version"
     $phase = 'downloading the release and checksums'
+    Get-ReleaseFile "$base/SHA256SUMS" $checksums
+    $stem = "eirene-$target-$($Version.Substring(1))"
+    if ($onWindows) {
+        $defaultDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\eirene'
+        $managed = (Get-ItemProperty 'HKCU:\Software\Eirene' -Name ProductCode -ErrorAction SilentlyContinue).ProductCode
+        if ($managed -and [IO.Path]::GetFullPath($InstallDir).TrimEnd('\') -eq $defaultDir) {
+            # Never overwrite an MSI-owned executable with a portable ZIP.
+            $extension = 'msi'
+        } elseif ($extension -eq 'msi' -and !(Select-String -LiteralPath $checksums -SimpleMatch "  $stem.msi" -Quiet)) {
+            Write-Note 'This release predates Windows Installer support. Using the portable archive.'
+            $extension = 'zip'
+        }
+    }
+    $asset = "$stem.$extension"
+    $archive = Join-Path $temporary $asset
     Get-ReleaseFile "$base/$asset" $archive -ShowProgress
     Start-Line 'Verifying'
-    Get-ReleaseFile "$base/SHA256SUMS" $checksums
     $phase = 'verifying the downloaded archive'
     $pattern = '^([0-9a-fA-F]{64})  ' + [regex]::Escape($asset) + '$'
     $hashes = @(foreach ($line in (Get-Content -LiteralPath $checksums)) {
@@ -323,6 +335,25 @@ function Get-ReleaseFile([string]$Uri, [string]$Destination, [switch]$ShowProgre
     if ($hashes.Count -ne 1) { throw "Missing or invalid checksum for $asset" }
     if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $hashes[0]) {
         throw 'Checksum mismatch; existing installation was not changed.'
+    }
+    if ($extension -eq 'msi') {
+        Write-Done 'SHA-256 verified'
+        $phase = 'waiting for Eirene to close'
+        $destination = Join-Path $InstallDir $binaryName
+        $running = @(Get-Process -Name eirene -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $destination })
+        if ($running.Count) {
+            Write-Note 'Save your work and exit Eirene in every terminal to continue.'
+            $running | Wait-Process -Timeout 1800 -ErrorAction SilentlyContinue
+            if ($running | Where-Object { !$_.HasExited }) { throw 'Eirene is still running.' }
+        }
+        $phase = 'running Windows Installer'
+        $log = Join-Path $env:TEMP ('eirene-setup-' + [guid]::NewGuid() + '.log')
+        $setup = Start-Process "$env:SystemRoot\System32\msiexec.exe" -ArgumentList "/i `"$archive`" /norestart /L*v `"$log`"" -PassThru -Wait
+        if ($setup.ExitCode -eq 1602) { Write-Note 'Setup cancelled.'; return }
+        if ($setup.ExitCode -eq 3010) { Write-Note 'Restart Windows to finish setup.'; return }
+        if ($setup.ExitCode -ne 0) { throw "Windows Installer returned $($setup.ExitCode). See $log" }
+        Write-Done 'Setup completed. Open a new terminal to run eirene.'
+        return
     }
     if (-not $onWindows -and $osName -eq 'Linux' -and
         (Select-String -LiteralPath $checksums -Pattern '^[0-9a-fA-F]{64}  install\.sh$' -Quiet)) {

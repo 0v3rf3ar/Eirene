@@ -593,35 +593,14 @@ fn serve(
 }
 
 pub fn pairing_qr(link: &str) -> io::Result<Vec<String>> {
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("qrencode")
-        .args(["-t", "ASCII", "-m", "2", "-o", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| io::Error::other("Install qrencode to scan, or choose Copy link."))?;
-    let written = child.stdin.take().unwrap().write_all(link.as_bytes());
-    let output = child.wait_with_output()?;
-    written?;
-    let data = String::from_utf8_lossy(&output.stdout);
-    let rows: Vec<_> = data.lines().map(str::as_bytes).collect();
-    let size = rows.len();
-    // qrencode's ASCII format uses two identical characters per module.
-    if !output.status.success()
-        || size == 0
-        || rows.iter().any(|row| {
-            row.len() != size * 2
-                || !row
-                    .chunks_exact(2)
-                    .all(|pair| pair == b"##" || pair == b"  ")
-        })
-    {
-        return Err(io::Error::other(
-            "Could not create QR code. Choose Copy link.",
-        ));
-    }
-    let dark = |x: usize, y: usize| x < size && y < size && rows[y][2 * x] == b'#';
+    use qrcodegen::{QrCode, QrCodeEcc};
+
+    let qr = QrCode::encode_text(link, QrCodeEcc::Low)
+        .map_err(|_| io::Error::other("Could not create QR code. Choose Copy link."))?;
+    // get_module returns white outside the symbol, including partial Braille cells.
+    const MARGIN: i32 = 2;
+    let size = qr.size() + 2 * MARGIN;
+    let dark = |x, y| qr.get_module(x - MARGIN, y - MARGIN);
     let mut lines = Vec::new();
     for y in (0..size).step_by(4) {
         let mut line = String::new();
@@ -630,7 +609,7 @@ pub fn pairing_qr(link: &str) -> io::Result<Vec<String>> {
             let mut bits = 0;
             for (dy, pair) in [[0, 3], [1, 4], [2, 5], [6, 7]].iter().enumerate() {
                 for (dx, bit) in pair.iter().enumerate() {
-                    if dark(x + dx, y + dy) {
+                    if dark(x + dx as i32, y + dy as i32) {
                         bits |= 1u32 << bit;
                     }
                 }
@@ -667,13 +646,12 @@ fn remote_snapshot_compression_round_trips() {
 }
 
 #[test]
-#[ignore = "requires qrencode"]
 fn remote_control_qr_sizes() {
     let link = "https://192.168.1.100:8443/0123456789abcdef0123456789abcdef/";
     let lines = pairing_qr(link).unwrap();
-    assert_eq!(lines.len(), 9);
+    assert_eq!(lines.len(), 10);
     assert!(lines.iter().all(|line| {
-        line.chars().count() == 17
+        line.chars().count() == 19
             && line
                 .chars()
                 .all(|ch| (0x2800..=0x28ff).contains(&(ch as u32)))

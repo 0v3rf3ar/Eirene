@@ -64,6 +64,7 @@ def checksum(path: Path) -> str:
 
 def manifest(output: Path, version: str) -> Path:
     assets = [output / asset_name(target, version) for target in TARGETS]
+    assets.extend(sorted(output.glob(f"eirene-Windows-*-{version}.msi")))
     assets.extend([output / "install.sh", output / "install.ps1"])
     for asset in assets:
         if not asset.is_file() or not asset.stat().st_size:

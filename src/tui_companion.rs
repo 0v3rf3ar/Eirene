@@ -441,6 +441,58 @@ pub struct SnowDisplay {
 
 type GraphicsProbe = (Option<Protocol>, (u16, u16), Option<SnowDisplay>);
 
+#[cfg(windows)]
+fn read_console_reply(reply: &mut Vec<u8>, deadline: Instant) -> bool {
+    use windows_sys::Win32::{
+        Foundation::WAIT_OBJECT_0,
+        System::{
+            Console::{GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_INPUT_HANDLE},
+            Threading::WaitForSingleObject,
+        },
+    };
+
+    // Terminal replies are characters, not physical keystrokes. In particular
+    // ESC can arrive without VK_ESCAPE and be dropped by key translation.
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    let timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u32;
+    if unsafe { WaitForSingleObject(input, timeout) } != WAIT_OBJECT_0 {
+        return false;
+    }
+    let mut records = [INPUT_RECORD::default(); 128];
+    let mut count = 0;
+    // The startup probe is the only reader until the event loop starts.
+    if unsafe {
+        ReadConsoleInputW(
+            input,
+            records.as_mut_ptr(),
+            records.len() as u32,
+            &mut count,
+        )
+    } == 0
+    {
+        return false;
+    }
+    for record in &records[..count as usize] {
+        if u32::from(record.EventType) == KEY_EVENT {
+            // EventType identifies the active union member. The W API supplies UTF-16.
+            let key = unsafe { record.Event.KeyEvent };
+            let ch = unsafe { key.uChar.UnicodeChar };
+            if key.bKeyDown != 0 && (1..=127).contains(&ch) {
+                let repeats = usize::from(key.wRepeatCount.max(1)).min(4096 - reply.len());
+                reply.extend(std::iter::repeat_n(ch as u8, repeats));
+            }
+        }
+    }
+    true
+}
+
+static DA: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\x1b\[\?([0-9;]*)c").unwrap());
+static CELL: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"\x1b\[6;(\d+);(\d+)t").unwrap());
+
 fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe> {
     if accessible
         || std::env::var_os("NO_COLOR").is_some()
@@ -461,29 +513,13 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
     output.write_all(b"\x1b[c")?;
     output.flush()?;
 
-    static DA: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\x1b\[\?([0-9;]*)c").unwrap());
-    static CELL: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"\x1b\[6;(\d+);(\d+)t").unwrap());
     let deadline = Instant::now() + Duration::from_millis(250);
     let mut reply = Vec::new();
 
     while Instant::now() < deadline && reply.len() < 4096 {
         #[cfg(windows)]
-        {
-            use crossterm::event::{self, Event, KeyCode, KeyEventKind};
-            if !event::poll(deadline.saturating_duration_since(Instant::now()))? {
-                break;
-            }
-            if let Event::Key(key) = event::read()?
-                && key.kind != KeyEventKind::Release
-            {
-                match key.code {
-                    KeyCode::Esc => reply.push(27),
-                    KeyCode::Char(ch) if ch.is_ascii() => reply.push(ch as u8),
-                    _ => {}
-                }
-            }
+        if !read_console_reply(&mut reply, deadline) {
+            break;
         }
         #[cfg(unix)]
         {
@@ -515,15 +551,26 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
             }
             reply.extend_from_slice(&bytes[..count]);
         }
-        if DA.is_match(&String::from_utf8_lossy(&reply)) {
+        let response = String::from_utf8_lossy(&reply);
+        // ConPTY can return device attributes before the cell-size response.
+        if DA.is_match(&response)
+            && (!cfg!(windows) || measured.is_some() || CELL.is_match(&response))
+        {
             break;
         }
     }
-    let reply = String::from_utf8_lossy(&reply);
+    Ok(graphics_reply(
+        &String::from_utf8_lossy(&reply),
+        measured,
+        direct,
+    ))
+}
+
+fn graphics_reply(reply: &str, measured: Option<(u16, u16)>, direct: bool) -> GraphicsProbe {
     let kitty = reply.contains("\x1b_Gi=4549;OK\x1b\\");
     let protocol = if DA
-        .captures(&reply)
-        .is_some_and(|da| da[1].split(';').any(|code| code == "4"))
+        .captures_iter(reply)
+        .any(|da| da[1].split(';').any(|code| code == "4"))
     {
         Some(Protocol::Sixel)
     } else if kitty {
@@ -532,7 +579,7 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
         None
     };
     let reported = CELL
-        .captures(&reply)
+        .captures(reply)
         .and_then(|size| Some((size[2].parse().ok()?, size[1].parse().ok()?)));
     let env_cell = || {
         Some((
@@ -548,13 +595,27 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
         actual_cell.map(|cell| SnowDisplay {
             sixel: !kitty,
             cell,
-            background: default_color(&reply, "11"),
+            background: default_color(reply, "11"),
         })
     } else {
         None
     };
     let cell = actual_cell.unwrap_or((10, 20));
-    Ok((protocol, cell, snow_display))
+    (protocol, cell, snow_display)
+}
+
+#[test]
+fn windows_terminal_graphics_reply() {
+    let (protocol, cell, snow) = graphics_reply("\x1b[6;21;10t\x1b[?61;4;6;22c", None, true);
+    assert!(matches!(protocol, Some(Protocol::Sixel)));
+    assert_eq!(cell, (10, 21));
+    let display = snow.unwrap();
+    assert!(display.sixel);
+    assert_eq!(display.cell, cell);
+    let (_, _, delayed) = graphics_reply("\x1b[?61;4;6c\x1b[6;18;9t", None, true);
+    assert_eq!(delayed.unwrap().cell, (9, 18));
+    let (protocol, _, snow) = graphics_reply("\x1b[6;21;10t\x1b[?61;24c", None, true);
+    assert!(protocol.is_none() && snow.is_none());
 }
 
 fn default_color(reply: &str, code: &str) -> Option<crossterm::style::Color> {

@@ -292,8 +292,8 @@ def capture(command, root, workspace, rows, cols, theme, scenario, chat_fixture,
             frames["banner-effect"] = [(cols, bytes(stream))]
             collect(fd, (), stream, settle=4.2)
             frames["banner-restored"] = [(cols, bytes(stream))]
-            os.write(fd, b"/snow")
-            collect(fd, (b"/snow",), stream)
+            os.write(fd, b"/snow debug")
+            collect(fd, (b"/snow debug",), stream)
             os.write(fd, b"\r")
             flake = re.compile(rb"\xe2[\xa0-\xa3][\x80-\xbf]")
             collect(fd, (flake,), stream, settle=0.35)
@@ -301,8 +301,8 @@ def capture(command, root, workspace, rows, cols, theme, scenario, chat_fixture,
             collect(fd, (), stream, settle=1.6)
             frames["snow-descending"] = [(cols, bytes(stream))]
             off = bytearray()
-            os.write(fd, b"/snow")
-            collect(fd, (b"/snow",), stream)
+            os.write(fd, b"/snow debug")
+            collect(fd, (b"/snow debug",), stream)
             os.write(fd, b"\r")
             collect(fd, (), off, settle=0.7)
             stream.extend(off)
@@ -496,7 +496,7 @@ def main():
     scenarios.add_argument("--trust-dialog", dest="scenario", action="store_const", const="trust",
                            help="capture workspace trust, moving to Decline, and accepting")
     scenarios.add_argument("--effects", dest="scenario", action="store_const", const="effects",
-                           help="capture banner clicks and the hidden snowfall toggle")
+                           help="capture terminal animation frames")
     scenarios.add_argument("--menu", choices=("keys", "usage", "usage-reopened", "usage-live", "usage-priced", "usage-cached", "connect", "connect-saved", "models", "models-large", "btw"), dest="scenario")
     scenarios.add_argument("--git-diff", dest="scenario", action="store_const", const="diff",
                            help="capture docked or narrow diff interaction for a local Git fixture")

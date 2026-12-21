@@ -42,13 +42,42 @@ No glibc compatibility layer is required. On a minimal Alpine installation,
 run `apk add bash curl` as root before using the Bash installer.
 For runtime packages alone, run `bash install.sh --install-dependencies`.
 
-Windows (PowerShell):
+### Windows
+
+Download the **Windows-amd64 MSI** for Intel or AMD PCs, or the **Windows-arm64 MSI**
+for ARM PCs from [Releases](https://github.com/0v3rf3ar/Eirene/releases).
+Close existing Eirene sessions and double-click the MSI. Setup installs for
+your account under `%LOCALAPPDATA%\Programs\eirene`, updates PATH and creates an Eirene folder in Start
+with **Eirene**, **Update Eirene** and **Uninstall Eirene** shortcuts. Open a new terminal afterward.
+
+| Action | Command |
+| --- | --- |
+| Check for updates | `eirene update check` |
+| Download and open Windows Setup | `eirene update` or `/update` inside Eirene |
+| Remove the installation | `eirene uninstall` or Windows Settings → Apps → Installed apps |
+
+Save your work and exit Eirene in every terminal when Setup asks. Click Retry
+to continue. Uninstall leaves your settings and conversations in place.
+If an older copy lives in a custom folder, check `where.exe eirene` and remove
+the obsolete PATH entry after installing.
+
+#### Build without a release
+
+In GitHub Actions, open **Windows runtime**, choose **Run workflow**, select
+your branch and leave the installer option checked. Each successful Windows
+job uploads an artifact with a tested MSI, a portable ZIP and `SHA256SUMS`.
+Download the artifacts from the run summary. This creates no tag or release.
+
+For a local build on Windows, install Rust with the MSVC toolchain, Visual Studio
+C++ Build Tools and the .NET SDK. Run this in PowerShell from the repository root.
 
 ```powershell
-irm https://raw.githubusercontent.com/0v3rf3ar/eirene/master/install.ps1 | iex
+./installer/package.ps1
 ```
 
-Open a new terminal after installing.
+The script installs WiX and its UI extension and builds for the native Rust
+architecture. Find the files in `target/packages/Windows-<arch>/<version>/`.
+Run the MSI manually to try it. The updater only discovers published releases.
 
 Windows runs sandboxed PowerShell commands and stdio MCP servers in an
 AppContainer. Run `/sandbox` to check isolation or `eirene doctor --live-mcp`

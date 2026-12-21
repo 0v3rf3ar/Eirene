@@ -307,7 +307,9 @@ impl Browser {
                 })
             })
             .filter(|topic| {
-                (companion || topic.name != "/companion") && (fast || topic.name != "/fast")
+                (topic.name != "/snow" || crate::tui_snow::december())
+                    && (companion || topic.name != "/companion")
+                    && (fast || topic.name != "/fast")
             })
             .chain(
                 [(KEYS, SHORTCUTS), (TIPS, HINTS)]
@@ -710,7 +712,7 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/config",
         ),
         "/rc" => (
-            "Copy the private link or scan the QR code (requires qrencode). Pair within 10 minutes and approve only matching codes. Use setup to change the address, port and URL path for the next start. Stop disconnects all devices.",
+            "Copy the private link or scan the QR code. Pair within 10 minutes and approve only matching codes. Use setup to change the address, port and URL path for the next start. Stop disconnects all devices.",
             "/rc\n/rc setup\n/rc stop",
         ),
         "/doctor" => (

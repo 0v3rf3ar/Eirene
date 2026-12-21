@@ -3,6 +3,45 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use crossterm::style::Color;
 use std::io::{self, Write};
 
+pub fn december() -> bool {
+    crate::local_time::local_time(std::time::SystemTime::now())
+        .is_ok_and(|local| local.tm_mon == 11)
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum SnowMode {
+    #[default]
+    Automatic,
+    Off,
+    December,
+    Debug,
+}
+
+impl SnowMode {
+    pub fn enabled(self, december: bool, automatic: bool) -> bool {
+        match self {
+            Self::Automatic => december && automatic,
+            Self::Off => false,
+            Self::December => december,
+            Self::Debug => true,
+        }
+    }
+
+    pub fn toggle(&mut self, args: &str, december: bool, seasonal: bool) {
+        let debug = args.eq_ignore_ascii_case("debug");
+        if !debug && (!december || !args.is_empty()) {
+            return;
+        }
+        *self = if self.enabled(december, seasonal) {
+            Self::Off
+        } else if debug {
+            Self::Debug
+        } else {
+            Self::December
+        };
+    }
+}
+
 const SIDE: usize = 7;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -213,6 +252,26 @@ fn atlas([r, g, b]: [u8; 3]) -> [u8; SIDE * SIDE * 3 * 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_debug_can_enable_snow_outside_december() {
+        let mut mode = SnowMode::default();
+        assert!(mode.enabled(true, true));
+        assert!(!mode.enabled(false, true));
+        mode.toggle("", true, false);
+        assert!(mode.enabled(true, false));
+        assert!(!mode.enabled(false, true));
+        for args in ["", "debug extra", "on"] {
+            mode.toggle(args, false, true);
+            assert!(!mode.enabled(false, true));
+        }
+        mode.toggle("debug", false, false);
+        assert!(mode.enabled(false, false));
+        mode.toggle("", false, true);
+        assert!(mode.enabled(false, true));
+        mode.toggle("debug", false, false);
+        assert!(!mode.enabled(false, true));
+    }
 
     #[test]
     fn sixel_tracks_pixel_offsets_and_splits_at_cell_edges() {

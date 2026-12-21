@@ -14,7 +14,6 @@ use crate::search_api::Provider as SearchProvider;
 use crate::tui_companion::{Companion, Placement};
 use crate::tui_effects::{Effect, Snow};
 use crate::tui_image_preview::{self, DraftImages, ImagePlacement};
-use crate::tui_rain::Thunderstorm;
 use crate::tui_snow::{self, FlakePlacement, SnowSprites};
 use crate::tui_theme::{self, Palette};
 use crate::{
@@ -925,7 +924,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 pub(crate) fn builtin_slash(name: &str) -> bool {
-    matches!(name, "/rain" | "/quit")
+    name == "/quit"
         || COMMAND_ALIASES
             .iter()
             .any(|(alias, _)| name.eq_ignore_ascii_case(alias))
@@ -2011,11 +2010,9 @@ struct Chat {
     art_effect: Option<Effect>,
     art_started: Option<Instant>,
     snow: Option<Snow>,
-    rain_requested: bool,
-    storm: Option<Thunderstorm>,
     snow_sprites: SnowSprites,
     companion: Companion,
-    snow_override: Option<bool>,
+    snow_mode: tui_snow::SnowMode,
     seasonal_effects: bool,
     accessible_icons: bool,
     directory: PathBuf,
@@ -2479,10 +2476,8 @@ pub fn run(
         art_effect: None,
         art_started: None,
         snow: None,
-        rain_requested: false,
-        storm: None,
         snow_sprites: SnowSprites::default(),
-        snow_override: None,
+        snow_mode: Default::default(),
         seasonal_effects: config.interface_flag("seasonal_effects", true),
         accessible_icons,
         directory,
@@ -2649,7 +2644,6 @@ pub fn run(
     loop {
         #[cfg(unix)]
         if background.lost_terminal() {
-            drop(chat.storm.take());
             chat.clear_slash_scroll();
             let _ = chat.snow_sprites.clear(&mut output);
             let _ = chat.draft_images.clear(&mut output);
@@ -2775,12 +2769,10 @@ pub fn run(
             repaint = true;
         }
         let snowfall = !chat.reduce_motion
-            && chat.snow_override.unwrap_or_else(|| {
-                chat.seasonal_effects
-                    && chat.updates.is_none()
-                    && crate::local_time::date(std::time::SystemTime::now())
-                        .is_ok_and(|date| date.get(5..7) == Some("12"))
-            });
+            && chat.snow_mode.enabled(
+                tui_snow::december(),
+                chat.seasonal_effects && chat.updates.is_none(),
+            );
         if snowfall != chat.snow.is_some() {
             chat.snow = snowfall.then(Snow::new);
             repaint = true;
@@ -2797,8 +2789,6 @@ pub fn run(
             || chat.paste.is_some()
         {
             Duration::from_millis(41)
-        } else if chat.storm.is_some() {
-            Duration::from_nanos(1_000_000_000 / 60)
         } else {
             Duration::from_millis(250)
         };
@@ -3884,11 +3874,6 @@ pub fn run(
                         }
                         (KeyCode::Tab, _) if chat.complete_slash() => {}
                         (KeyCode::Enter, _)
-                            if chat.mcp_control.is_none() && chat.input.is_command("/rain") =>
-                        {
-                            chat.submit();
-                        }
-                        (KeyCode::Enter, _)
                             if chat.updates.is_some()
                                 && chat.mcp_control.is_none()
                                 && live_command(&chat.input, chat.selected_slash()) =>
@@ -4306,20 +4291,6 @@ pub fn run(
             scroll.offset += 1;
             scroll.next_step = Instant::now() + SLASH_SCROLL_STEP;
             repaint = true;
-        }
-        if let Some(storm) = &mut chat.storm {
-            if let Some(status) = storm.status()? {
-                if !status.success() {
-                    chat.history.push((
-                        "! ".into(),
-                        format!("Thunderstorm renderer exited with {status}"),
-                    ));
-                }
-                chat.storm = None;
-                repaint = true;
-            } else {
-                repaint |= storm.refresh();
-            }
         }
         if chat.snow.is_some() && Instant::now() >= next_snow {
             // Include rendering time in the frame budget and skip missed frames.
@@ -8137,14 +8108,16 @@ impl Chat {
             }
         }
         for (name, summary) in self.skill_catalog.iter().flatten() {
-            if name != "/rain"
-                && name
-                    .strip_prefix('/')
-                    .is_some_and(|name| name.starts_with(&prefix))
+            if name
+                .strip_prefix('/')
+                .is_some_and(|name| name.starts_with(&prefix))
                 && !choices.iter().any(|(builtin, _)| *builtin == name)
             {
                 choices.push((name, summary));
             }
+        }
+        if !tui_snow::december() {
+            choices.retain(|(name, _)| !name.eq_ignore_ascii_case("/snow"));
         }
         choices.sort_unstable_by_key(|(name, _)| *name);
         if self.input.is_command("/btw") {
@@ -9481,24 +9454,10 @@ impl Chat {
             owned = format!("{canonical} {args}");
             &owned
         };
-        if trimmed.eq_ignore_ascii_case("/rain") {
-            if self.reduce_motion {
-                self.history.push((
-                    "ⓘ ".into(),
-                    "Thunderstorm is paused by reduced motion".into(),
-                ));
-            } else {
-                self.rain_requested = true;
-            }
-            return true;
-        }
-        if trimmed.eq_ignore_ascii_case("/snow") {
-            let enabled = self.snow_override.unwrap_or_else(|| {
-                self.seasonal_effects
-                    && crate::local_time::date(std::time::SystemTime::now())
-                        .is_ok_and(|date| date.get(5..7) == Some("12"))
-            });
-            self.snow_override = Some(!enabled);
+        if canonical.eq_ignore_ascii_case("/snow") {
+            // Consume locally before adding anything to history or sending a prompt.
+            self.snow_mode
+                .toggle(args.trim(), tui_snow::december(), self.seasonal_effects);
             return true;
         }
         let (command, args) = trimmed
@@ -12718,40 +12677,7 @@ impl Chat {
         let snow_height = snow_bottom - snow_top;
         // A shallow gap makes flakes recycle almost immediately. Leave it
         // clear until the transcript has room for the fall again.
-        let rain_room =
-            rows_back == 0 && snow_height >= 3 && self.aside.is_none() && self.picker.is_none();
-        if std::mem::take(&mut self.rain_requested) && rain_room {
-            match Thunderstorm::start(transcript_columns, snow_height) {
-                Ok(storm) => self.storm = Some(storm),
-                Err(error) => {
-                    self.history.push(("! ".into(), error.to_string()));
-                    self.rain_requested = false;
-                    // Rebuild once so the startup error is shown even when chat is idle.
-                    return self.frame(width, height);
-                }
-            }
-        }
-        if let Some(storm) = &self.storm
-            && rain_room
-        {
-            for (index, row) in storm.rows.iter().take(snow_height).enumerate() {
-                if !row.text.is_empty() {
-                    let y = snow_top + index;
-                    frame.line(
-                        y as u16,
-                        &row.text,
-                        transcript_columns,
-                        self.palette.dim_text(),
-                    );
-                    frame.rows[y].as_mut().expect("rain row").foregrounds = row
-                        .colors
-                        .iter()
-                        .copied()
-                        .take(transcript_columns)
-                        .collect();
-                }
-            }
-        } else if let Some(snow) = &self.snow
+        if let Some(snow) = &self.snow
             && rows_back == 0
             && snow_height >= 3
         {
