@@ -260,6 +260,16 @@ impl Turn {
         Ok(())
     }
 
+    fn saved_effort(&self) -> &str {
+        self.reasoning_effort
+            .as_deref()
+            .or_else(|| {
+                self.config
+                    .reasoning_effort(self.options.protocol, &self.model)
+            })
+            .unwrap_or("default")
+    }
+
     pub fn execute(
         mut self,
         input: &str,
@@ -808,10 +818,13 @@ impl Turn {
                     } else {
                         "failed"
                     };
+                    let effort = self.saved_effort().to_owned();
                     self.session.save(
                         self.options.protocol.key(),
                         &self.model,
                         sessions::SavedReply {
+                            reasoning_effort: &effort,
+                            fast_mode: self.config.fast_mode(),
                             input: &prompt,
                             response,
                             records,
@@ -844,10 +857,13 @@ impl Turn {
         });
         let seconds = started.elapsed().as_secs_f64();
         let finished = std::time::SystemTime::now();
+        let effort = self.saved_effort().to_owned();
         self.session.save(
             self.options.protocol.key(),
             &self.model,
             sessions::SavedReply {
+                reasoning_effort: &effort,
+                fast_mode: self.config.fast_mode(),
                 input: &prompt,
                 response,
                 records,
@@ -954,10 +970,13 @@ impl Turn {
         } else {
             "failed"
         };
+        let effort = self.saved_effort().to_owned();
         self.session.save(
             self.options.protocol.key(),
             &self.model,
             sessions::SavedReply {
+                reasoning_effort: &effort,
+                fast_mode: self.config.fast_mode(),
                 input,
                 response,
                 records: records.into_inner(),

@@ -57,7 +57,7 @@ impl TokenTotals {
     pub fn displayed_total(&self) -> u64 {
         self.displayed_input().saturating_add(self.output_tokens)
     }
-    fn add(&mut self, record: &Value, auxiliary: bool) {
+    pub(crate) fn add(&mut self, record: &Value, auxiliary: bool) {
         let input = record["input_tokens"].as_u64();
         let output = record["output_tokens"].as_u64();
         let complete_input = input.is_some() && record["input_reported"] != false;

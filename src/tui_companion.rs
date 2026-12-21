@@ -94,7 +94,7 @@ impl Placement {
 pub struct Companion {
     protocol: Option<Protocol>,
     cell: (u16, u16),
-    kitty: Option<KittyDisplay>,
+    snow: Option<SnowDisplay>,
     pub enabled: bool,
     pub asked: bool,
     last_interaction: Instant,
@@ -110,12 +110,12 @@ pub struct Companion {
 
 impl Companion {
     pub fn new(output: &mut impl Write, accessible: bool, enabled: bool) -> io::Result<Self> {
-        let (protocol, cell, kitty) = probe(output, accessible)?;
+        let (protocol, cell, snow) = probe(output, accessible)?;
         let now = Instant::now();
         Ok(Self {
             protocol,
             cell,
-            kitty,
+            snow,
             enabled,
             asked: false,
             last_interaction: now,
@@ -132,10 +132,10 @@ impl Companion {
 
     #[cfg(unix)]
     pub fn refresh_kitty(&mut self, output: &mut impl Write, accessible: bool) -> io::Result<()> {
-        let (protocol, cell, kitty) = probe(output, accessible)?;
+        let (protocol, cell, snow) = probe(output, accessible)?;
         self.protocol = protocol;
         self.cell = cell;
-        self.kitty = kitty;
+        self.snow = snow;
         self.refresh_image = true;
         self.uploaded = None;
         self.sixel = None;
@@ -159,9 +159,9 @@ impl Companion {
         self.protocol.is_some()
     }
 
-    pub fn kitty_display(&self) -> Option<KittyDisplay> {
-        let display = self.kitty?;
-        Some(KittyDisplay {
+    pub fn snow_display(&self) -> Option<SnowDisplay> {
+        let display = self.snow?;
+        Some(SnowDisplay {
             cell: measured_cell().unwrap_or(display.cell),
             ..display
         })
@@ -432,12 +432,13 @@ fn valid_cell(width: u16, height: u16) -> bool {
 }
 
 #[derive(Clone, Copy)]
-pub struct KittyDisplay {
+pub struct SnowDisplay {
+    pub sixel: bool,
     pub cell: (u16, u16),
     pub background: Option<crossterm::style::Color>,
 }
 
-type GraphicsProbe = (Option<Protocol>, (u16, u16), Option<KittyDisplay>);
+type GraphicsProbe = (Option<Protocol>, (u16, u16), Option<SnowDisplay>);
 
 fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe> {
     if accessible
@@ -538,20 +539,21 @@ fn probe(output: &mut impl Write, accessible: bool) -> io::Result<GraphicsProbe>
             std::env::var("TEXTUAL_CELL_HEIGHT").ok()?.parse().ok()?,
         ))
     };
-    let actual_cell = measured.or(reported.filter(|&(w, h)| valid_cell(w, h)));
+    let actual_cell = measured
+        .or(reported.filter(|&(w, h)| valid_cell(w, h)))
+        .or_else(|| env_cell().filter(|&(w, h)| valid_cell(w, h)));
     // Direct placements can outlive a pane when an intermediary passes the escapes through.
-    let kitty_display = if kitty && direct {
-        actual_cell.map(|cell| KittyDisplay {
+    let snow_display = if protocol.is_some() && direct {
+        actual_cell.map(|cell| SnowDisplay {
+            sixel: !kitty,
             cell,
             background: default_color(&reply, "11"),
         })
     } else {
         None
     };
-    let cell = actual_cell
-        .or_else(|| env_cell().filter(|&(w, h)| valid_cell(w, h)))
-        .unwrap_or((10, 20));
-    Ok((protocol, cell, kitty_display))
+    let cell = actual_cell.unwrap_or((10, 20));
+    Ok((protocol, cell, snow_display))
 }
 
 fn default_color(reply: &str, code: &str) -> Option<crossterm::style::Color> {

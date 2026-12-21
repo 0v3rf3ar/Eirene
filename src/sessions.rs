@@ -49,6 +49,8 @@ pub struct TranscriptMessage {
 }
 
 pub struct SavedReply<'a> {
+    pub reasoning_effort: &'a str,
+    pub fast_mode: bool,
     pub input: &'a str,
     pub response: &'a str,
     pub records: Vec<Value>,
@@ -89,7 +91,7 @@ pub fn resolve_workspace(path: PathBuf) -> io::Result<PathBuf> {
     Ok(resolved)
 }
 
-fn session_files(directory: &Path) -> io::Result<Vec<(SystemTime, PathBuf)>> {
+pub(crate) fn session_files(directory: &Path) -> io::Result<Vec<(SystemTime, PathBuf)>> {
     let entries = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1308,6 +1310,8 @@ impl PromptSession {
         finished: SystemTime,
     ) -> io::Result<()> {
         let SavedReply {
+            reasoning_effort,
+            fast_mode,
             input,
             response,
             records: tool_records,
@@ -1329,6 +1333,7 @@ impl PromptSession {
         let mut meter = counters(usage);
         meter.as_object_mut().unwrap().extend(json!({
             "t":"turn_status","status":status,"seconds":seconds,"ts":finished,
+            "reasoning_effort":reasoning_effort,"fast_mode":fast_mode,
             "turn_count":turn_count,"model":model,"provider":provider,"verification":verification,
         }).as_object().unwrap().clone());
         for record in std::iter::once(user).chain(tool_records).chain([
@@ -1701,7 +1706,7 @@ struct SummaryRecord<'a> {
 }
 
 #[derive(Default)]
-struct SessionSummary {
+pub(crate) struct SessionSummary {
     row: Session,
     first_prompt_title: Option<String>,
     has_metadata: bool,
@@ -1727,7 +1732,7 @@ impl SessionSummary {
         }
     }
 
-    fn finish(mut self, id: &str) -> Option<Session> {
+    pub(crate) fn finish(mut self, id: &str) -> Option<Session> {
         if !self.has_metadata {
             return None;
         }
@@ -1767,7 +1772,7 @@ fn read_summary(id: &str, mut reader: impl BufRead) -> io::Result<Option<Session
     Ok(summary.finish(id))
 }
 
-fn visit_summary(summary: &mut SessionSummary, record: &Value) {
+pub(crate) fn visit_summary(summary: &mut SessionSummary, record: &Value) {
     summary.visit(
         field(record, "t"),
         field(record, "sandbox"),
@@ -2232,6 +2237,8 @@ bad-line
                 "provider",
                 "model",
                 super::SavedReply {
+                    reasoning_effort: "high",
+                    fast_mode: false,
                     input: "question",
                     response: "answer",
                     records: vec![],

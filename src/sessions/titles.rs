@@ -836,6 +836,8 @@ mod tests {
                 "fixture",
                 "model",
                 SavedReply {
+                    reasoning_effort: "default",
+                    fast_mode: false,
                     input: prompt,
                     response: "Answer",
                     records: vec![],

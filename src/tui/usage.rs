@@ -575,6 +575,7 @@ mod tests {
         ));
         panel.limits = vec!["API limits · 10s ago".into(), "Example".repeat(16)];
         let mut popup = ReferencePopup {
+            heatmap: None,
             help: None,
             usage: Some(Box::new(panel)),
             sandbox: None,

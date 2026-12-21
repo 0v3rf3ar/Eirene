@@ -642,6 +642,14 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "Open the session picker with F3 or search saved conversations. Export takes a session ID and destination path. Import reads a session file.",
             "/sessions\n/sessions search release notes\n/sessions export ID PATH\n/sessions import PATH",
         ),
+        "/radio" => (
+            "Fetch Lofi Girl’s live stream directory each time you open the menu. Choose a stream and press Enter to open it in your browser.",
+            "/radio",
+        ),
+        "/heatmap" => (
+            "Explore daily token use across saved chats, streaks, tools and your most used model. Lifetime includes undated usage. The calendar uses dated records only. Model and Fast Mode percentages use turns with recorded values. Artifacts matches your library.",
+            "/heatmap",
+        ),
         "/usage" => (
             "Inspect token use for this session and the context occupied by the latest request. The panel updates during a turn. A ~ marks an estimate until the provider reports counts.",
             "/usage",

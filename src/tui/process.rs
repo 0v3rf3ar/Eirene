@@ -81,6 +81,7 @@ mod tests {
 
     fn popup(view: process_menu::View) -> ReferencePopup {
         ReferencePopup {
+            heatmap: None,
             help: None,
             usage: None,
             sandbox: None,

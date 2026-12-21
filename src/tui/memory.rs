@@ -212,6 +212,7 @@ mod tests {
                 .any(|row| row.text == "/memory add <text> keeps one")
         );
         let overlay = super::super::ReferencePopup {
+            heatmap: None,
             help: None,
             usage: None,
             sandbox: None,

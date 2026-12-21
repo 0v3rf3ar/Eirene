@@ -1,7 +1,9 @@
 mod doctor;
+mod heatmap;
 mod help;
 mod memory;
 mod process;
+mod radio;
 mod sandbox;
 mod status;
 mod usage;
@@ -473,6 +475,7 @@ impl RemoteInput {
 }
 
 enum PickKind {
+    Radio(Option<mpsc::Receiver<radio::Streams>>),
     Approval {
         reason: String,
         tool: String,
@@ -540,6 +543,7 @@ impl PickKind {
         matches!(
             self,
             PickKind::Theme
+                | PickKind::Radio(_)
                 | PickKind::RemoteDomain
                 | PickKind::RemotePort
                 | PickKind::RemotePath
@@ -767,6 +771,7 @@ const REMOTE_COMMANDS: &[&str] = &[
 /// Aliases behave exactly like their canonical command. They are kept out of
 /// the menus so every command is listed exactly once.
 const COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("/raido", "/radio"),
     ("/remote-control", "/rc"),
     ("/mcps", "/mcp"),
     ("/notifications", "/notification"),
@@ -826,7 +831,9 @@ fn live_command(input: &crate::composer::Composer, selected: Option<&str>) -> bo
     if input.file_count() != 0 {
         return false;
     }
-    let menus = ["/usage", "/status", "/mcp", "/mcps"];
+    let menus = [
+        "/radio", "/raido", "/heatmap", "/usage", "/status", "/mcp", "/mcps",
+    ];
     let actions = ["/theme", "/notification", "/notifications", "/recap"];
     menus
         .iter()
@@ -847,6 +854,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/artifacts", "toggle creation or browse saved artifacts"),
             ("/sessions", "switch, search, import, export"),
             ("/usage", "tokens used this session"),
+            ("/heatmap", "activity across saved chats"),
         ],
     ),
     (
@@ -926,6 +934,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
             ("/schedule", "schedule a routine with the system scheduler"),
             #[cfg(unix)]
             ("/routines", "review scheduled routines, runs and outputs"),
+            ("/radio", "choose a live Lofi Girl stream"),
             ("/snow", "toggle snowfall"),
         ],
     ),
@@ -962,6 +971,7 @@ struct MenuOverlay {
 
 struct ReferencePopup {
     help: Option<help::Browser>,
+    heatmap: Option<Box<heatmap::Panel>>,
     usage: Option<Box<usage::Panel>>,
     sandbox: Option<Box<sandbox::Panel>>,
     process: Option<Box<process::Panel>>,
@@ -1014,6 +1024,7 @@ impl ReferencePopup {
         }
         Self {
             help: Some(browser),
+            heatmap: None,
             usage: None,
             sandbox: None,
             process: None,
@@ -1032,6 +1043,9 @@ impl ReferencePopup {
     }
 
     fn overlay_width(&self, width: u16) -> usize {
+        if self.heatmap.is_some() {
+            return usize::from(width).min(114);
+        }
         self.body
             .lines()
             .map(|line| line.chars().map(terminal_cells::width).sum::<usize>())
@@ -1081,6 +1095,14 @@ impl ReferencePopup {
         let (width_used, lines, room, markup) = if let Some(panel) = &self.usage {
             let (inner, room) = usage::Panel::size(width, height);
             (inner + 4, panel.layout(width, height), room, Vec::new())
+        } else if let Some(panel) = &self.heatmap {
+            let outer = self.overlay_width(width);
+            let markup = panel.render(outer.saturating_sub(4).max(1), palette);
+            let lines = markup
+                .iter()
+                .map(|line| (line.text.clone(), Vec::new()))
+                .collect();
+            (outer, lines, self.reference_room(height), markup)
         } else if let Some(panel) = &self.process {
             let (inner, room) = process::Panel::size(width, height);
             (inner + 4, panel.layout(width, height), room, Vec::new())
@@ -1109,7 +1131,7 @@ impl ReferencePopup {
             (
                 self.overlay_width(width),
                 lines,
-                (usize::from(height) * 7 / 10).min(usize::from(height - 2)),
+                self.reference_room(height),
                 markup,
             )
         };
@@ -1159,6 +1181,22 @@ impl ReferencePopup {
         }
     }
 
+    fn reference_height(&self, width: u16) -> usize {
+        if let Some(panel) = &self.heatmap {
+            return panel.height(self.overlay_width(width).saturating_sub(4).max(1));
+        }
+        self.overlay_lines(width).len()
+    }
+
+    fn reference_room(&self, height: u16) -> usize {
+        let available = usize::from(height.saturating_sub(2));
+        if self.heatmap.is_some() {
+            available
+        } else {
+            available.min(usize::from(height) * 7 / 10)
+        }
+    }
+
     fn overflows(&self, width: u16, height: u16) -> bool {
         if let Some(panel) = &self.process {
             return panel.overflows(width, height);
@@ -1167,7 +1205,7 @@ impl ReferencePopup {
             && self.sandbox.is_none()
             && self.memory.is_none()
             && self.status.is_none()
-            && self.overlay_lines(width).len() > usize::from(height) * 7 / 10
+            && self.reference_height(width) > self.reference_room(height)
     }
 
     fn scroll(&mut self, key: KeyCode, width: u16, height: u16) {
@@ -1186,10 +1224,8 @@ impl ReferencePopup {
         {
             return;
         }
-        let room = (usize::from(height) * 7 / 10)
-            .min(usize::from(height.saturating_sub(2)))
-            .max(1);
-        let count = self.overlay_lines(width).len();
+        let room = self.reference_room(height).max(1);
+        let count = self.reference_height(width);
         let end = count.saturating_sub(room);
         self.offset = match key {
             KeyCode::Up => self.offset.saturating_sub(1),
@@ -2603,6 +2639,7 @@ pub fn run(
     let mut working_tick = None;
     let mut shell_lighting = None;
     let mut pending_events = VecDeque::new();
+    let mut next_snow = Instant::now();
     let mut process_refresh = Instant::now();
     let mut process_watch_refresh = Instant::now();
     let mut theme_refresh = Instant::now();
@@ -2685,6 +2722,9 @@ pub fn run(
             chat.skill_catalog = Some(entries);
             repaint = true;
         }
+        if let Some(picker) = &mut chat.picker {
+            repaint |= radio::poll(picker);
+        }
         if native_paste.expire() {
             chat.history
                 .push(("! ".into(), "Terminal clipboard request timed out".into()));
@@ -2755,7 +2795,7 @@ pub fn run(
             || chat.paste.is_some()
         {
             Duration::from_millis(41)
-        } else if chat.snow.is_some() || chat.storm.is_some() {
+        } else if chat.storm.is_some() {
             Duration::from_nanos(1_000_000_000 / 60)
         } else {
             Duration::from_millis(250)
@@ -2809,6 +2849,11 @@ pub fn run(
                 wait.min(next.saturating_duration_since(Instant::now()))
             }
             _ => wait,
+        };
+        let wait = if chat.snow.is_some() && !detached {
+            wait.min(next_snow.saturating_duration_since(Instant::now()))
+        } else {
+            wait
         };
         let event = if detached {
             std::thread::sleep(wait);
@@ -3379,6 +3424,7 @@ pub fn run(
                         {
                             chat.reference = Some(ReferencePopup {
                                 help: None,
+                                heatmap: None,
                                 usage: None,
                                 sandbox: None,
                                 process: None,
@@ -4269,7 +4315,16 @@ pub fn run(
                 repaint |= storm.refresh();
             }
         }
-        repaint |= chat.snow.is_some();
+        if chat.snow.is_some() && Instant::now() >= next_snow {
+            // Include rendering time in the frame budget and skip missed frames.
+            let interval = Duration::from_nanos(1_000_000_000 / 60);
+            let now = Instant::now();
+            next_snow += interval;
+            if next_snow <= now {
+                next_snow = now + interval;
+            }
+            repaint = true;
+        }
         if chat.companion.supported() && !chat.accessible_icons {
             repaint |= chat.draft_images.sync(&chat.input.image_ids());
         }
@@ -4622,7 +4677,12 @@ impl Chat {
     }
 
     fn receive(&mut self) -> bool {
-        let repaint = self.receive_updates();
+        let loaded = self
+            .reference
+            .as_mut()
+            .and_then(|p| p.heatmap.as_mut())
+            .is_some_and(|p| p.poll());
+        let repaint = self.receive_updates() | loaded;
         if repaint
             && let Some(panel) = self
                 .reference
@@ -5923,6 +5983,14 @@ impl Chat {
                             self.set_mode(mode);
                         }
                     }
+                    PickKind::Radio(_) => {
+                        if let Err(error) = crate::browser::open(&id) {
+                            self.history.push((
+                                "! ".into(),
+                                format!("Could not open radio ({error}). Open {id}"),
+                            ));
+                        }
+                    }
                     PickKind::Theme => self.set_theme(&id),
                     PickKind::RemoteQr(_) => self.remote_command(""),
                     PickKind::RemoteLink => {
@@ -6744,6 +6812,7 @@ impl Chat {
                     .map(Box::new);
                 self.reference = Some(ReferencePopup {
                     help: None,
+                    heatmap: None,
                     usage: None,
                     sandbox: panel,
                     process: None,
@@ -7258,6 +7327,7 @@ impl Chat {
             help: None,
             title: "Usage".into(),
             body: String::new(),
+            heatmap: None,
             usage: Some(Box::new(panel)),
             sandbox: None,
             process: None,
@@ -7332,6 +7402,7 @@ impl Chat {
         }
         self.reference = Some(ReferencePopup {
             help: None,
+            heatmap: None,
             usage: None,
             sandbox: None,
             process: None,
@@ -7847,6 +7918,7 @@ impl Chat {
                 let notes = load(&self.workspace)?;
                 self.reference = Some(ReferencePopup {
                     help: None,
+                    heatmap: None,
                     usage: None,
                     sandbox: None,
                     process: None,
@@ -9205,6 +9277,7 @@ impl Chat {
         let title = crate::plain(&view.title);
         self.reference = Some(ReferencePopup {
             help: None,
+            heatmap: None,
             usage: None,
             sandbox: None,
             process: Some(Box::new(process::Panel { view })),
@@ -9570,6 +9643,22 @@ impl Chat {
             command if command.starts_with("/memory ") => self.memory_command(&command[8..]),
             "/plan" => self.show_plan(""),
             command if command.starts_with("/plan ") => self.show_plan(&command[6..]),
+            "/heatmap" => {
+                self.reference = Some(ReferencePopup {
+                    heatmap: Some(Box::new(heatmap::Panel::open(self.directory.clone()))),
+                    help: None,
+                    usage: None,
+                    sandbox: None,
+                    process: None,
+                    memory: None,
+                    status: None,
+                    title: "Heatmap".into(),
+                    body: String::new(),
+                    offset: 0,
+                    position: None,
+                    drag: None,
+                });
+            }
             "/usage" => self.refresh_usage(None),
             "/status" => self.open_status(),
             "/compact" => self.compact(),
@@ -9599,6 +9688,7 @@ impl Chat {
                 self.notification_command(&command[14..])
             }
             "/config" => self.edit_config = true,
+            "/radio" => self.picker = Some(radio::picker()),
             "/help" => self.open_help(false),
             "/keybindings" => self.open_help(true),
             "/pwd" => self
@@ -12664,7 +12754,7 @@ impl Chat {
         {
             // Herdr can render single Braille dots as oversized glyphs.
             let ascii_snow = self.accessible_icons || self.herdr_pane.is_some();
-            if let Some(display) = self.companion.kitty_display()
+            if let Some(display) = self.companion.snow_display()
                 && !ascii_snow
                 && self.aside.is_none()
             {
@@ -12673,13 +12763,18 @@ impl Chat {
                     color => color,
                 };
                 frame.snow_tint = tui_snow::tint(self.palette.accent, background);
-                frame.snowflakes = tui_snow::placements(
+                let flakes = tui_snow::placements(
                     snow,
                     snow_top,
                     transcript_columns,
                     snow_height,
                     display.cell,
                 );
+                if display.sixel {
+                    frame.sixel_snow = tui_snow::sixel_rows(&flakes, display.cell, frame.snow_tint);
+                } else {
+                    frame.snowflakes = flakes;
+                }
             } else {
                 let color = tui_snow::dot_color(self.palette);
                 for (index, line) in snow
@@ -13569,6 +13664,7 @@ struct Frame {
     tool_links: HashMap<usize, usize>,
     slash_scroll_target: Option<SlashScrollTarget>,
     snowflakes: Vec<FlakePlacement>,
+    sixel_snow: tui_snow::SixelRows,
     snow_tint: [u8; 3],
 }
 
@@ -13691,6 +13787,7 @@ impl Frame {
             tool_links: HashMap::new(),
             slash_scroll_target: None,
             snowflakes: Vec::new(),
+            sixel_snow: Default::default(),
             snow_tint: [0; 3],
         }
     }
@@ -13853,7 +13950,8 @@ impl Frame {
                 .into_iter()
                 .flatten()
                 .any(|badge| badge.row == row);
-        self.rows.get(index) != old.rows.get(index)
+        self.sixel_snow.get(&index) != old.sixel_snow.get(&index)
+            || self.rows.get(index) != old.rows.get(index)
             || self.dock_rows.get(index) != old.dock_rows.get(index)
             || overlay_changed
             || scrollbar_cell(self) != scrollbar_cell(old)
@@ -14096,6 +14194,9 @@ impl Frame {
                 if row.reverse {
                     queue!(output, SetAttribute(Attribute::NoReverse))?;
                 }
+            }
+            if let Some(snow) = self.sixel_snow.get(&index) {
+                output.write_all(snow.as_bytes())?;
             }
             if let Some((edge, color)) = row.as_ref().and_then(|row| row.menu_border) {
                 queue!(
@@ -15215,6 +15316,8 @@ mod tests {
         };
         for text in [
             "/usage",
+            "/radio",
+            "/raido",
             "/status",
             "/mcp",
             "/mcps ",
@@ -15231,6 +15334,7 @@ mod tests {
             "/mcp add",
             "/mcps remove",
             "/usage extra",
+            "/radio extra",
             "/status-other",
             "/compact",
             "/exit",
@@ -15283,6 +15387,24 @@ mod tests {
                 "{alias} must not be listed as its own command"
             );
         }
+    }
+
+    #[test]
+    fn sixel_snow_repaints_only_changed_rows_and_clears_on_stop() {
+        let empty = Frame::new(80, 24, Color::Reset);
+        let mut snowy = Frame::new(80, 24, Color::Reset);
+        snowy.sixel_snow.insert(3, "flake".into());
+        let mut output = Vec::new();
+        snowy.paint_rows(Some(&empty), None, &mut output).unwrap();
+        assert!(String::from_utf8_lossy(&output).contains("flake"));
+        assert!(!snowy.row_changed(&empty, 2));
+        output.clear();
+        snowy.paint_rows(Some(&snowy), None, &mut output).unwrap();
+        assert!(output.is_empty());
+        empty.paint_rows(Some(&snowy), None, &mut output).unwrap();
+        let cleared = String::from_utf8_lossy(&output);
+        assert!(cleared.contains("\x1b[4;1H\x1b[2K"));
+        assert!(!cleared.contains("flake"));
     }
 
     #[test]

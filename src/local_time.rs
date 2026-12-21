@@ -1,7 +1,7 @@
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-fn local_time(time: SystemTime) -> io::Result<libc::tm> {
+pub(crate) fn local_time(time: SystemTime) -> io::Result<libc::tm> {
     let seconds = match time.duration_since(UNIX_EPOCH) {
         Ok(duration) => i128::from(duration.as_secs()),
         Err(error) => {

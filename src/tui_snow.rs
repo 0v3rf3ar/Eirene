@@ -41,6 +41,46 @@ pub fn placements(
         .collect()
 }
 
+pub type SixelRows = std::collections::BTreeMap<usize, String>;
+
+// Sixel has no placement IDs. Split sprites across cell boundaries so the
+// normal row diff can erase moving flakes without clearing adjacent rows.
+pub fn sixel_rows(flakes: &[FlakePlacement], cell: (u16, u16), tint: [u8; 3]) -> SixelRows {
+    use std::fmt::Write as _;
+    let (width, height) = (usize::from(cell.0), usize::from(cell.1));
+    let mut cells = std::collections::BTreeMap::new();
+    let sprites = atlas(tint);
+    for flake in flakes {
+        for dy in 0..flake.size {
+            for dx in 0..flake.size {
+                let src = ((dy * 3 + flake.sprite) * SIDE + dx) * 4;
+                // Sixel transparency is binary. Keep the arms of small flakes.
+                if sprites[src + 3] < 78 {
+                    continue;
+                }
+                let x = flake.x + dx;
+                let y = flake.y + dy;
+                let key = (flake.row + y / height, flake.column + x / width);
+                let pixels = cells
+                    .entry(key)
+                    .or_insert_with(|| vec![0; width * height * 4]);
+                let offset = ((y % height) * width + x % width) * 4;
+                pixels[offset..offset + 3].copy_from_slice(&tint);
+                pixels[offset + 3] = 255;
+            }
+        }
+    }
+    let mut rows = SixelRows::new();
+    for ((row, column), pixels) in cells {
+        let line = rows.entry(row).or_default();
+        let _ = write!(line, "\x1b[{};{}H", row + 1, column + 1);
+        line.push_str(&crate::tui_companion::encode_sixel(
+            &pixels, width, height, width, height,
+        ));
+    }
+    rows
+}
+
 pub fn tint(accent: Color, background: Color) -> [u8; 3] {
     if let Color::Rgb { r, g, b } = accent {
         return [r, g, b];
@@ -173,6 +213,35 @@ fn atlas([r, g, b]: [u8; 3]) -> [u8; SIDE * SIDE * 3 * 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sixel_tracks_pixel_offsets_and_splits_at_cell_edges() {
+        let flake = FlakePlacement {
+            index: 0,
+            row: 3,
+            column: 2,
+            x: 1,
+            y: 1,
+            sprite: 0,
+            size: 3,
+        };
+        let draw = |flakes: &[FlakePlacement]| sixel_rows(flakes, (8, 16), [128, 255, 0]);
+        let first = draw(&[flake]);
+        assert!(first[&3].starts_with("\x1b[4;3H\x1bP0;1;0q"));
+        assert_ne!(first, draw(&[FlakePlacement { y: 2, ..flake }]));
+        let edge = FlakePlacement {
+            x: 7,
+            y: 15,
+            ..flake
+        };
+        let split = draw(&[edge]);
+        assert_eq!(split.len(), 2);
+        assert!(split[&3].contains("\x1b[4;4H"));
+        assert!(split[&4].contains("\x1b[5;3H"));
+        assert!(split[&4].contains("\x1b[5;4H"));
+        assert_eq!(split, draw(&[edge, edge]));
+        assert!(draw(&[]).is_empty());
+    }
 
     #[test]
     fn snow_dots_follow_theme_accents_and_respect_monochrome() {

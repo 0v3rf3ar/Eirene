@@ -318,6 +318,7 @@ mod tests {
 
     fn popup(panel: Panel) -> ReferencePopup {
         ReferencePopup {
+            heatmap: None,
             help: None,
             usage: None,
             sandbox: Some(Box::new(panel)),
