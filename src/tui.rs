@@ -901,14 +901,7 @@ const HELP_SECTIONS: &[(&str, &[(&str, &str)])] = &[
                 "start, inspect, pause, resume, or clear a session goal",
             ),
             ("/permissions", "change execution restrictions"),
-            (
-                "/update",
-                if cfg!(windows) {
-                    "show the PowerShell update command"
-                } else {
-                    "check for or install a new version"
-                },
-            ),
+            ("/update", "check for or install a new version"),
             ("/restart", "reopen this session in a new eirene process"),
             ("/exit", "leave eirene"),
         ],
@@ -9575,11 +9568,6 @@ impl Chat {
             }
             if let Err(error) = arguments {
                 self.history.push(("! ".into(), error.to_string()));
-            } else if cfg!(windows) && matches!(arguments, Ok((_, false))) {
-                self.history.push(match crate::update::run(args, |_| {}) {
-                    Ok(command) => (String::new(), command),
-                    Err(error) => ("! ".into(), error.to_string()),
-                });
             } else if self.update.is_some() {
                 self.history
                     .push(("ⓘ ".into(), "An update is already running.".into()));

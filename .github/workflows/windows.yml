@@ -27,6 +27,15 @@ jobs:
         run: cargo test --locked --test doctor
       - if: ${{ !cancelled() }}
         run: cargo build --locked
+      - name: Test Windows update selection and failure paths
+        run: |
+          cargo test --locked --bin eirene update::tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          powershell.exe -NoProfile -NonInteractive -File installer/test-maintenance.ps1
+      - name: Test MSI install, upgrade and removal
+        run: |
+          $arch = if ((rustc -vV) -match 'host: aarch64') { 'arm64' } else { 'amd64' }
+          ./installer/test.ps1 -Arch $arch
       - name: Launch the shared interface in ConPTY
         if: ${{ !cancelled() }}
         run: |

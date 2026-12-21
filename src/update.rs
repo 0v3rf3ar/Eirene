@@ -87,8 +87,8 @@ pub fn arguments(args: &str) -> io::Result<(bool, bool)> {
 
 fn target() -> io::Result<(&'static str, &'static str)> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Ok(("Windows-amd64", "zip")),
-        ("windows", "aarch64") => Ok(("Windows-arm64", "zip")),
+        ("windows", "x86_64") => Ok(("Windows-amd64", "msi")),
+        ("windows", "aarch64") => Ok(("Windows-arm64", "msi")),
         ("macos", "aarch64") => Ok(("MacOS-silicon", "tar.gz")),
         ("linux", "x86_64") if cfg!(target_env = "musl") => Ok(("Linux-musl-amd64", "tar.gz")),
         ("linux", "x86_64") if cfg!(target_env = "gnu") => Ok(("Linux-amd64", "tar.gz")),
@@ -98,6 +98,7 @@ fn target() -> io::Result<(&'static str, &'static str)> {
     }
 }
 
+#[cfg(unix)]
 fn output(command: &mut Command) -> io::Result<Vec<u8>> {
     let result = command.stdin(Stdio::null()).output()?;
     if !result.status.success() {
@@ -233,6 +234,12 @@ fn copy_download(
             last = elapsed;
         }
         if n == 0 {
+            if total.is_some_and(|size| size != bytes) {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Incomplete update download. Try again.",
+                ));
+            }
             return Ok(());
         }
     }
@@ -288,63 +295,79 @@ fn find_release(edge: bool, target: &str, extension: &str) -> io::Result<Option<
 }
 
 fn checksum(path: &Path) -> io::Result<String> {
-    let bytes = if cfg!(windows) {
-        output(
-            Command::new("certutil.exe")
-                .args(["-hashfile"])
-                .arg(path)
-                .arg("SHA256"),
-        )?
-    } else if cfg!(target_os = "macos") {
-        output(Command::new("shasum").args(["-a", "256"]).arg(path))?
-    } else {
-        output(Command::new("sha256sum").arg(path))?
-    };
-    String::from_utf8_lossy(&bytes)
-        .split_whitespace()
-        .find(|field| field.len() == 64 && field.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .map(str::to_owned)
-        .ok_or_else(|| io::Error::other("could not read archive checksum"))
-}
+    use openssl::hash::{Hasher, MessageDigest};
 
-#[cfg(any(windows, test))]
-fn windows_command(path: &str, edge: bool) -> String {
-    // PowerShell treats typographic apostrophes as quotes too.
-    let mut escaped = String::new();
-    for c in path.chars() {
-        if matches!(c, '\'' | '‘' | '’' | '‚' | '‛') {
-            escaped.push('\'');
-        }
-        escaped.push(c);
-    }
-    let path = escaped;
-    let channel = if edge { "edge" } else { "stable" };
-    format!(
-        "Start-Process -Wait -NoNewWindow -FilePath '{path}' -ArgumentList '--apply-update','{channel}'"
-    )
+    let mut hash = Hasher::new(MessageDigest::sha256())?;
+    io::copy(&mut fs::File::open(path)?, &mut hash)?;
+    Ok(hash
+        .finish()?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 pub fn run(args: &str, mut progress: impl FnMut(Progress)) -> io::Result<String> {
     let (edge, check) = arguments(args)?;
-    #[cfg(windows)]
-    if !check {
-        let path = executable()?;
-        let path = path
-            .to_str()
-            .ok_or_else(|| io::Error::other("invalid executable path"))?;
-        return Ok(windows_command(path, edge));
-    }
     apply(edge, check, &mut progress)
 }
 
 #[cfg(windows)]
-pub fn apply_windows(channel: &str) -> io::Result<String> {
-    let edge = match channel {
-        "stable" => false,
-        "edge" => true,
-        _ => return Err(io::Error::other("expected stable or edge")),
-    };
-    apply(edge, false, &mut |_| {})
+pub const SETUP_MESSAGE: &str =
+    "Windows Setup started. Save your work and exit Eirene in all terminals to continue.";
+
+#[cfg(any(windows, test))]
+fn maintenance_command() -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    // Send one UTF-16LE argument. No user paths go through shell quoting.
+    let script = concat!(
+        include_str!("../installer/maintenance.ps1"),
+        "\nStart-EireneMaintenance"
+    );
+    STANDARD.encode(
+        script
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    )
+}
+
+#[cfg(windows)]
+pub fn windows_setup(msi: Option<(&Path, &str)>) -> io::Result<String> {
+    use std::io::BufRead;
+    use std::os::windows::process::CommandExt;
+
+    let mut helper = Command::new(crate::sandbox::powershell_path()?);
+    helper
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+        ])
+        .arg(maintenance_command())
+        .creation_flags(0x08000000) // CREATE_NO_WINDOW
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .env_remove("EIRENE_SETUP_MSI")
+        .env_remove("EIRENE_SETUP_HASH");
+    if let Some((path, hash)) = msi {
+        helper
+            .env("EIRENE_SETUP_MSI", path)
+            .env("EIRENE_SETUP_HASH", hash);
+    }
+    let mut child = helper.spawn()?;
+    // A successful spawn alone doesn't mean the script parsed or got the lock.
+    let mut response = Vec::new();
+    io::BufReader::new(child.stdout.take().expect("piped output"))
+        .read_until(b'\n', &mut response)?;
+    match String::from_utf8_lossy(&response).trim() {
+        "READY" => Ok(SETUP_MESSAGE.into()),
+        "" => Err(io::Error::other(
+            "Windows Setup could not start. Run the MSI from the Eirene release page.",
+        )),
+        reason => Err(io::Error::other(reason.to_owned())),
+    }
 }
 
 fn apply(edge: bool, check: bool, progress: &mut dyn FnMut(Progress)) -> io::Result<String> {
@@ -361,6 +384,9 @@ fn apply(edge: bool, check: bool, progress: &mut dyn FnMut(Progress)) -> io::Res
         ));
     }
     let executable = executable()?;
+    #[cfg(windows)]
+    let temp = std::env::temp_dir().join(format!("eirene-update-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
     let temp = executable.with_file_name(format!(".eirene-update-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temp)?;
     let result = install(executable, &temp, &tag, &asset, progress);
@@ -408,80 +434,40 @@ fn install(
         return Err(io::Error::other("release archive checksum does not match"));
     }
     progress(Progress::Stage("Installing Eirene…"));
-    let member = if cfg!(windows) {
-        "eirene.exe"
-    } else {
-        "eirene"
-    };
-    output(
-        Command::new(if cfg!(windows) { "tar.exe" } else { "tar" })
-            .arg("-xf")
-            .arg(&archive)
-            .arg("-C")
-            .arg(temp)
-            .arg(member),
-    )?;
-    let staged = temp.join(member);
-    if !fs::symlink_metadata(&staged)?.is_file() {
-        return Err(io::Error::other(
-            "release does not contain a regular executable",
-        ));
+    #[cfg(windows)]
+    {
+        let _ = executable;
+        windows_setup(Some((&archive, expected)))
     }
-    let version = output(Command::new(&staged).arg("--version"))?;
-    let version = String::from_utf8_lossy(&version);
-    let version = version.trim();
-    if version != format!("eirene {}", &tag[1..]) {
-        return Err(io::Error::other(
-            "release executable version does not match the selected Rust release",
-        ));
-    }
-    output(Command::new(&staged).arg("--help"))?;
     #[cfg(unix)]
     {
+        let member = "eirene";
+        output(
+            Command::new("tar")
+                .arg("-xf")
+                .arg(&archive)
+                .arg("-C")
+                .arg(temp)
+                .arg(member),
+        )?;
+        let staged = temp.join(member);
+        if !fs::symlink_metadata(&staged)?.is_file() {
+            return Err(io::Error::other(
+                "release does not contain a regular executable",
+            ));
+        }
+        let version = output(Command::new(&staged).arg("--version"))?;
+        let version = String::from_utf8_lossy(&version);
+        let version = version.trim();
+        if version != format!("eirene {}", &tag[1..]) {
+            return Err(io::Error::other(
+                "release executable version does not match the selected Rust release",
+            ));
+        }
+        output(Command::new(&staged).arg("--help"))?;
         fs::rename(staged, executable)?;
         Ok(format!("Installed eirene {tag}. Run /restart to load it."))
     }
-    #[cfg(windows)]
-    {
-        // Windows locks an executing image. The installer waits for this process to exit.
-        windows_installer(executable, temp, &staged).spawn()?;
-        Ok(format!(
-            "Verified eirene {tag}. Closing active sessions and installing."
-        ))
-    }
-}
-
-#[cfg(windows)]
-fn windows_installer(executable: &Path, temp: &Path, staged: &Path) -> Command {
-    let mut command = Command::new("powershell.exe");
-    command
-            .args(["-NoProfile", "-NonInteractive", "-Command", r#"
-                $ErrorActionPreference = 'Stop'
-                try {
-                    $parent = Get-Process -Id ([int]$env:EIRENE_UPDATE_PID) -ErrorAction SilentlyContinue
-                    if ($parent -and -not $parent.WaitForExit(30000)) { throw 'Updater did not exit.' }
-                    $target = $env:EIRENE_UPDATE_EXE
-                    $name = [IO.Path]::GetFileNameWithoutExtension($target)
-                    $sessions = @(Get-Process -Name $name -ErrorAction SilentlyContinue | Where-Object {
-                        $_.Path -and $_.Path -ieq $target
-                    })
-                    foreach ($session in $sessions) {
-                        if (-not $session.HasExited) { $session.Kill() }
-                    }
-                    foreach ($session in $sessions) {
-                        if (-not $session.WaitForExit(10000)) { throw 'Could not stop eirene.' }
-                    }
-                    [IO.File]::Replace($env:EIRENE_UPDATE_STAGED, $target, [NullString]::Value)
-                    Write-Host 'eirene updated. Run eirene to start the new version.'
-                } finally {
-                    Remove-Item -LiteralPath $env:EIRENE_UPDATE_TEMP -Recurse -Force
-                }
-            "#])
-            .env("EIRENE_UPDATE_PID", std::process::id().to_string())
-            .env("EIRENE_UPDATE_STAGED", staged)
-            .env("EIRENE_UPDATE_EXE", executable)
-            .env("EIRENE_UPDATE_TEMP", temp);
-    command
 }
 
 pub fn restart(
@@ -524,6 +510,17 @@ pub fn restart(
 mod tests {
     use super::*;
     #[test]
+    fn checksum_streams_the_entire_archive() -> io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        fs::write(file.path(), vec![b'a'; 1_000_000])?;
+        assert_eq!(
+            checksum(file.path())?,
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn update_meter_tracks_written_bytes_and_handles_unknown_size() {
         let bytes = vec![42u8; 100_000];
         let mut dest = Vec::new();
@@ -553,60 +550,21 @@ mod tests {
         assert!(progress.lines(34)[0].ends_with("1.0 MB"));
     }
 
-    #[test]
-    fn windows_update_is_one_copyable_command() {
-        let path = r"C:\User's Apps\eirene.exe";
-        assert_eq!(
-            windows_command(path, false),
-            r"Start-Process -Wait -NoNewWindow -FilePath 'C:\User''s Apps\eirene.exe' -ArgumentList '--apply-update','stable'"
-        );
-        assert!(windows_command(path, true).ends_with("'--apply-update','edge'"));
-    }
-
     #[cfg(windows)]
     #[test]
-    fn windows_installer_stops_only_sessions_of_the_selected_copy() {
-        let root = std::env::temp_dir().join(format!("eirene update {}", uuid::Uuid::new_v4()));
-        let temp = root.join("stage");
-        let other = root.join("other");
-        fs::create_dir_all(&temp).unwrap();
-        fs::create_dir(&other).unwrap();
-        let target = root.join("eirene.exe");
-        let staged = temp.join("eirene.exe");
-        fs::write(&staged, b"new version").unwrap();
-        let shell = std::env::var_os("ComSpec").unwrap();
-        let launch = |path: &Path| {
-            Command::new(path)
-                .args(["/d", "/q"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .spawn()
-                .unwrap()
-        };
-        fs::copy(&shell, &target).unwrap();
-        fs::copy(&shell, other.join("eirene.exe")).unwrap();
-        let mut unrelated = launch(&other.join("eirene.exe"));
-        let mut sessions = [launch(&target), launch(&target)];
-        let result = windows_installer(&target, &temp, &staged)
-            .env("EIRENE_UPDATE_PID", "2147483647")
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(
-            sessions
-                .iter_mut()
-                .all(|child| child.try_wait().unwrap().is_some())
-        );
-        assert!(unrelated.try_wait().unwrap().is_none());
-        unrelated.kill().unwrap();
-        unrelated.wait().unwrap();
-        assert_eq!(fs::read(&target).unwrap(), b"new version");
-        assert!(!temp.exists());
-        fs::remove_dir_all(root).unwrap();
+    fn windows_updates_select_msi() {
+        assert_eq!(target().unwrap().1, "msi");
+    }
+
+    #[test]
+    fn incomplete_update_is_rejected() {
+        let err = copy_download(&b"partial"[..], io::sink(), Some(20), &mut |_| {}).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn maintenance_fits_windows_command_line() {
+        assert!(maintenance_command().len() < 32000);
     }
 
     #[test]

@@ -74,6 +74,7 @@ const HELP: &str = HELP_TEXT;
 #[cfg(windows)]
 static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     HELP_TEXT
+        .replace("Usage:\n", "Usage:\n  eirene update [edge] [check]   Check for or install a Windows update\n  eirene uninstall               Open Windows Installer to remove Eirene\n")
         .split_inclusive('\n')
         .filter(|line| !line.starts_with("  eirene ls ") && !line.starts_with("--task "))
         .collect()
@@ -1491,15 +1492,46 @@ fn main() -> ExitCode {
     }
     update::remember_executable();
     #[cfg(windows)]
-    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--apply-update")) {
-        let channel = env::args_os().nth(2).unwrap_or_default();
-        return match update::apply_windows(&channel.to_string_lossy()) {
+    if let Some(action) = env::args()
+        .nth(1)
+        .filter(|s| matches!(s.as_str(), "update" | "uninstall" | "--setup-update"))
+    {
+        let args = env::args().skip(2).collect::<Vec<_>>();
+        let shortcut = action == "--setup-update";
+        let result = if shortcut || action == "update" {
+            update::run(&args.join(" "), |event| {
+                if let update::Progress::Stage(message) = event {
+                    eprintln!("{message}");
+                }
+            })
+        } else if args.is_empty() {
+            update::windows_setup(None)
+        } else {
+            Err(io::Error::other("use eirene uninstall"))
+        };
+        if shortcut && result.as_deref().ok() != Some(update::SETUP_MESSAGE) {
+            let message = match &result {
+                Ok(message) => message.clone(),
+                Err(error) => format!("Update failed: {error}"),
+            };
+            let text: Vec<u16> = message.encode_utf16().chain([0]).collect();
+            // The Start menu console closes on exit. Keep the outcome visible.
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                    std::ptr::null_mut(),
+                    text.as_ptr(),
+                    windows_sys::w!("Eirene Update"),
+                    0,
+                );
+            }
+        }
+        return match result {
             Ok(message) => {
                 println!("{message}");
                 ExitCode::SUCCESS
             }
             Err(error) => {
-                eprintln!("Update failed: {error}");
+                eprintln!("{action} failed: {error}");
                 ExitCode::FAILURE
             }
         };

@@ -1,0 +1,42 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="Eirene" Manufacturer="Eirene" Version="$(var.Version)"
+           UpgradeCode="97B6B362-675C-47D9-9D8F-6701A97B824C" Scope="perUser" Language="1033">
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Eirene is already installed." />
+    <?ifdef TestRollback ?>
+      <CustomAction Id="TestRollback" Error="Eirene rollback fixture" />
+      <InstallExecuteSequence>
+        <Custom Action="TestRollback" After="RemoveExistingProducts" Condition="WIX_UPGRADE_DETECTED" />
+      </InstallExecuteSequence>
+    <?endif?>
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="Eirene.ico" SourceFile="assets/icons/eirene.ico" />
+    <Property Id="ARPPRODUCTICON" Value="Eirene.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/0v3rf3ar/Eirene" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsDir" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="eirene">
+          <Component Id="EireneApp" Guid="285572E0-2FD7-4F29-A039-076AB6BC697B">
+            <RegistryValue Root="HKCU" Key="Software\Eirene" Name="ProductCode" Type="string" Value="[ProductCode]" KeyPath="yes" />
+            <File Id="EireneExe" Source="$(var.Binary)" Name="eirene.exe" />
+            <Environment Id="UserPath" Name="PATH" Value="[INSTALLFOLDER]" Part="first" Action="set" System="no" Permanent="no" />
+            <Shortcut Id="LaunchEirene" Directory="EireneMenu" Name="Eirene" Target="[#EireneExe]" WorkingDirectory="PersonalFolder" Icon="Eirene.ico" />
+            <Shortcut Id="UpdateEirene" Directory="EireneMenu" Name="Update Eirene" Target="[#EireneExe]" Arguments="--setup-update" WorkingDirectory="PersonalFolder" Icon="Eirene.ico" />
+            <Shortcut Id="UninstallEirene" Directory="EireneMenu" Name="Uninstall Eirene" Target="[#EireneExe]" Arguments="uninstall" WorkingDirectory="PersonalFolder" Icon="Eirene.ico" />
+            <RemoveFolder Id="RemoveMenu" Directory="EireneMenu" On="uninstall" />
+            <RemoveFolder Id="RemoveEirene" On="uninstall" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="EireneMenu" Name="Eirene" />
+    </StandardDirectory>
+    <StandardDirectory Id="PersonalFolder" />
+    <Feature Id="Main" Title="Eirene" Level="1"><ComponentRef Id="EireneApp" /></Feature>
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Art)\License.rtf" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Art)\Dialog.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Art)\Banner.bmp" />
+  </Package>
+</Wix>

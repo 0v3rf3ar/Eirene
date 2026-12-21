@@ -82,13 +82,18 @@ fn candidates(words: &[&str]) -> Vec<String> {
         [] => {
             let mut out = list("sessions ls completions doctor");
             #[cfg(windows)]
-            out.retain(|name| name != "ls");
+            {
+                out.retain(|name| name != "ls");
+                out.extend(list("update uninstall"));
+            }
             out.extend(list("mcp plugin plugins skill skills"));
             #[cfg(unix)]
             out.push("--task".into());
             out.extend(list(OPTIONS));
             out
         }
+        #[cfg(windows)]
+        ["update"] => list("edge check"),
         ["completions"] => list(SHELLS),
         ["sessions" | "ls"] => list("show usage export import search --directory -C --json --help"),
         ["sessions" | "ls", "usage" | "show" | "export"] => local("sessions"),

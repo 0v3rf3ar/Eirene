@@ -759,7 +759,7 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/permissions\n/permissions read-only\n/permissions workspace-write\n/permissions danger-full-access",
         ),
         "/update" if cfg!(windows) => (
-            "Copy the command into a separate PowerShell window. Save your work first. Once the download is verified, the command forcibly closes all sessions running this copy of Eirene and replaces it. Use check for availability only.",
+            "Download and verify the Windows installer. Save your work and exit Eirene in all terminals when prompted. Use check for availability only.",
             "/update check\n/update\n/update edge",
         ),
         "/update" => (
