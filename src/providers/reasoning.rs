@@ -43,7 +43,14 @@ pub(crate) fn load(
     } else if listing.is_none()
         && !matches!(
             provider,
-            Protocol::OpenAi | Protocol::Kimi | Protocol::Perplexity | Protocol::Xai
+            Protocol::OpenAi
+                | Protocol::Alibaba
+                | Protocol::MiniMax
+                | Protocol::Zai
+                | Protocol::ZaiCoding
+                | Protocol::Kimi
+                | Protocol::Perplexity
+                | Protocol::Xai
         )
     {
         match super::discover_models(provider, base, key, cancel) {
@@ -168,6 +175,17 @@ fn fallback(provider: Protocol, model: &str, row: &Value) -> &'static [&'static 
             if row["capabilities"]
                 .as_array()
                 .is_some_and(|a| a.iter().any(|v| v == "thinking")) =>
+        {
+            TOGGLE
+        }
+        MiniMax if name.starts_with("MiniMax-M4") || name == "MiniMax-M3.1-Flash" => {
+            &["low", "medium", "high", "xhigh", "max"]
+        }
+        Zai | ZaiCoding if provider.preserves_glm_thinking(name) => TOGGLE,
+        Alibaba
+            if name.starts_with("qwen4-")
+                || name.starts_with("qwen3.5-")
+                || name.starts_with("qwen3.6-") =>
         {
             TOGGLE
         }
@@ -323,7 +341,11 @@ pub(super) fn apply(
     if !valid(provider, effort) || effort == "default" || provider == Protocol::DeepSeek {
         return;
     }
-    if provider.uses_ollama() {
+    if provider == Protocol::Alibaba {
+        if toggle {
+            body["enable_thinking"] = json!(effort == "on");
+        }
+    } else if provider.uses_ollama() {
         body["think"] = if toggle {
             json!(effort == "on")
         } else {
@@ -358,7 +380,12 @@ pub(super) fn apply(
         } else {
             config["thinkingLevel"] = json!(effort.to_ascii_uppercase());
         }
-    } else if toggle && provider == Protocol::Kimi {
+    } else if toggle
+        && matches!(
+            provider,
+            Protocol::Kimi | Protocol::Zai | Protocol::ZaiCoding
+        )
+    {
         body["thinking"] = json!({"type":if effort=="on"{"enabled"}else{"disabled"}});
     } else if responses || provider == Protocol::OpenRouter {
         body["reasoning"]["effort"] = json!(effort);
@@ -525,6 +552,14 @@ mod tests {
                 false,
                 "/reasoning/effort",
                 json!("high"),
+            ),
+            (
+                Zai,
+                "glm-4.7",
+                "on",
+                false,
+                "/thinking/type",
+                json!("enabled"),
             ),
             (
                 Kimi,

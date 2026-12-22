@@ -51,9 +51,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Voice dictation embeds the English Whisper Small weights (OpenAI, MIT,
+Voice dictation embeds the English Whisper Base weights (OpenAI, MIT,
 see assets/voice/LICENSE), quantized to Q5_1 by whisper.cpp and compressed
-with zstd. Source: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-small.en-q5_1.bin
-Original SHA-256: bfdff4894dcb76bbf647d56263ea2a96645423f1669176f4844a1bf8e478ad30
+with zstd. Source: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en-q5_1.bin
+Original SHA-256: 4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f
 The binary links whisper.cpp 1.9.5 (MIT, see assets/voice/whisper.cpp.LICENSE)
 and miniaudio 0.11.23 by David Reid (public domain).

@@ -338,7 +338,11 @@ impl Wire {
         } else if !stream.reasoning.is_empty()
             && matches!(
                 self.protocol,
-                Protocol::Kimi
+                Protocol::MiniMax
+                    | Protocol::Alibaba
+                    | Protocol::Zai
+                    | Protocol::ZaiCoding
+                    | Protocol::Kimi
                     | Protocol::HuggingFace
                     | Protocol::OpenRouter
                     | Protocol::CustomOpenAi
@@ -351,7 +355,8 @@ impl Wire {
         if !stream.reasoning_details.is_empty()
             && matches!(
                 self.protocol,
-                Protocol::OpenRouter
+                Protocol::MiniMax
+                    | Protocol::OpenRouter
                     | Protocol::Kimi
                     | Protocol::CustomOpenAi
                     | Protocol::OmniRoute

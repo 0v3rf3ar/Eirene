@@ -9,7 +9,7 @@ import tempfile
 
 PROVIDERS = (
     "ollama-local", "ollama", "chatgpt", "chatgpt-plan", "custom-openai",
-    "anthropic", "custom-anthropic", "deepseek", "kimi", "perplexity",
+    "anthropic", "custom-anthropic", "deepseek", "minimax", "alibaba", "zai", "zai-coding", "kimi", "perplexity",
     "gemini", "xai", "omniroute", "huggingface", "openrouter",
 )
 
@@ -76,7 +76,7 @@ def curl():
         state = Path(os.environ["EIRENE_HOME"]) / "requests"
         step = int(state.read_text()) if state.exists() else 0
         state.write_text(str(step + 1))
-        assert "running in eirene" in str(body) and "read" in str(body) and "read_file" not in str(body)
+        assert "You are Eirene" in str(body) and "read" in str(body) and "read_file" not in str(body)
         if os.environ.get("FIXTURE_CASE") in ("startup", "unresolved"):
             assert step < 6
             action = None

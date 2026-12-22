@@ -38,7 +38,31 @@ pub struct Composer {
     pending: String,
 }
 
+// Only the editable text and selection change when inserting spaces.
+pub struct SpaceDraft {
+    chars: Vec<char>,
+    cursor: usize,
+    anchor: Option<usize>,
+    vertical_column: Option<usize>,
+}
+
 impl Composer {
+    pub fn space_draft(&self) -> SpaceDraft {
+        SpaceDraft {
+            chars: self.chars.clone(),
+            cursor: self.cursor,
+            anchor: self.anchor,
+            vertical_column: self.vertical_column,
+        }
+    }
+
+    pub fn restore_spaces(&mut self, draft: SpaceDraft) {
+        self.chars = draft.chars;
+        self.cursor = draft.cursor;
+        self.anchor = draft.anchor;
+        self.vertical_column = draft.vertical_column;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.chars.is_empty()
     }

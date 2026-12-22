@@ -18,12 +18,12 @@ import uuid
 
 PROVIDERS = (
     "ollama-local", "ollama", "chatgpt", "chatgpt-plan", "custom-openai",
-    "anthropic", "custom-anthropic", "deepseek", "kimi", "perplexity",
+    "anthropic", "custom-anthropic", "deepseek", "minimax", "alibaba", "zai", "zai-coding", "kimi", "perplexity",
     "gemini", "xai", "omniroute", "huggingface", "openrouter",
 )
 OLLAMA = ("ollama", "ollama-local")
 ANTHROPIC = ("anthropic", "custom-anthropic")
-SHARED = ("deepseek", "kimi", "huggingface", "custom-openai", "omniroute", "openrouter")
+SHARED = ("deepseek", "minimax", "alibaba", "zai", "zai-coding", "kimi", "huggingface", "custom-openai", "omniroute", "openrouter")
 RESPONSES = ("chatgpt-plan", "xai")
 KEY = "synthetic-credential-marker"
 PRIVATE = "synthetic-private-marker"
@@ -32,7 +32,9 @@ FILES = ("first.txt", "second.txt")
 EVIDENCE = ("first-unique-evidence", "second-unique-evidence")
 IDS = ["read-1", "read-2"]
 PROMPT = "Read first.txt and second.txt then summarize the two records."
-MODEL = "fixture"
+ZAI = ("zai", "zai-coding")
+MODELS = {"minimax": "MiniMax-M4", "alibaba": "qwen4-max", **dict.fromkeys(ZAI, "glm-5.1")}
+MODEL = MODELS.get(os.environ.get("FIXTURE_PROVIDER"), "fixture")
 
 
 def emit(event):
@@ -223,6 +225,13 @@ def curl(root):
         print(json.dumps(metadata(provider)))
         status()
         return
+    if provider in ("alibaba", "minimax"):
+        base = "https://api.minimax.io/v1" if provider == "minimax" else "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+        assert base + "/chat/completions" in sys.argv and f"Bearer {KEY}" in raw
+    if provider in ("zai", "zai-coding"):
+        prefix = "coding/" if provider == "zai-coding" else ""
+        assert f"https://api.z.ai/api/{prefix}paas/v4/chat/completions" in sys.argv
+        assert f"Bearer {KEY}" in raw
     step = len(list(root.glob("request-*.json")))
     assert step < 7
     (root / f"request-{step}.json").write_text(json.dumps(body))
@@ -318,10 +327,11 @@ def check(binary, provider, scenario="roundtrip"):
         if scenario == "responses":
             settings["api"] = "responses"
         model = "team/fixture" if provider == "perplexity" and scenario == "responses" else MODEL
+        model = MODELS.get(provider, model)
         if scenario in ("breakpoint", "reject-breakpoint", "automatic-cache"):
             model = "gpt-6.3-astra"
         if scenario in ("effort", "responses"):
-            settings["reasoning_efforts"] = {model: "high", "another": "low"}
+            settings["reasoning_efforts"] = {model: "off" if provider in (*ZAI, "alibaba") else "high", "another": "low"}
         config = {"connection": {"provider": provider, "model": model, "providers": {provider: settings}},
                   "agent": {"reply_tokens": 8192}}
         (root / "config.json").write_text(json.dumps(config))
@@ -400,7 +410,11 @@ def check(binary, provider, scenario="roundtrip"):
             assert counters["cache_write_tokens"] == 16
         first = json.loads((root / "request-0.json").read_text())
         if scenario in ("effort", "responses"):
-            if provider in OLLAMA:
+            if provider == "alibaba":
+                assert first["enable_thinking"] is False
+            elif provider in ZAI:
+                assert first["thinking"] == {"type": "disabled"}
+            elif provider in OLLAMA:
                 assert first["think"] == "high"
             elif provider in ANTHROPIC:
                 assert first["output_config"]["effort"] == "high" and first["thinking"]["type"] == "adaptive"
@@ -410,6 +424,17 @@ def check(binary, provider, scenario="roundtrip"):
                 assert first["reasoning"]["effort"] == "high"
             else:
                 assert first["reasoning_effort"] == "high"
+        if provider in MODELS:
+            second = json.loads((root / "request-1.json").read_text())
+            assert second["messages"][:len(first["messages"])] == first["messages"]
+            assert second["tools"] == first["tools"]
+            if provider == "alibaba":
+                assert first["prompt_cache_options"] == second["prompt_cache_options"] == {"mode": "implicit"}
+                assert first["stream_options"] == {"include_usage": True}
+            if provider in ZAI:
+                assert second["thinking"] == first["thinking"]
+            if provider in ZAI and scenario != "effort":
+                assert first["thinking"] == {"type": "enabled", "clear_thinking": False}
         if provider in ("chatgpt-plan", "chatgpt", "custom-openai"):
             assert uuid.UUID(first["prompt_cache_key"])
         if provider == "custom-openai":

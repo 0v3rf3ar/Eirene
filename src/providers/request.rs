@@ -107,6 +107,7 @@ pub(super) fn build(
             Protocol::OpenAi
                 | Protocol::CustomOpenAi
                 | Protocol::DeepSeek
+                | Protocol::Alibaba
                 | Protocol::Kimi
                 | Protocol::HuggingFace
                 | Protocol::OpenRouter
@@ -163,6 +164,14 @@ pub(super) fn build(
             body.as_object_mut().unwrap().remove("think");
         }
         super::reasoning::apply(&mut body, protocol, model, effort, responses, default_reply);
+    }
+    // Qwen4 adds a moving cache breakpoint at the end of the input.
+    if protocol == Protocol::Alibaba && model.starts_with("qwen4-") {
+        body["prompt_cache_options"] = json!({"mode":"implicit"});
+    }
+    // Keep prior reasoning in the cached prefix across GLM tool calls.
+    if protocol.preserves_glm_thinking(model) && body["thinking"]["type"] != "disabled" {
+        body["thinking"] = json!({"type":"enabled", "clear_thinking":false});
     }
     if protocol == Protocol::Ollama && options.response_tools.is_some() {
         // The local server otherwise drops the oldest messages when the

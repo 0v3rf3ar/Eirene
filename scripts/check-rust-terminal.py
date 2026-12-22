@@ -1297,6 +1297,17 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             os.write(terminal, b"/connect llamacpp\r")
             wait_for(terminal, b'unsupported provider "llamacpp"')
             assert config.read_bytes() == before_catalog
+            for group, options in (
+                (b"ChatGPT", (b"ChatGPT subscription", b"OpenAI API key")),
+                (b"Z.ai", (b"Standard API", b"GLM Coding Plan")),
+            ):
+                os.write(terminal, b"/connect\r")
+                menu = wait_for(terminal, b"connect to which provider?", b"ChatGPT", b"Z.ai (GLM)")
+                assert b"GLM Coding Plan" not in menu and b"OpenAI (API)" not in menu
+                os.write(terminal, group + b"\r")
+                wait_for(terminal, *options)
+                press_escape(terminal)
+                wait_for(terminal, b"\x1b[30;4H", b"\x1b[?2026l")
             os.write(terminal, b"/connect\r")
             wait_for(terminal, b"connect to which provider?", b"Ollama")
             os.write(terminal, b"\x1b[F")

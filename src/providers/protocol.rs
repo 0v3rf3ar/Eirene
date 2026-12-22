@@ -15,6 +15,10 @@ pub enum Protocol {
     CustomAnthropic,
     OllamaCloud,
     DeepSeek,
+    Zai,
+    ZaiCoding,
+    MiniMax,
+    Alibaba,
     Kimi,
     Perplexity,
     Gemini,
@@ -25,7 +29,7 @@ pub enum Protocol {
 }
 
 impl Protocol {
-    pub(crate) const SUPPORTED: [Self; 16] = [
+    pub(crate) const SUPPORTED: [Self; 20] = [
         Self::Ollama,
         Self::OpenAi,
         Self::ChatGptPlan,
@@ -35,6 +39,10 @@ impl Protocol {
         Self::CustomAnthropic,
         Self::OllamaCloud,
         Self::DeepSeek,
+        Self::Zai,
+        Self::ZaiCoding,
+        Self::MiniMax,
+        Self::Alibaba,
         Self::Kimi,
         Self::Perplexity,
         Self::Gemini,
@@ -55,6 +63,10 @@ impl Protocol {
             "custom-anthropic" | "anthropic-compatible" => Some(Self::CustomAnthropic),
             "ollama" | "ollama-api" | "ollama-cloud" => Some(Self::OllamaCloud),
             "deepseek" => Some(Self::DeepSeek),
+            "zai" | "glm" | "z.ai" => Some(Self::Zai),
+            "zai-coding" | "glm-coding" | "z.ai-coding" => Some(Self::ZaiCoding),
+            "minimax" | "mini-max" => Some(Self::MiniMax),
+            "alibaba" | "qwen" | "dashscope" => Some(Self::Alibaba),
             "kimi" => Some(Self::Kimi),
             "perplexity" => Some(Self::Perplexity),
             "gemini" | "google" | "aistudio" => Some(Self::Gemini),
@@ -77,6 +89,10 @@ impl Protocol {
             Self::CustomAnthropic => "custom-anthropic",
             Self::OllamaCloud => "ollama",
             Self::DeepSeek => "deepseek",
+            Self::Zai => "zai",
+            Self::ZaiCoding => "zai-coding",
+            Self::MiniMax => "minimax",
+            Self::Alibaba => "alibaba",
             Self::Kimi => "kimi",
             Self::Perplexity => "perplexity",
             Self::Gemini => "gemini",
@@ -98,6 +114,10 @@ impl Protocol {
             Self::CustomAnthropic => "EIRENE_CUSTOM-ANTHROPIC_API_KEY",
             Self::OllamaCloud => "EIRENE_OLLAMA_API_KEY",
             Self::DeepSeek => "EIRENE_DEEPSEEK_API_KEY",
+            Self::Zai => "EIRENE_ZAI_API_KEY",
+            Self::ZaiCoding => "EIRENE_ZAI_CODING_API_KEY",
+            Self::MiniMax => "EIRENE_MINIMAX_API_KEY",
+            Self::Alibaba => "EIRENE_ALIBABA_API_KEY",
             Self::Kimi => "EIRENE_KIMI_API_KEY",
             Self::Perplexity => "EIRENE_PERPLEXITY_API_KEY",
             Self::Gemini => "EIRENE_GEMINI_API_KEY",
@@ -119,6 +139,10 @@ impl Protocol {
             Self::CustomAnthropic => "Custom Anthropic-compatible",
             Self::OllamaCloud => "Ollama",
             Self::DeepSeek => "Deepseek (API)",
+            Self::Zai => "Z.ai (GLM)",
+            Self::ZaiCoding => "Z.ai (GLM Coding Plan)",
+            Self::MiniMax => "MiniMax",
+            Self::Alibaba => "Alibaba Cloud (Qwen)",
             Self::Kimi => "Kimi (Moonshot)",
             Self::Perplexity => "Perplexity",
             Self::Gemini => "Google (aistudio)",
@@ -127,6 +151,11 @@ impl Protocol {
             Self::HuggingFace => "Hugging Face",
             Self::OpenRouter => "OpenRouter",
         }
+    }
+
+    pub(super) fn preserves_glm_thinking(self, model: &str) -> bool {
+        matches!(self, Self::Zai | Self::ZaiCoding)
+            && (model.starts_with("glm-5") || model.starts_with("glm-4.7"))
     }
 
     pub fn uses_anthropic(self) -> bool {
@@ -150,6 +179,7 @@ impl Protocol {
 
     pub fn setup_url(self) -> Option<&'static str> {
         match self {
+            Self::Alibaba => Some("https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
             Self::OmniRoute => Some("http://localhost:20128/v1"),
             _ => None,
         }
@@ -162,6 +192,10 @@ impl Protocol {
                 | Self::Anthropic
                 | Self::OllamaCloud
                 | Self::DeepSeek
+                | Self::Zai
+                | Self::ZaiCoding
+                | Self::MiniMax
+                | Self::Alibaba
                 | Self::Kimi
                 | Self::Perplexity
                 | Self::Gemini
@@ -183,6 +217,14 @@ impl Protocol {
                 "minimax-m2",
             ],
             Self::DeepSeek => &["deepseek-flash", "deepseek-v4-pro"],
+            Self::Zai | Self::ZaiCoding => &["glm-5.4", "glm-5.1", "glm-5", "glm-4.7"],
+            Self::MiniMax => &[
+                "MiniMax-M4",
+                "MiniMax-M3.1-Flash",
+                "MiniMax-M3",
+                "MiniMax-M2.5",
+            ],
+            Self::Alibaba => &["qwen4-max", "qwen-plus", "qwen3-coder-plus"],
             Self::Kimi => &[
                 "kimi-k2-turbo-preview",
                 "kimi-k2-0905-preview",
@@ -225,6 +267,10 @@ impl Protocol {
                 Self::Anthropic => Some("https://api.anthropic.com/v1"),
                 Self::OllamaCloud => Some("https://ollama.com"),
                 Self::DeepSeek => Some("https://api.deepseek.com/v1"),
+                Self::Zai => Some("https://api.z.ai/api/paas/v4"),
+                Self::ZaiCoding => Some("https://api.z.ai/api/coding/paas/v4"),
+                Self::MiniMax => Some("https://api.minimax.io/v1"),
+                Self::Alibaba => self.setup_url(),
                 Self::Kimi => Some("https://api.moonshot.ai/v1"),
                 Self::Perplexity => Some("https://api.perplexity.ai"),
                 Self::Gemini => Some("https://generativelanguage.googleapis.com/v1beta"),

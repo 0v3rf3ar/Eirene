@@ -796,7 +796,10 @@ impl ConnectionPrompt {
             Protocol::OllamaCloud => "from ollama.com/settings/keys",
             Protocol::Perplexity => "starts with 'pplx-'",
             Protocol::Gemini => "Google AI Studio key",
+            Protocol::MiniMax => "from platform.minimax.io",
+            Protocol::Alibaba => "from Alibaba Cloud Model Studio for this region",
             Protocol::Xai => "from console.x.ai",
+            Protocol::Zai | Protocol::ZaiCoding => "from z.ai/manage-apikey/apikey-list",
             Protocol::OpenRouter => "from openrouter.ai/settings/keys",
             Protocol::HuggingFace => {
                 "from huggingface.co/settings/tokens (Inference Providers permission)"
@@ -2769,10 +2772,10 @@ pub fn run(
             && screen
                 .voice_keys
                 .contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
-                != chat.voice.is_some()
+                != chat.voice.as_ref().is_some_and(|v| v.releases)
         {
             screen.voice_keys = keyboard_mode(
-                chat.voice.is_some(),
+                chat.voice.as_ref().is_some_and(|v| v.releases),
                 screen.direct_kitty,
                 std::env::var("TERM_PROGRAM").ok().as_deref(),
             );
@@ -3887,7 +3890,7 @@ pub fn run(
                                 && chat.freeform_answer.is_none() =>
                         {
                             if key.kind == KeyEventKind::Press {
-                                chat.voice.as_mut().unwrap().press();
+                                chat.voice.as_mut().unwrap().press(&mut chat.input);
                             }
                         }
                         (KeyCode::F(1), KeyModifiers::NONE) => {
@@ -6252,8 +6255,8 @@ impl Chat {
                         }
                     }
                     PickKind::Session => self.switch_session(&id),
-                    PickKind::Provider(_) if id == "ollama-choice" => {
-                        self.open_ollama_connections()
+                    PickKind::Provider(_) if id.ends_with("-choice") => {
+                        self.connection_picker(Some(&id))
                     }
                     PickKind::Provider(_) => self.connect_provider(id),
                     PickKind::CopilotAccount(actions) => {
@@ -6465,14 +6468,14 @@ impl Chat {
     }
 
     fn open_connections(&mut self) {
-        self.connection_picker(false);
+        self.connection_picker(None);
     }
 
     fn open_ollama_connections(&mut self) {
-        self.connection_picker(true);
+        self.connection_picker(Some("ollama-choice"));
     }
 
-    fn connection_picker(&mut self, ollama_only: bool) {
+    fn connection_picker(&mut self, group: Option<&str>) {
         let config = match config::Config::load() {
             Ok(config) => config,
             Err(error) => {
@@ -6486,17 +6489,31 @@ impl Chat {
         let mut active = None;
         for row in &rows {
             let key = row.provider;
-            let hidden = if ollama_only {
-                !matches!(key, "ollama" | "ollama-local")
-            } else {
-                matches!(key, "ollama-local" | "omniroute")
+            let (family, label, option) = match key {
+                "ollama" => ("ollama-choice", "Ollama", "Cloud"),
+                "ollama-local" => ("ollama-choice", "Ollama", "Local"),
+                "chatgpt-plan" => ("chatgpt-choice", "ChatGPT", "ChatGPT subscription"),
+                "chatgpt" => ("chatgpt-choice", "ChatGPT", "OpenAI API key"),
+                "zai" => ("zai-choice", "Z.ai (GLM)", "Standard API"),
+                "zai-coding" => ("zai-choice", "Z.ai (GLM)", "GLM Coding Plan"),
+                "omniroute" => continue,
+                _ => (key, row.name, row.name),
             };
-            if hidden {
-                continue;
-            }
+            let (id, label) = match group {
+                Some(selected) if selected != family => continue,
+                Some(_) => (key, option),
+                None if hints.contains_key(family) => continue,
+                None => (family, label),
+            };
             let matches = |other: &&config::ProviderRow<'_>| {
                 other.provider == key
-                    || !ollama_only && key == "ollama" && other.provider == "ollama-local"
+                    || group.is_none()
+                        && match family {
+                            "ollama-choice" => other.provider == "ollama-local",
+                            "chatgpt-choice" => other.provider == "chatgpt",
+                            "zai-choice" => other.provider == "zai-coding",
+                            _ => false,
+                        }
             };
             let configured = rows.iter().filter(matches).any(|other| {
                 providers::Protocol::parse(other.provider)
@@ -6505,22 +6522,12 @@ impl Chat {
                         && other.model.is_some())
             });
             let selected = rows.iter().filter(matches).any(|other| other.active);
-            let id = if !ollama_only && key == "ollama" {
-                "ollama-choice"
-            } else {
-                key
-            };
-            let label = match (ollama_only, key) {
-                (true, "ollama") => "Cloud",
-                (true, _) => "Local",
-                _ => row.name,
-            };
-            let hint = match (configured, selected, ollama_only, key) {
+            let hint = match (configured, selected, group, key) {
                 (true, true, ..) => "configured, active",
                 (true, false, ..) => "configured",
                 (false, true, ..) => "active",
-                (false, false, true, "ollama") => "Ollama account and API key",
-                (false, false, true, _) => "running Ollama service",
+                (false, false, Some(_), "ollama") => "Ollama account and API key",
+                (false, false, Some(_), "ollama-local") => "running Ollama service",
                 _ => "",
             };
             hints.insert(id.to_owned(), hint.to_owned());
@@ -6531,7 +6538,7 @@ impl Chat {
         }
         let selected = active.unwrap_or_else(|| {
             usize::from(
-                ollama_only
+                group == Some("ollama-choice")
                     && rows
                         .iter()
                         .any(|row| row.provider == "ollama-local" && row.model.is_some()),
@@ -6539,10 +6546,11 @@ impl Chat {
         });
         self.picker = Some(Picker {
             kind: PickKind::Provider(hints),
-            title: if ollama_only {
-                "Ollama connection"
-            } else {
-                "connect to which provider?"
+            title: match group {
+                Some("ollama-choice") => "Ollama connection",
+                Some("chatgpt-choice") => "ChatGPT connection",
+                Some("zai-choice") => "Z.ai (GLM) connection",
+                _ => "connect to which provider?",
             }
             .into(),
             results,
@@ -6747,7 +6755,7 @@ impl Chat {
             draft: config::ConnectionDraft::default(),
             input: String::new(),
             attempts_left: 3,
-            entering_url: provider.needs_base_url(),
+            entering_url: provider.needs_base_url() || provider == providers::Protocol::Alibaba,
             default_url,
             placeholder_rows: 0,
         });
@@ -9250,17 +9258,6 @@ impl Chat {
     }
 
     fn set_voice(&mut self, enabled: bool, save: bool) {
-        #[cfg(unix)]
-        if enabled
-            && self.voice.is_none()
-            && !terminal::supports_keyboard_enhancement().unwrap_or(false)
-        {
-            self.history.push((
-                "! ".into(),
-                "Voice needs a terminal with key release reporting, such as Kitty.".into(),
-            ));
-            return;
-        }
         if save && let Err(error) = config::Config::save_voice(enabled) {
             self.history.push((
                 "! ".into(),
@@ -9269,7 +9266,12 @@ impl Chat {
             return;
         }
         if enabled {
-            self.voice.get_or_insert_with(crate::voice::Voice::new);
+            self.voice.get_or_insert_with(|| {
+                let mut voice = crate::voice::Voice::new();
+                voice.releases =
+                    cfg!(windows) || terminal::supports_keyboard_enhancement().unwrap_or(false);
+                voice
+            });
         } else {
             self.voice = None;
         }

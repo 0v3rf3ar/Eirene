@@ -20,7 +20,7 @@
 - Interactive HTML artifacts with a library viewer, revisions, and export
 - Background sessions: `/bg` to detach, `eirene ls` and `eirene --resume ID` to reconnect
 - Execution modes with approval control: Plan mode, read-only, and workspace-write permissions, macOS sandboxing
-- Model providers: ChatGPT, GitHub Copilot, Ollama, and custom OpenAI-compatible endpoints
+- Model providers: ChatGPT, GitHub Copilot, Ollama, Z.ai (GLM), MiniMax, Alibaba Cloud (Qwen), and custom OpenAI-compatible endpoints
 - Plugins with marketplace support (`eirene plugin`, `/plugins`)
 
 ## Install
@@ -112,6 +112,11 @@ eirene -C ./my-project
 
 `/connect` selects a provider. `/help` or F1 lists commands.
 
+For Z.ai, use `/connect zai` for the standard API or `/connect zai-coding` for the GLM Coding Plan. Enter your [Z.ai API key](https://z.ai/manage-apikey/apikey-list) when prompted, then select a model.
+
+Use `/connect minimax` for the MiniMax global API or `/connect alibaba` for Qwen. For Alibaba, press Enter to use the Singapore DashScope endpoint or paste the OpenAI-compatible base URL from your Model Studio workspace, including `/compatible-mode/v1`. Use a key from the same region.
+
+Qwen4 requests use automatic cache breakpoints with the provider’s default lifetime. Cache writes may incur charges. Other models use provider-managed caching. Eirene reports cache reads when the API returns token counts.
 
 A tag like `v0.1.0` runs the release workflow, which builds all platform archives and `SHA256SUMS`.
 
