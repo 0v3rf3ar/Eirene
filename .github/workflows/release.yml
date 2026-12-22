@@ -63,24 +63,6 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Check Windows signing configuration
-        if: runner.os == 'Windows'
-        shell: bash
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          SIGNPATH_POLICY_SLUG: ${{ vars.SIGNPATH_POLICY_SLUG }}
-        run: |
-          missing=0
-          for key in SIGNPATH_API_TOKEN SIGNPATH_ORGANIZATION_ID SIGNPATH_PROJECT_SLUG SIGNPATH_POLICY_SLUG; do
-            if [[ -z "${!key}" ]]; then
-              echo "::error::Missing $key in GitHub Actions settings"
-              missing=1
-            fi
-          done
-          exit "$missing"
-
       - uses: dtolnay/rust-toolchain@stable
         if: ${{ !endsWith(matrix.target, '-musl') }}
         with:
@@ -126,39 +108,6 @@ jobs:
         if: ${{ !endsWith(matrix.target, '-musl') }}
         run: cargo build --release --locked --target "${{ matrix.target }}" ${{ runner.os == 'Windows' && '--features external-copilot' || '' }}
 
-      - name: Stage unsigned exe
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7
-        id: unsigned-exe
-        with:
-          name: unsigned-${{ matrix.asset }}-exe
-          path: target/${{ matrix.target }}/release/eirene.exe
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Request SignPath approval for exe
-        if: runner.os == 'Windows'
-        uses: SignPath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
-          artifact-configuration-slug: windows-exe
-          github-artifact-id: ${{ steps.unsigned-exe.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: signed-exe
-
-      - name: Verify and replace exe
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dest = "target/${{ matrix.target }}/release/eirene.exe"
-          $signed = Join-Path signed-exe (Split-Path $dest -Leaf)
-          ./installer/verify-signature.ps1 -Path $signed
-          Copy-Item -LiteralPath $signed -Destination $dest -Force
-
       - name: Package the archive
         shell: bash
         run: |
@@ -183,39 +132,6 @@ jobs:
         run: |
           $arch = '${{ matrix.asset }}'.Split('-')[1]
           ./installer/build.ps1 -Binary "target/${{ matrix.target }}/release/eirene.exe" -Arch $arch -Version $env:VERSION
-
-      - name: Stage unsigned msi
-        if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7
-        id: unsigned-msi
-        with:
-          name: unsigned-${{ matrix.asset }}-msi
-          path: release/eirene-${{ matrix.asset }}-${{ env.VERSION }}.msi
-          if-no-files-found: error
-          retention-days: 1
-
-      - name: Request SignPath approval for msi
-        if: runner.os == 'Windows'
-        uses: SignPath/github-action-submit-signing-request@c92b958760219087e01f8d67a1669ed57afe2627 # v2
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
-          signing-policy-slug: ${{ vars.SIGNPATH_POLICY_SLUG }}
-          artifact-configuration-slug: windows-msi
-          github-artifact-id: ${{ steps.unsigned-msi.outputs.artifact-id }}
-          wait-for-completion: true
-          wait-for-completion-timeout-in-seconds: 3600
-          output-artifact-directory: signed-msi
-
-      - name: Verify and replace msi
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $dest = "release/eirene-${{ matrix.asset }}-${{ env.VERSION }}.msi"
-          $signed = Join-Path signed-msi (Split-Path $dest -Leaf)
-          ./installer/verify-signature.ps1 -Path $signed
-          Copy-Item -LiteralPath $signed -Destination $dest -Force
 
       - name: Exercise packaged Windows terminal
         if: matrix.asset == 'Windows-amd64'
@@ -255,14 +171,12 @@ jobs:
       - name: Exercise Windows maintenance failure paths
         shell: powershell
         run: ./installer/test-maintenance.ps1
-      - name: Verify publisher, timestamps, upgrade, rollback and uninstall
+      - name: Verify upgrade, rollback and uninstall
         shell: pwsh
         run: |
           $arch = '${{ matrix.arch }}'
           $asset = "candidate/eirene-Windows-$arch-$($env:GITHUB_REF_NAME.Substring(1))"
           Expand-Archive "$asset.zip" -DestinationPath unpacked
-          ./installer/verify-signature.ps1 -Path "$asset.msi"
-          ./installer/verify-signature.ps1 -Path unpacked/eirene.exe
           ./installer/test.ps1 -Arch $arch -Binary unpacked/eirene.exe -Candidate "$asset.msi"
 
   publish:

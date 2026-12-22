@@ -285,7 +285,14 @@ fn build_voice() -> io::Result<()> {
         if name.ends_with(".gz") {
             tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(&out)?;
         } else {
-            fs::write(out.join("miniaudio.h"), bytes)?;
+            // Miniaudio 0.11.23's ARM macro returns a value from a void
+            // function (MSVC C2562). Use the full-barrier exchange instead.
+            let header = String::from_utf8(bytes).expect("verified miniaudio header is UTF-8");
+            let header = header.replace(
+                "MA_ATOMIC_MSVC_ARM_INTRINSIC(dst, 0, order, _InterlockedExchange, ma_atomic_flag, long);",
+                "(void)order; (void)_InterlockedExchange((volatile long*)dst, (long)0);",
+            );
+            fs::write(out.join("miniaudio.h"), header)?;
         }
     }
     let build = out.join("voice-build");
