@@ -172,19 +172,71 @@ fn resolve_chat_file<'a>(
     Ok((path, line, column))
 }
 
+#[cfg(unix)]
+fn keyboard_mode(
+    voice: bool,
+    direct_kitty: bool,
+    term_program: Option<&str>,
+) -> KeyboardEnhancementFlags {
+    let mut flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+    if voice {
+        flags |= KeyboardEnhancementFlags::REPORT_EVENT_TYPES;
+        // Herdr strips Caps Lock from encoded key events. Both Herdr and
+        // Kitty preserve composed text and report Space releases in mode 3.
+        if !direct_kitty && term_program != Some("herdr") {
+            // Other terminals may require full reporting for Space releases.
+            flags |= KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
+        }
+    }
+    flags
+}
+
+#[cfg(unix)]
+fn normalize_voice_key(key: &mut event::KeyEvent) {
+    let KeyCode::Char(ch) = key.code else { return };
+    if key.kind == KeyEventKind::Release {
+        return;
+    }
+    // Crossterm substitutes the shifted alternate and clears Shift, but
+    // reports Caps Lock separately. Restore shortcut modifiers before dispatch.
+    if !(key.modifiers - KeyModifiers::SHIFT).is_empty() {
+        if ch.is_ascii_uppercase() {
+            key.code = KeyCode::Char(ch.to_ascii_lowercase());
+            key.modifiers.insert(KeyModifiers::SHIFT);
+        }
+        return;
+    }
+    if !key.state.contains(event::KeyEventState::CAPS_LOCK) {
+        return;
+    }
+    // A remaining Shift means there was no alternate, so the base letter
+    // is already correct for Caps+Shift. Don't expand one key into many.
+    fn single(mut chars: impl Iterator<Item = char>) -> Option<char> {
+        let first = chars.next()?;
+        chars.next().is_none().then_some(first)
+    }
+    let mapped = if ch.is_uppercase() || key.modifiers.contains(KeyModifiers::SHIFT) {
+        single(ch.to_lowercase())
+    } else {
+        single(ch.to_uppercase())
+    };
+    key.code = KeyCode::Char(mapped.unwrap_or(ch));
+}
+
 struct Screen {
-    native_paste: bool,
+    direct_kitty: bool,
     #[cfg(unix)]
-    voice_keys: bool,
+    voice_keys: KeyboardEnhancementFlags,
 }
 
 impl Screen {
     fn open(output: &mut impl Write) -> io::Result<Self> {
         terminal::enable_raw_mode()?;
         let screen = Self {
-            native_paste: false,
+            direct_kitty: false,
             #[cfg(unix)]
-            voice_keys: false,
+            voice_keys: KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES,
         };
         #[cfg(windows)]
         execute!(output, EnterAlternateScreen, EnableFocusChange, Hide)?;
@@ -203,7 +255,7 @@ impl Screen {
 
 impl Drop for Screen {
     fn drop(&mut self) {
-        if self.native_paste {
+        if self.direct_kitty {
             let _ = execute!(io::stdout(), Print(terminal_paste::DISABLE));
         }
         #[cfg(windows)]
@@ -2623,8 +2675,8 @@ pub fn run(
     if !config.trusts(&chat.workspace) && !confirm_workspace(&mut output, &chat.workspace)? {
         return Ok(());
     }
-    screen.native_paste = terminal_paste::supported_terminal();
-    if screen.native_paste {
+    screen.direct_kitty = terminal_paste::supported_terminal();
+    if screen.direct_kitty {
         execute!(output, Print(terminal_paste::ENABLE))?;
     }
     if config.interface_flag("voice", false) {
@@ -2680,8 +2732,8 @@ pub fn run(
             let mut current = Screen::open(&mut output)?;
             chat.companion
                 .refresh_kitty(&mut output, chat.accessible_icons)?;
-            current.native_paste = terminal_paste::supported_terminal();
-            if current.native_paste {
+            current.direct_kitty = terminal_paste::supported_terminal();
+            if current.direct_kitty {
                 execute!(output, Print(terminal_paste::ENABLE))?;
             }
             screen = Some(current);
@@ -2714,17 +2766,20 @@ pub fn run(
         }
         #[cfg(unix)]
         if let Some(screen) = &mut screen
-            && screen.voice_keys != chat.voice.is_some()
+            && screen
+                .voice_keys
+                .contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES)
+                != chat.voice.is_some()
         {
-            screen.voice_keys = chat.voice.is_some();
+            screen.voice_keys = keyboard_mode(
+                chat.voice.is_some(),
+                screen.direct_kitty,
+                std::env::var("TERM_PROGRAM").ok().as_deref(),
+            );
             // Replace the current Kitty flags without growing the screen's stack.
             execute!(
                 output,
-                Print(if screen.voice_keys {
-                    "\x1b[=11u"
-                } else {
-                    "\x1b[=1u"
-                })
+                Print(format!("\x1b[={}u", screen.voice_keys.bits()))
             )?;
         }
         if chat.remote.is_some() {
@@ -2906,7 +2961,29 @@ pub fn run(
         } else if chat.paste.is_none() && !native_paste.reading() && !pending_events.is_empty() {
             pending_events.pop_front()
         } else if event::poll(wait)? {
-            Some(event::read()?)
+            let incoming = event::read()?;
+            #[cfg(unix)]
+            let mut incoming = incoming;
+            #[cfg(unix)]
+            if screen.as_ref().is_some_and(|s| {
+                s.voice_keys
+                    .contains(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES)
+            }) && let Event::Key(key) = &mut incoming
+            {
+                // Standalone modifier events must not clear selections or
+                // turn a pending Space hold into a typed space.
+                if matches!(
+                    key.code,
+                    KeyCode::Modifier(_)
+                        | KeyCode::CapsLock
+                        | KeyCode::NumLock
+                        | KeyCode::ScrollLock
+                ) {
+                    continue;
+                }
+                normalize_voice_key(key);
+            }
+            Some(incoming)
         } else {
             None
         };
@@ -2929,7 +3006,7 @@ pub fn run(
                 chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
                 continue;
             }
-            if screen.as_ref().is_some_and(|screen| screen.native_paste) {
+            if screen.as_ref().is_some_and(|screen| screen.direct_kitty) {
                 let images = chat.mcp_input.is_none()
                     && chat.connection_prompt.is_none()
                     && chat.picker.is_none()
@@ -4263,8 +4340,8 @@ pub fn run(
             let result =
                 crate::user_shell::run_in_terminal(&command, &chat.workspace, &mut terminal_output);
             let mut current = Screen::open(&mut output)?;
-            current.native_paste = terminal_paste::supported_terminal();
-            if current.native_paste {
+            current.direct_kitty = terminal_paste::supported_terminal();
+            if current.direct_kitty {
                 execute!(output, Print(terminal_paste::ENABLE))?;
             }
             screen = Some(current);
@@ -4286,8 +4363,8 @@ pub fn run(
                 drop(screen.take());
                 let result = action.run();
                 let mut current = Screen::open(&mut output)?;
-                current.native_paste = terminal_paste::supported_terminal();
-                if current.native_paste {
+                current.direct_kitty = terminal_paste::supported_terminal();
+                if current.direct_kitty {
                     execute!(output, Print(terminal_paste::ENABLE))?;
                 }
                 screen = Some(current);
@@ -4330,18 +4407,18 @@ pub fn run(
         if std::mem::take(&mut chat.edit_config) {
             chat.clear_slash_scroll();
             chat.snow_sprites.clear(&mut output)?;
-            if screen.as_ref().is_some_and(|screen| screen.native_paste) {
+            if screen.as_ref().is_some_and(|screen| screen.direct_kitty) {
                 execute!(output, Print(terminal_paste::DISABLE))?;
             }
             if chat.open_config_editor(&mut output)? {
                 #[cfg(unix)]
                 if let Some(screen) = &mut screen {
-                    screen.voice_keys = false;
+                    screen.voice_keys = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
                 }
                 frame = None;
                 mouse_captured = None;
             }
-            if screen.as_ref().is_some_and(|screen| screen.native_paste) {
+            if screen.as_ref().is_some_and(|screen| screen.direct_kitty) {
                 execute!(output, Print(terminal_paste::ENABLE))?;
                 if let Ok(config) = config::Config::load() {
                     attachment_limit = config.attachment_limit();
@@ -14930,6 +15007,62 @@ fn wrap_line(line: &str, width: usize, result: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn voice_requests_space_release_and_restores_normal_input() {
+        for (kitty, program, flags) in [
+            (true, None, 3),
+            (false, Some("herdr"), 3),
+            (false, None, 15),
+        ] {
+            assert_eq!(super::keyboard_mode(true, kitty, program).bits(), flags);
+            assert_eq!(super::keyboard_mode(false, kitty, program).bits(), 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn voice_caps_lock_shift_and_shortcuts() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers as M};
+        for (input, mods, expected, out_mods) in [
+            ('a', M::NONE, 'A', M::NONE),
+            ('A', M::NONE, 'a', M::NONE),
+            ('a', M::SHIFT, 'a', M::SHIFT),
+            ('é', M::NONE, 'É', M::NONE),
+            ('ß', M::NONE, 'ß', M::NONE),
+            ('?', M::NONE, '?', M::NONE),
+            ('1', M::NONE, '1', M::NONE),
+            (' ', M::NONE, ' ', M::NONE),
+            ('c', M::CONTROL, 'c', M::CONTROL),
+            ('C', M::CONTROL, 'c', M::CONTROL | M::SHIFT),
+            ('V', M::CONTROL, 'v', M::CONTROL | M::SHIFT),
+            ('x', M::ALT, 'x', M::ALT),
+        ] {
+            for kind in [
+                KeyEventKind::Press,
+                KeyEventKind::Repeat,
+                KeyEventKind::Release,
+            ] {
+                let mut key = KeyEvent::new_with_kind_and_state(
+                    KeyCode::Char(input),
+                    mods,
+                    kind,
+                    KeyEventState::CAPS_LOCK | KeyEventState::NUM_LOCK,
+                );
+                let original = key;
+                super::normalize_voice_key(&mut key);
+                if kind == KeyEventKind::Release {
+                    assert_eq!(key, original);
+                } else {
+                    assert_eq!(
+                        (key.code, key.modifiers),
+                        (KeyCode::Char(expected), out_mods)
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn update_popup_paints_without_companion_and_clears() {
         let palette = super::Palette::named("default");

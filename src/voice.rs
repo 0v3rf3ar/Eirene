@@ -3,6 +3,7 @@
 use crate::composer::Composer;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 use std::ffi::{CStr, c_char, c_void};
+use std::io::Read;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{
     Arc,
@@ -10,7 +11,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-const TINY: &[u8] = include_bytes!("../assets/voice/tiny.en-q5_1.bin.zst");
+// Split the zstd stream to keep each asset below GitHub's file size limit.
+const SMALL_FIRST: &[u8] = include_bytes!("../assets/voice/small.en-q5_1.bin.zst.part00");
+const SMALL_SECOND: &[u8] = include_bytes!("../assets/voice/small.en-q5_1.bin.zst.part01");
 const RATE: usize = 16000;
 const HOLD: Duration = Duration::from_millis(160);
 
@@ -18,12 +21,13 @@ unsafe extern "C" {
     fn voice_start() -> *mut c_void;
     fn voice_samples(mic: *mut c_void, samples: *mut *const f32) -> usize;
     fn voice_stop(mic: *mut c_void);
-    fn voice_load(bytes: *mut u8, len: usize) -> *mut c_void;
+    fn voice_load(bytes: *mut u8, len: usize, gpu: *mut bool) -> *mut c_void;
     fn voice_decode(
         ctx: *mut c_void,
         data: *const f32,
         len: i32,
         threads: i32,
+        retry: bool,
         abort: extern "C" fn(*mut c_void) -> bool,
         cancel: *mut c_void,
     ) -> i32;
@@ -66,10 +70,14 @@ extern "C" fn cancelled(ptr: *mut c_void) -> bool {
     unsafe { &*ptr.cast::<AtomicBool>() }.load(Ordering::Relaxed)
 }
 
-struct Engine(*mut c_void);
+struct Engine {
+    ctx: *mut c_void,
+    gpu: bool,
+    threads: usize,
+}
 
 // Compare 20 ms frames against nearby quiet frames so the gate follows mic
-// gain and fan speed. Require 60 ms of activity to reject isolated clicks.
+// gain and fan speed. Require 100 ms of activity to reject short noise bursts.
 fn speech_region(audio: &[f32]) -> Option<std::ops::Range<usize>> {
     const FRAME: usize = RATE / 50;
     const WINDOW: usize = 50;
@@ -91,11 +99,11 @@ fn speech_region(audio: &[f32]) -> Option<std::ops::Range<usize>> {
             .1;
         // A 6 dB rise above the local background, with a low absolute floor.
         let threshold = (4.0 * floor).max(0.001_f32.powi(2));
-        for (i, run) in frames.windows(3).enumerate() {
+        for (i, run) in frames.windows(5).enumerate() {
             if run.iter().all(|&p| p > threshold) {
                 let index = end - frames.len() + i;
                 first.get_or_insert(index);
-                last = index + 3;
+                last = last.max(index + 5);
             }
         }
         if end == power.len() {
@@ -106,49 +114,123 @@ fn speech_region(audio: &[f32]) -> Option<std::ops::Range<usize>> {
     Some(first?.saturating_sub(15) * FRAME..audio.len().min((last + 15) * FRAME))
 }
 
-// Keep the existing budget on small machines. On larger systems leave
-// roughly a third of the parallelism available for the UI and other work.
-// Extra workers have diminishing returns on short encoder windows.
-fn decode_threads(available: usize, samples: usize) -> usize {
-    let budget = (available - available / 3).max(4).min(available);
-    budget.min(if samples < 2 * RATE { 6 } else { 10 })
+// Preserve consonants on both sides of a long pause. Only compact frames
+// below the absolute gate floor, never sustained low-volume speech above it.
+fn shorten_pauses(audio: &[f32]) -> Vec<f32> {
+    const FRAME: usize = RATE / 50;
+    let mut out = Vec::with_capacity(audio.len());
+    let mut start = 0;
+    let mut quiet = 0;
+    for (i, frame) in audio.chunks_exact(FRAME).enumerate() {
+        if frame.iter().all(|x| x.abs() < 0.001) {
+            quiet += 1;
+        } else {
+            if quiet >= 75 {
+                out.extend_from_slice(&audio[start..(i - quiet + 15) * FRAME]);
+                start = (i - 15) * FRAME;
+            }
+            quiet = 0;
+        }
+    }
+    out.extend_from_slice(&audio[start..]);
+    out
+}
+
+// GGML synchronizes workers at every graph node. Sharing a physical core
+// between workers can cost more in barriers than it saves in computation.
+#[cfg(target_os = "linux")]
+fn physical_cores() -> Option<usize> {
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let cores: std::collections::HashSet<_> = cpuinfo
+        .split("\n\n")
+        .filter_map(|block| {
+            let field = |name: &str| {
+                block
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(key, _)| key.trim() == name)
+                    .map(|(_, value)| value.trim())
+            };
+            Some((field("physical id")?, field("core id")?))
+        })
+        .collect();
+    Some(cores.len()).filter(|&n| n > 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn physical_cores() -> Option<usize> {
+    None
+}
+
+fn decode_threads(available: usize, cores: Option<usize>, requested: Option<usize>) -> usize {
+    requested
+        .filter(|&n| n != 0)
+        .or(cores)
+        .unwrap_or(available)
+        .clamp(1, available.clamp(1, 512)) // GGML_MAX_N_THREADS
 }
 
 impl Engine {
     fn load() -> Result<Self, String> {
-        let mut bytes = zstd::bulk::decompress(TINY, 32_166_155).map_err(|e| e.to_string())?;
-        // whisper_init_from_buffer copies weights during initialization.
-        let ctx = unsafe { voice_load(bytes.as_mut_ptr(), bytes.len()) };
-        if ctx.is_null() {
-            return Err("Could not load Whisper Tiny English".into());
-        }
-        Ok(Self(ctx))
+        let available = std::thread::available_parallelism().map_or(1, usize::from);
+        let requested = std::env::var("EIRENE_VOICE_THREADS")
+            .ok()
+            .and_then(|s| s.parse().ok());
+        let threads = decode_threads(available, physical_cores(), requested);
+        let gpu = std::env::var("EIRENE_VOICE_GPU").as_deref() != Ok("0");
+        Self::load_backend(gpu, threads)
     }
 
-    fn decode(&mut self, audio: &[f32], cancel: &AtomicBool) -> Result<String, String> {
+    fn load_backend(mut gpu: bool, threads: usize) -> Result<Self, String> {
+        let mut bytes = Vec::with_capacity(190_098_681);
+        zstd::stream::copy_decode(SMALL_FIRST.chain(SMALL_SECOND), &mut bytes)
+            .map_err(|e| e.to_string())?;
+        // whisper_init_from_buffer copies weights during initialization.
+        let mut ctx = unsafe { voice_load(bytes.as_mut_ptr(), bytes.len(), &mut gpu) };
+        if ctx.is_null() && gpu {
+            gpu = false;
+            ctx = unsafe { voice_load(bytes.as_mut_ptr(), bytes.len(), &mut gpu) };
+        }
+        if ctx.is_null() {
+            return Err("Could not load Whisper Small English".into());
+        }
+        Ok(Self { ctx, gpu, threads })
+    }
+
+    fn decode(
+        &mut self,
+        audio: &[f32],
+        cancel: &AtomicBool,
+        retry: bool,
+    ) -> Result<String, String> {
         if audio.is_empty() {
             return Ok(String::new());
         }
-        let available = std::thread::available_parallelism().map_or(2, usize::from);
-        let threads = decode_threads(available, audio.len());
+
         // The worker has exclusive access. Copy segment text before the next decode.
         let count = unsafe {
             voice_decode(
-                self.0,
+                self.ctx,
                 audio.as_ptr(),
                 audio.len() as i32,
-                threads as i32,
+                self.threads as i32,
+                retry,
                 cancelled,
                 std::ptr::from_ref(cancel).cast_mut().cast(),
             )
         };
+        if count < 0 && self.gpu && !cancel.load(Ordering::Relaxed) {
+            // Retire the failed device for the rest of this voice session.
+            *self = Self::load_backend(false, self.threads)?;
+            return self.decode(audio, cancel, retry);
+        }
         if count < 0 {
             return Err("Whisper could not transcribe this recording".into());
         }
         let mut text = String::new();
         for index in 0..count {
             unsafe {
-                let ptr = whisper_full_get_segment_text(self.0, index);
+                let ptr = whisper_full_get_segment_text(self.ctx, index);
                 if !ptr.is_null() {
                     text.push_str(&CStr::from_ptr(ptr).to_string_lossy());
                 }
@@ -160,7 +242,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        unsafe { whisper_free(self.0) };
+        unsafe { whisper_free(self.ctx) };
     }
 }
 
@@ -170,47 +252,86 @@ struct Agreement {
     draft: Vec<String>,
 }
 
-// Remove the cycles already emitted before Whisper blocked a loop.
-// Do this before agreement so previews cannot lock in the repetitions.
+// Match whole words across changes in case and punctuation. Require more
+// evidence for short phrases, which people often deliberately repeat.
+fn repeated_phrase(words: &[String]) -> Option<(usize, usize)> {
+    for width in 1..=16.min(words.len() / 4) {
+        let phrase = &words[..width];
+        let minimum = if width < 3 { 6 } else { 4 };
+        let mut end = width;
+        let mut copies = 1;
+        while words[end..].starts_with(phrase) {
+            copies += 1;
+            end += width;
+        }
+        if copies >= minimum {
+            return Some((width, end));
+        }
+    }
+    None
+}
+
+fn normalized_words(text: &str) -> Vec<String> {
+    text.split_whitespace()
+        .map(|word| {
+            let core = word.trim_matches(|c: char| c.is_ascii_punctuation());
+            if core.is_empty() { word } else { core }.to_ascii_lowercase()
+        })
+        .collect()
+}
+
 fn clean_dictation(text: &str) -> Vec<String> {
     let words: Vec<_> = text.split_whitespace().collect();
+    let keys = normalized_words(text);
     let mut result: Vec<String> = Vec::new();
     let mut i = 0;
     while i < words.len() {
-        let mut next = i + 1;
-        for width in 1..=8.min((words.len() - i) / 6) {
-            let phrase = &words[i..i + width];
-            let mut end = i + width;
-            while end + width <= words.len()
-                && phrase
+        if let Some((width, length)) = repeated_phrase(&keys[i..]) {
+            let mut end = i + length;
+            // A loop can briefly vary its ending before repeating again.
+            // Bridge only when another confirmed run of the same phrase follows.
+            if width >= 3 {
+                let phrase = &keys[i..i + width];
+                while let Some(next) = (end + 1..=keys.len().min(end + 2)).find(|&j| {
+                    keys[j..]
+                        .strip_prefix(phrase)
+                        .is_some_and(|tail| tail.starts_with(phrase))
+                }) {
+                    end = next;
+                    while keys[end..].starts_with(phrase) {
+                        end += width;
+                    }
+                }
+            }
+            let after_sentence = result.last().is_some_and(|s| s.ends_with(['.', '!', '?']));
+            if after_sentence
+                && !words[end..]
                     .iter()
-                    .zip(&words[end..])
-                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+                    .any(|w| w.contains(char::is_alphanumeric))
             {
-                end += width;
+                return result;
             }
-            if end >= i + 6 * width {
-                let after_sentence = result.last().is_some_and(|s| s.ends_with(['.', '!', '?']));
-                if after_sentence
-                    && !words[end..]
-                        .iter()
-                        .any(|w| w.contains(char::is_alphanumeric))
-                {
-                    return result;
-                }
-                if phrase.iter().any(|w| w.contains(char::is_alphanumeric)) {
-                    result.extend(phrase.iter().map(|w| w.to_string()));
-                }
-                next = end;
-                break;
+            if words[i..i + width]
+                .iter()
+                .any(|w| w.contains(char::is_alphanumeric))
+            {
+                result.extend(words[i..i + width].iter().map(|w| w.to_string()));
             }
-        }
-        if next == i + 1 {
+            i = end;
+        } else {
             result.push(words[i].to_owned());
+            i += 1;
         }
-        i = next;
     }
     result
+}
+
+fn suspect(text: &str, samples: usize) -> bool {
+    let seconds = samples.div_ceil(RATE);
+    let words = normalized_words(text);
+    words.len() > 6 * seconds + 4
+        || text.len() > 80 * seconds + 64
+        || (0..words.len()).any(|i| repeated_phrase(&words[i..]).is_some())
 }
 
 impl Agreement {
@@ -264,7 +385,7 @@ impl DecodeCache {
     fn run(
         &mut self,
         job: &Job,
-        decode: impl FnOnce(&[f32]) -> Result<String, String>,
+        mut decode: impl FnMut(&[f32], bool) -> Result<String, String>,
     ) -> Result<Update, String> {
         let range = speech_region(&job.audio).unwrap_or_default();
         if let Some((id, previous, _)) = &self.last
@@ -279,13 +400,27 @@ impl DecodeCache {
             });
         }
         self.last = None;
-        let text = decode(&job.audio[range.clone()])?;
-        if !job.final_pass {
-            // Reject implausibly dense previews before they can enter agreement.
-            let seconds = range.len().div_ceil(RATE);
-            if text.split_whitespace().count() > 6 * seconds + 4 || text.len() > 80 * seconds + 64 {
+        let audio = shorten_pauses(&job.audio[range.clone()]);
+        if audio.is_empty() {
+            return Ok(Update::Text(job.take, String::new(), job.final_pass));
+        }
+        let mut text = decode(&audio, false)?;
+        if suspect(&text, audio.len()) {
+            // Never cache a bad preview as the final result.
+            if !job.final_pass || job.cancel.load(Ordering::Relaxed) {
                 return Ok(Update::Unchanged(job.take));
             }
+            let alternative = decode(&audio, true)?;
+            if !alternative.trim().is_empty() && !suspect(&alternative, audio.len()) {
+                text = alternative;
+            } else {
+                text = clean_dictation(&text).join(" ");
+                if suspect(&text, audio.len()) {
+                    text.clear();
+                }
+            }
+        }
+        if !job.final_pass {
             self.last = Some((job.take, range, text.clone()));
         }
         Ok(Update::Text(job.take, text, job.final_pass))
@@ -300,7 +435,9 @@ fn worker(jobs: Receiver<Job>, updates: &Sender<Result<Update, String>>) -> Resu
         if job.cancel.load(Ordering::Relaxed) {
             continue;
         }
-        let result = cache.run(&job, |audio| engine.decode(audio, &job.cancel));
+        let result = cache.run(&job, |audio, retry| {
+            engine.decode(audio, &job.cancel, retry)
+        });
         if job.cancel.load(Ordering::Relaxed) {
             continue;
         }
@@ -406,7 +543,7 @@ impl Voice {
 
     pub fn status(&self) -> Option<(&'static str, Option<[u8; BARS]>)> {
         match &self.phase {
-            Phase::Loading => Some(("Loading Tiny.en…", None)),
+            Phase::Loading => Some(("Loading Small.en…", None)),
             Phase::Ready | Phase::Pressed(_) => None,
             Phase::Recording(_, _, meter) => Some(("● Recording", Some(meter.visible))),
             Phase::Finishing => Some(("Finalizing…", None)),
@@ -474,8 +611,9 @@ impl Voice {
         let Event::Key(key) = event else {
             return matches!(event, Event::Mouse(_) | Event::Paste(_));
         };
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        if key.kind != KeyEventKind::Release
+            && (key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL))
         {
             self.reset();
             return true;
@@ -601,6 +739,80 @@ mod tests {
     }
 
     #[test]
+    fn recurring_variant_does_not_leak_into_the_draft() {
+        let phrase = "Turn 8 for the rougher. ";
+        let block = format!("{}TURN 8 for the rougher, rough night. ", phrase.repeat(5));
+        let text = format!(
+            "I finished the draft. {}{}",
+            block.repeat(3),
+            phrase.repeat(2)
+        );
+        assert!(suspect(&text, RATE * 60));
+        assert_eq!(clean_dictation(&text).join(" "), "I finished the draft.");
+        for normal in [
+            "I meant to say it. I meant to say it. I meant to say it.",
+            "Go go go! Turn left, turn left, then stop.",
+            "Turn 8 for the first. Turn 8 for the second. Turn 8 for the third.",
+        ] {
+            assert!(!suspect(normal, RATE * 10));
+            assert_eq!(clean_dictation(normal).join(" "), normal);
+        }
+    }
+
+    #[test]
+    fn retry_only_suspect_finals_and_keep_valid_speech_if_both_loop() {
+        let mut job = Job {
+            take: 7,
+            audio: vec![0.; RATE * 2],
+            final_pass: false,
+            cancel: Arc::default(),
+        };
+        job.audio[RATE / 2..RATE].fill(0.1);
+        let bad = format!("Keep this. {}", "Turn 8 for the rougher. ".repeat(8));
+        let mut cache = DecodeCache::default();
+        let preview = cache
+            .run(&job, |_, retry| {
+                assert!(!retry);
+                Ok(bad.clone())
+            })
+            .unwrap();
+        assert!(matches!(preview, Update::Unchanged(7)));
+        job.final_pass = true;
+        for (alternative, expected) in [
+            ("Keep this. More speech.", "Keep this. More speech."),
+            (bad.as_str(), "Keep this."),
+        ] {
+            let mut passes = Vec::new();
+            let result = cache
+                .run(&job, |_, retry| {
+                    passes.push(retry);
+                    Ok(if retry {
+                        alternative.into()
+                    } else {
+                        bad.clone()
+                    })
+                })
+                .unwrap();
+            assert_eq!(passes, [false, true]);
+            assert!(matches!(result, Update::Text(7, text, true) if text == expected));
+        }
+    }
+
+    #[test]
+    fn short_noise_bursts_and_long_pauses() {
+        let mut audio = vec![0.; RATE * 4];
+        audio[RATE..RATE + RATE * 8 / 100].fill(0.2);
+        assert!(speech_region(&audio).is_none());
+        audio[..RATE].fill(0.003);
+        audio[3 * RATE..].fill(0.004);
+        let compact = shorten_pauses(&audio);
+        assert_eq!(compact.len(), RATE * 26 / 10 + RATE * 8 / 100);
+        assert_eq!(&compact[..RATE], &audio[..RATE]);
+        assert_eq!(&compact[compact.len() - RATE..], &audio[3 * RATE..]);
+        assert_eq!(shorten_pauses(&compact), compact);
+    }
+
+    #[test]
     fn dictation_spells_eirene_in_previews_and_final_text() {
         let mut transcript = Agreement::default();
         transcript.update("Hey Irene, open irene’s settings.", false);
@@ -627,23 +839,23 @@ mod tests {
         let mut cache = DecodeCache::default();
         assert!(matches!(
             cache
-                .run(&job, |_| Ok("unexpected words ".repeat(100)))
+                .run(&job, |_, _| Ok("unexpected words ".repeat(100)))
                 .unwrap(),
             Update::Unchanged(3)
         ));
-        cache.run(&job, |_| Ok("hello".into())).unwrap();
+        cache.run(&job, |_, _| Ok("hello".into())).unwrap();
         job.audio.extend(vec![0.; RATE]);
         assert!(matches!(
-            cache.run(&job, |_| panic!()).unwrap(),
+            cache.run(&job, |_, _| panic!()).unwrap(),
             Update::Unchanged(3)
         ));
         job.final_pass = true;
         assert!(
-            matches!(cache.run(&job, |_| panic!()).unwrap(), Update::Text(3,s,true) if s=="hello")
+            matches!(cache.run(&job, |_, _| panic!()).unwrap(), Update::Text(3,s,true) if s=="hello")
         );
         job.take += 1;
         assert!(
-            matches!(cache.run(&job, |_| Ok("new".into())).unwrap(), Update::Text(4,s,true) if s=="new")
+            matches!(cache.run(&job, |_, _| Ok("new".into())).unwrap(), Update::Text(4,s,true) if s=="new")
         );
     }
 
@@ -675,15 +887,13 @@ mod tests {
     }
 
     #[test]
-    fn decoder_scales_with_available_parallelism_and_clip_length() {
-        for available in 1..=4 {
-            assert_eq!(decode_threads(available, RATE * 10), available);
-        }
-        assert_eq!(decode_threads(8, RATE * 10), 6);
-        assert_eq!(decode_threads(12, RATE * 10), 8);
-        assert_eq!(decode_threads(22, RATE), 6);
-        assert_eq!(decode_threads(22, RATE * 10), 10);
-        assert_eq!(decode_threads(64, RATE * 10), 10);
+    fn decoder_respects_core_count_cpu_limits_and_overrides() {
+        assert_eq!(decode_threads(22, Some(16), None), 16);
+        assert_eq!(decode_threads(22, Some(16), Some(22)), 22);
+        assert_eq!(decode_threads(4, Some(16), Some(32)), 4);
+        assert_eq!(decode_threads(64, None, None), 64);
+        assert_eq!(decode_threads(1, None, Some(0)), 1);
+        assert_eq!(decode_threads(1024, None, None), 512);
     }
 
     #[test]
@@ -742,7 +952,11 @@ mod tests {
             KeyModifiers::NONE,
             KeyEventKind::Release,
         ));
+        // Kitty sends plain repeated Space presses and a distinct release.
+        let repeated = Event::Key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert!(voice.handle(&repeated, &mut input));
         assert!(voice.handle(&release, &mut input));
+        assert!(!voice.handle(&release, &mut input));
         voice.phase = Phase::Finishing;
         voice.transcript.update("check this first draft", false);
         voice.transcript.update("check this new draft", false);
@@ -764,7 +978,7 @@ mod tests {
 
     #[test]
     #[ignore = "runs native inference on the upstream speech sample"]
-    fn bundled_tiny_transcribes_speech() {
+    fn bundled_small_transcribes_speech() {
         let wav = include_bytes!(concat!(
             env!("OUT_DIR"),
             "/whisper.cpp-1.9.5/samples/jfk.wav"
@@ -775,6 +989,7 @@ mod tests {
             .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.)
             .collect();
         let mut engine = Engine::load().unwrap();
+        eprintln!("gpu={} threads={}", engine.gpu, engine.threads);
         let mut transcript = Agreement::default();
         for end in [RATE * 4, RATE * 7, samples.len()] {
             let final_pass = end == samples.len();
@@ -783,6 +998,7 @@ mod tests {
                 .decode(
                     &samples[speech_region(&samples[..end]).unwrap()],
                     &AtomicBool::new(false),
+                    false,
                 )
                 .unwrap();
             eprintln!("final={final_pass} {:?} {text}", started.elapsed());
@@ -790,5 +1006,9 @@ mod tests {
         }
         let text = transcript.visible.to_lowercase();
         assert!(text.contains("country"), "{text}");
+        let retry = engine
+            .decode(&samples, &AtomicBool::new(false), true)
+            .unwrap();
+        assert!(retry.to_lowercase().contains("country"), "{retry}");
     }
 }

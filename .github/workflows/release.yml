@@ -87,11 +87,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       # Native Linux builds use shared OpenSSL 3 as required by Copilot.
-      - name: Install OpenSSL headers
+      - name: Install OpenSSL and Vulkan build dependencies
         if: endsWith(matrix.target, '-gnu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev
+          sudo apt-get install -y libssl-dev libvulkan-dev glslc spirv-headers
 
       - name: Link Homebrew OpenSSL statically
         if: runner.os == 'macOS'

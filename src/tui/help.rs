@@ -624,7 +624,7 @@ fn guide(name: &str) -> (&'static str, &'static str) {
             "/clear",
         ),
         "/voice" => (
-            "Choose On or Off for offline English dictation with Whisper Tiny. Eirene saves your choice. Hold Space to speak, release to finish, or press Esc to cancel. Gray words may change. Tap Space to type a space. Review the draft and press Enter to send.",
+            "Choose On or Off for offline English dictation with Whisper Small. Eirene saves your choice. Hold Space to speak, release to finish, or press Esc to cancel. Gray words may change. Tap Space to type a space. Review the draft and press Enter to send.",
             "/voice\n/voice off",
         ),
         "/compact" => (

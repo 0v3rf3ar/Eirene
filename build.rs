@@ -244,6 +244,7 @@ fn build_voice() -> io::Result<()> {
     use std::fs;
     println!("cargo:rerun-if-changed=native/voice");
     println!("cargo:rerun-if-env-changed=EIRENE_VOICE_SOURCES");
+    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let sources = env::var_os("EIRENE_VOICE_SOURCES")
         .map(PathBuf::from)
@@ -294,6 +295,13 @@ fn build_voice() -> io::Result<()> {
         .arg(&build)
         .arg("-DCMAKE_BUILD_TYPE=Release")
         .arg(format!("-DSOURCE_DIR={}", out.display()));
+    cmake.arg(
+        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
+            "-DEIRENE_MUSL=ON"
+        } else {
+            "-DEIRENE_MUSL=OFF"
+        },
+    );
     if env::var("TARGET").unwrap() == "aarch64-pc-windows-msvc" {
         cmake.args(["-A", "ARM64"]);
     }
@@ -318,7 +326,20 @@ fn build_voice() -> io::Result<()> {
         "cargo:rustc-link-search=native={}",
         build.join("lib").display()
     );
-    for lib in ["eirene_voice", "whisper", "ggml", "ggml-cpu", "ggml-base"] {
+    let backend = fs::read_to_string(build.join("backend"))?;
+    for lib in ["eirene_voice", "whisper", "ggml"] {
+        println!("cargo:rustc-link-lib=static={lib}");
+    }
+    if backend != "cpu" {
+        println!("cargo:rustc-link-lib=static=ggml-{backend}");
+    }
+    if backend == "metal" {
+        for framework in ["Foundation", "Metal", "MetalKit"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rustc-link-lib=objc");
+    }
+    for lib in ["ggml-cpu", "ggml-base"] {
         println!("cargo:rustc-link-lib=static={lib}");
     }
     match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
