@@ -1,0 +1,32 @@
+name: Voice
+on:
+  push:
+    paths:
+      - src/voice.rs
+      - native/voice/**
+      - assets/voice/**
+      - build.rs
+      - .github/workflows/voice.yml
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  dictation:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      EIRENE_VOICE_GPU: '0'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 'lts/*'
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --bin eirene voice::tests
+      - run: cargo test --locked --bin eirene bundled_base_transcribes_speech -- --ignored --nocapture

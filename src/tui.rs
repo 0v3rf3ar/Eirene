@@ -2958,6 +2958,14 @@ pub fn run(
         } else {
             wait
         };
+        let wait = if !detached
+            && frame.as_ref().is_some_and(|view| view.companion.is_some())
+            && let Some(deadline) = chat.companion.next_frame()
+        {
+            wait.min(deadline.saturating_duration_since(Instant::now()))
+        } else {
+            wait
+        };
         let event = if detached {
             std::thread::sleep(wait);
             continue;
@@ -4467,9 +4475,26 @@ pub fn run(
         shell_lighting = lighting;
         repaint |= chat.caret.tick(Instant::now(), chat.reduce_motion);
         let (width, height) = terminal::size()?;
-        if let Some(view) = &frame {
-            repaint |=
-                chat.companion_placement(width, height, view.composer_border) != view.companion;
+        if let Some(view) = &mut frame {
+            let next = chat.companion_placement(width, height, view.composer_border);
+            if next != view.companion {
+                // Animation alone does not require laying out the entire transcript.
+                if !repaint
+                    && view.width == width
+                    && view.rows.len() == usize::from(height)
+                    && let (Some(old), Some(place)) = (view.companion, next)
+                    && place.can_overpaint(old, chat.companion.is_sixel())
+                {
+                    let mut packet = Vec::from(&b"\x1b[?2026h"[..]);
+                    chat.companion.paint(place, &mut packet)?;
+                    packet.extend_from_slice(b"\x1b[?2026l");
+                    output.write_all(&packet)?;
+                    output.flush()?;
+                    view.companion = next;
+                } else {
+                    repaint = true;
+                }
+            }
         }
         if repaint
             || frame
@@ -11282,11 +11307,7 @@ impl Chat {
         }
         let old_placement = old.and_then(|view| view.companion);
         let sixel = self.companion.is_sixel();
-        let erase = if sixel && old_placement != frame.companion {
-            old_placement
-        } else {
-            None
-        };
+        let erase = old_placement.filter(|_| sixel && old_placement != frame.companion);
         let repaint = old.filter(|old| frame.comparable_to(old));
         let previews_changed = repaint.is_none_or(|old| old.previews != frame.previews);
         let paint_previews = previews_changed
@@ -11307,8 +11328,11 @@ impl Chat {
                     })
         });
 
-        output.write_all(b"\x1b[?2026h")?;
-        let result = (|| {
+        // Graphics helpers may flush. Stage the complete synchronized update
+        // before any row clears reach terminals without synchronized output.
+        let mut packet = Vec::from(&b"\x1b[?2026h"[..]);
+        {
+            let output = &mut packet;
             if let Some(wave) = old.and_then(|frame| frame.wave.as_ref())
                 && (repaint.is_none() || Some(wave) != frame.wave.as_ref())
             {
@@ -11341,11 +11365,10 @@ impl Chat {
             if paint_previews && !frame.previews.is_empty() {
                 self.draft_images.paint(&frame.previews, sixel, output)?;
             }
-            Ok::<_, io::Error>(())
-        })();
-        output.write_all(b"\x1b[?2026l")?;
+        }
+        packet.extend_from_slice(b"\x1b[?2026l");
+        output.write_all(&packet)?;
         output.flush()?;
-        result?;
         *previous = Some(frame);
         Ok(())
     }
@@ -12663,18 +12686,8 @@ impl Chat {
                 .get(index)
                 .and_then(|range| range.as_ref())
                 .map(|range| range.start + prefix.len()..range.end + prefix.len());
-            if preview.is_some()
-                && let Some(range) = input.selection.take()
-            {
-                input.add_span(
-                    range,
-                    if plain {
-                        Color::DarkGrey
-                    } else {
-                        tui_theme::rgb(0x888888)
-                    },
-                    Attribute::Reset,
-                );
+            if preview.is_some() {
+                input.style_voice_preview(plain);
             }
             input.marker = (index == 0).then_some(shell_color.unwrap_or(self.palette.accent));
             if shell_dim {
@@ -13538,6 +13551,25 @@ fn paint_markup(
 }
 
 impl Row {
+    fn style_voice_preview(&mut self, plain: bool) {
+        if let Some(range) = self.selection.take() {
+            let gray = if plain {
+                Color::DarkGrey
+            } else {
+                tui_theme::rgb(0x888888)
+            };
+            self.add_span(
+                range,
+                gray,
+                if cfg!(windows) {
+                    Attribute::Dim
+                } else {
+                    Attribute::Reset
+                },
+            );
+        }
+    }
+
     fn add_span(&mut self, bytes: std::ops::Range<usize>, color: Color, attribute: Attribute) {
         if !bytes.is_empty()
             && self.text.is_char_boundary(bytes.start)
@@ -14305,7 +14337,8 @@ impl Frame {
         }
         let dirty = |index: usize| {
             comparable.is_none_or(|old| self.row_changed(old, index))
-                || erase.is_some_and(|placement| placement.rows().contains(&(index as u16)))
+                || erase
+                    .is_some_and(|placement| placement.exposes_row(self.companion, index as u16))
         };
         for (index, row) in self.rows.iter().enumerate() {
             if !dirty(index) {
@@ -15318,6 +15351,21 @@ mod tests {
             new.paint(Some(old), &mut out).unwrap();
             assert!(String::from_utf8(out).unwrap().contains("─"));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn voice_preview_paints_dim_text_and_resets_intensity() {
+        let mut frame = Frame::new(40, 4, Color::Reset);
+        frame.line(0, "  Hi there", 40, Color::Reset);
+        let row = frame.rows[0].as_mut().unwrap();
+        row.selection = Some(5..10);
+        row.style_voice_preview(false);
+        let mut output = Vec::new();
+        row.paint_text(row.input_offset(), &mut output).unwrap();
+        let painted = String::from_utf8(output).unwrap();
+        assert!(painted.starts_with("Hi "));
+        assert!(painted.contains("\x1b[2mthere\x1b[22m"), "{painted:?}");
     }
 
     #[test]

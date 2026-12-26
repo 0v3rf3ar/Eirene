@@ -70,6 +70,45 @@ pub struct Placement {
 }
 
 impl Placement {
+    pub fn can_overpaint(self, old: Self, sixel: bool) -> bool {
+        self.same_bounds(old) && (!sixel || !old.rows().any(|row| old.exposes_row(Some(self), row)))
+    }
+
+    fn same_bounds(self, old: Self) -> bool {
+        (Self {
+            pose: old.pose,
+            ..self
+        }) == old
+    }
+
+    // Sixel paints transparent pixels by leaving the terminal untouched. Restore
+    // only rows where the old silhouette extends outside the new one (e.g. notes).
+    pub fn exposes_row(self, next: Option<Self>, row: u16) -> bool {
+        if !self.rows().contains(&row) {
+            return false;
+        }
+        let Some(next) = next.filter(|p| self.same_bounds(*p)) else {
+            return true;
+        };
+        let Some(y) = row.checked_sub(self.row + self.bubble_rows) else {
+            return false;
+        };
+        if self.pose == next.pose {
+            return false;
+        }
+        let (Some(before), Some(after)) = (&FRAMES[self.pose], &FRAMES[next.pose]) else {
+            return true;
+        };
+        // Include both edges for source pixels straddling a terminal cell.
+        let top = usize::from(y) * SIDE / usize::from(HEIGHT);
+        let bottom = ((usize::from(y) + 1) * SIDE).div_ceil(usize::from(HEIGHT));
+        let bytes = top * SIDE * 4..bottom * SIDE * 4;
+        before[bytes.clone()]
+            .chunks_exact(4)
+            .zip(after[bytes].chunks_exact(4))
+            .any(|(a, b)| a[3] >= 128 && b[3] < 128)
+    }
+
     pub fn with_update(mut self) -> Self {
         if self.row >= BUBBLE_ROWS && BUBBLE.is_some() {
             self.bubble_rows = BUBBLE_ROWS;
@@ -102,11 +141,12 @@ pub struct Companion {
     last_poke: Option<Instant>,
     poke_count: u8,
     next_moment: Instant,
+    next_frame: Option<Instant>,
     moment: Option<(usize, Instant)>,
     started: Instant,
     uploaded: Option<((usize, bool), u32)>,
     refresh_image: bool,
-    sixel: Option<((usize, bool), u16, String)>,
+    encoded: HashMap<(usize, bool, u16), String>,
 }
 
 impl Companion {
@@ -124,11 +164,12 @@ impl Companion {
             last_poke: None,
             poke_count: 0,
             next_moment: now + moment_gap(),
+            next_frame: None,
             moment: None,
             started: now,
             uploaded: None,
             refresh_image: false,
-            sixel: None,
+            encoded: HashMap::new(),
         })
     }
 
@@ -141,21 +182,25 @@ impl Companion {
         self.foreground = foreground;
         self.refresh_image = true;
         self.uploaded = None;
-        self.sixel = None;
+        self.encoded.clear();
         Ok(())
     }
 
     pub fn resized(&mut self) {
         // A terminal can discard graphics on resize without changing the pose.
         self.refresh_image = true;
+        self.encoded.clear();
         if let Some(cell) = measured_cell().filter(|cell| *cell != self.cell) {
             self.cell = cell;
-            self.sixel = None;
         }
     }
 
     pub fn needs_repaint(&self) -> bool {
         self.refresh_image
+    }
+
+    pub fn next_frame(&self) -> Option<Instant> {
+        self.next_frame
     }
 
     pub fn supported(&self) -> bool {
@@ -196,6 +241,7 @@ impl Companion {
         reduced: bool,
         working: bool,
     ) -> Option<Placement> {
+        self.next_frame = None;
         self.protocol?;
         let border = border?;
         if !self.enabled || accessible || width < 48 || height < 20 {
@@ -211,6 +257,9 @@ impl Companion {
             .last_poke
             .is_some_and(|last| now - last < Duration::from_millis(reaction_duration))
         {
+            self.next_frame = self
+                .last_poke
+                .map(|t| t + Duration::from_millis(reaction_duration));
             reaction
         } else if self.asked {
             if now - self.last_interaction >= Duration::from_secs(60) {
@@ -252,21 +301,27 @@ impl Companion {
             self.moment = Some((random() as usize % MOMENTS.len(), now));
         }
         if let Some((index, start)) = self.moment {
-            let mut elapsed = (now - start).as_millis();
+            let mut end = start;
             for &(pose, duration) in MOMENTS[index] {
-                if elapsed < u128::from(duration) {
+                end += Duration::from_millis(duration);
+                if now < end {
+                    self.next_frame = Some(end);
                     return pose;
                 }
-                elapsed -= u128::from(duration);
             }
             self.moment = None;
             self.next_moment = now + moment_gap();
         }
-        if (now - self.started).as_millis() / 400 % 10 == 8 {
-            BLINK
-        } else {
-            IDLE
-        }
+        let elapsed = (now - self.started).as_millis() as u64;
+        let phase = elapsed % 4000;
+        let (pose, boundary) = match phase {
+            0..3200 => (IDLE, 3200),
+            3200..3600 => (BLINK, 3600),
+            _ => (IDLE, 7200),
+        };
+        let deadline = self.started + Duration::from_millis(elapsed - phase + boundary);
+        self.next_frame = Some(deadline.min(self.next_moment));
+        pose
     }
 
     pub fn poke(&mut self, placement: Option<Placement>, x: u16, y: u16) -> bool {
@@ -322,12 +377,32 @@ impl Companion {
         } else {
             SIDE
         };
-        let combined;
-        let pixels = if place.has_update() {
-            combined = with_bubble(pixels);
-            &combined
-        } else {
-            pixels
+        let kitty = self.protocol == Some(Protocol::Kitty);
+        let entry = self
+            .encoded
+            .entry((place.pose, place.has_update(), columns));
+        let data = match entry {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let combined;
+                let pixels = if place.has_update() {
+                    combined = with_bubble(pixels);
+                    &combined
+                } else {
+                    pixels
+                };
+                entry.insert(if kitty {
+                    kitty_frame(place.pose, pixels, height)?
+                } else {
+                    encode_sixel(
+                        pixels,
+                        SIDE,
+                        height,
+                        usize::from(columns) * usize::from(self.cell.0),
+                        usize::from(rows) * usize::from(self.cell.1),
+                    )
+                })
+            }
         };
         let mut sequence = String::new();
         let mut old_image = None;
@@ -341,7 +416,6 @@ impl Companion {
                     old_image = previous.map(|(_, id)| id);
                     // Place the next sprite before releasing the visible one.
                     image_id += u32::from(old_image == Some(IMAGE_ID));
-                    let data = kitty_frame(place.pose, pixels, height)?;
                     for (offset, chunk) in data.as_bytes().chunks(4096).enumerate() {
                         let more = usize::from((offset + 1) * 4096 < data.len());
                         let _ = write!(
@@ -365,24 +439,7 @@ impl Companion {
                 "\x1b_Ga=p,i={image_id},p=1,c={columns},r={rows},z=1,C=1,q=2\x1b\\"
             );
         } else {
-            if self
-                .sixel
-                .as_ref()
-                .is_none_or(|(pose, columns, _)| (*pose, *columns) != (key, place.columns))
-            {
-                self.sixel = Some((
-                    key,
-                    columns,
-                    encode_sixel(
-                        pixels,
-                        SIDE,
-                        height,
-                        usize::from(columns) * usize::from(self.cell.0),
-                        usize::from(rows) * usize::from(self.cell.1),
-                    ),
-                ));
-            }
-            sequence.push_str(&self.sixel.as_ref().expect("encoded Sixel").2);
+            sequence.push_str(data);
         }
         sequence.push_str("\x1b8");
         if let Some(id) = old_image {
@@ -777,4 +834,74 @@ pub(crate) fn encode_sixel(
         }
     }
     format!("\x1bP0;1;0q\"1;1;{width};{height}{definitions}{bands}\x1b\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn place(pose: usize) -> Placement {
+        Placement {
+            row: 3,
+            column: 50,
+            columns: 12,
+            pose,
+            bubble_rows: 0,
+        }
+    }
+
+    #[test]
+    fn companion_animation_deadlines() {
+        let mut sprite = Companion::new(&mut Vec::new(), true, true).unwrap();
+        let start = sprite.started;
+        assert_eq!(sprite.idle_pose(start), IDLE);
+        let blink = start + Duration::from_millis(3200);
+        assert_eq!(sprite.next_frame(), Some(blink));
+        assert_eq!(sprite.idle_pose(blink), BLINK);
+        assert_eq!(
+            sprite.next_frame(),
+            Some(blink + Duration::from_millis(400))
+        );
+        sprite.moment = Some((0, blink));
+        assert_eq!(sprite.idle_pose(blink + Duration::from_millis(450)), 8);
+        assert_eq!(
+            sprite.next_frame(),
+            Some(blink + Duration::from_millis(800))
+        );
+    }
+
+    #[test]
+    fn companion_sixel_idle_animations_do_not_erase_rows() {
+        let idle = place(IDLE);
+        for pose in [BLINK, 7, 8, 9] {
+            assert!(place(pose).can_overpaint(idle, true), "enter {pose}");
+            assert!(idle.can_overpaint(place(pose), true), "leave {pose}");
+        }
+        for pose in [10, 11, 12] {
+            let humming = place(pose);
+            let restored = humming
+                .rows()
+                .filter(|&row| humming.exposes_row(Some(idle), row))
+                .count();
+            assert!(restored < usize::from(HEIGHT));
+        }
+        assert!(!idle.can_overpaint(idle.with_update(), true));
+        let mut sprite = Companion::new(&mut Vec::new(), true, true).unwrap();
+        sprite.protocol = Some(Protocol::Sixel);
+        for pose in [IDLE, BLINK, IDLE] {
+            sprite.paint(place(pose), &mut Vec::new()).unwrap();
+        }
+        assert_eq!(sprite.encoded.len(), 2);
+    }
+
+    #[test]
+    fn companion_kitty_replaces_before_deleting() {
+        let mut sprite = Companion::new(&mut Vec::new(), true, true).unwrap();
+        sprite.protocol = Some(Protocol::Kitty);
+        sprite.paint(place(IDLE), &mut Vec::new()).unwrap();
+        let mut packet = Vec::new();
+        sprite.paint(place(BLINK), &mut packet).unwrap();
+        sprite.clear(&mut Vec::new()).unwrap();
+        let data = String::from_utf8(packet).unwrap();
+        assert!(data.find("_Ga=p").unwrap() < data.find("_Ga=d").unwrap());
+    }
 }

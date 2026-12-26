@@ -104,6 +104,10 @@ jobs:
               "target/$TARGET/release/eirene" --version
             '
 
+      - name: Enable Vulkan voice acceleration on Windows x64
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: ./scripts/windows-vulkan.ps1
+
       - name: Build
         if: ${{ !endsWith(matrix.target, '-musl') }}
         run: cargo build --release --locked --target "${{ matrix.target }}" ${{ runner.os == 'Windows' && '--features external-copilot' || '' }}

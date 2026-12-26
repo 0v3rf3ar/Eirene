@@ -26,6 +26,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - name: Enable Vulkan voice acceleration on Windows x64
+        if: matrix.arch == 'amd64'
+        run: ./scripts/windows-vulkan.ps1
       - name: Build local Windows packages
         run: ./installer/package.ps1
       - name: Verify the exact installer and portable executable

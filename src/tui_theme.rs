@@ -417,8 +417,8 @@ pub const THEMES: &[(&str, &str, Palette)] = &[
         ),
     ),
     (
-        "vantawhit",
-        "Vantawhit",
+        "vantawhite",
+        "Vantawhite",
         nivarra(
             0x000000,
             0xffffff,
@@ -463,7 +463,7 @@ pub fn resolve(name: &str) -> Option<&'static str> {
     let name = name.trim().to_lowercase().replace(['_', ' '], "-");
     match name.as_str() {
         "catppuccin-latte" => return Some("latte"),
-        "white" => return Some("vantawhit"),
+        "white" | "vantawhit" => return Some("vantawhite"),
         "auto" | "desktop" => return Some(SYSTEM),
         _ => {}
     }
@@ -1184,7 +1184,14 @@ mod tests {
             assert_eq!(palette.inline_code(), standout(false), "{theme}");
         }
         // Light themes dim the gold so it stays readable on the page.
-        assert_eq!(Palette::named("vantawhit").inline_code(), standout(true));
+        assert_eq!(Palette::named("vantawhite").inline_code(), standout(true));
+    }
+
+    #[test]
+    fn vantawhite_accepts_previous_settings() {
+        for name in ["Vantawhite", "vantawhit", "white"] {
+            assert_eq!(super::resolve(name), Some("vantawhite"));
+        }
         assert_eq!(Palette::fallback(Color::Reset).inline_code(), Color::Reset);
     }
 

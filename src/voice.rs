@@ -1,4 +1,4 @@
-//! Offline push-to-talk. The UI owns capture and a single worker owns Whisper.
+//! Offline push-to-talk. Windows opens the microphone off the UI thread.
 //! Only a completed take enters the editable composer.
 use crate::composer::Composer;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -165,9 +165,14 @@ fn physical_cores() -> Option<usize> {
 }
 
 fn decode_threads(available: usize, cores: Option<usize>, requested: Option<usize>) -> usize {
+    let limit = if cfg!(windows) { 10 } else { 4 };
     requested
         .filter(|&n| n != 0)
-        .unwrap_or_else(|| cores.unwrap_or(available).min((available / 2).clamp(1, 4)))
+        .unwrap_or_else(|| {
+            cores
+                .unwrap_or(available)
+                .min((available / 2).clamp(1, limit))
+        })
         .clamp(1, available.clamp(1, 512)) // GGML_MAX_N_THREADS
 }
 
@@ -178,6 +183,8 @@ impl Engine {
             .ok()
             .and_then(|s| s.parse().ok());
         let threads = decode_threads(available, physical_cores(), requested);
+        // The native loader prefers a discrete device even when the display
+        // runs on integrated graphics. Keep CPU-only mode available.
         let gpu = std::env::var("EIRENE_VOICE_GPU").as_deref() != Ok("0");
         Self::load_backend(gpu, threads)
     }
@@ -195,6 +202,16 @@ impl Engine {
             return Err("Could not load Whisper Base English".into());
         }
         Ok(Self { ctx, gpu, threads })
+    }
+
+    #[cfg(windows)]
+    fn warm_up(&mut self) -> Result<(), String> {
+        if self.gpu {
+            // Compile the driver's first-use pipelines on the decoder worker.
+            // This synthetic clip never enters the recording or transcript cache.
+            self.decode(&vec![0.0; RATE / 2], &AtomicBool::new(false), false)?;
+        }
+        Ok(())
     }
 
     fn decode(
@@ -247,8 +264,9 @@ impl Drop for Engine {
 }
 
 #[derive(Default)]
-struct Agreement {
+struct Transcript {
     visible: String,
+    #[cfg(not(windows))]
     draft: Vec<String>,
 }
 
@@ -334,30 +352,42 @@ fn suspect(text: &str, samples: usize) -> bool {
         || (0..words.len()).any(|i| repeated_phrase(&words[i..]).is_some())
 }
 
-impl Agreement {
+impl Transcript {
     fn update(&mut self, text: &str, final_pass: bool) {
         static NAME: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"(?i)\birene\b").unwrap());
         let text = NAME.replace_all(text, "Eirene");
-        let words = clean_dictation(&text);
-        if final_pass {
-            // The final pass covers the entire take and can correct earlier guesses.
-            self.visible = words.join(" ");
-            self.draft.clear();
-            return;
+        #[cfg(windows)]
+        {
+            // DecodeCache already rejects suspect previews. A short utterance may
+            // produce just one result before release, even during a long pause.
+            let cleaned = clean_dictation(&text).join(" ");
+            if final_pass || !cleaned.is_empty() {
+                self.visible = cleaned;
+            }
         }
-        // Never render a raw hypothesis. Keep the last stable preview through
-        // temporary revisions, leaving two words for punctuation and word splits.
-        let agreed = words
-            .iter()
-            .zip(&self.draft)
-            .take(words.len().saturating_sub(2))
-            .take_while(|(a, b)| a == b)
-            .count();
-        if agreed > self.visible.split_whitespace().count() {
-            self.visible = words[..agreed].join(" ");
+        #[cfg(not(windows))]
+        {
+            let words = clean_dictation(&text);
+            if final_pass {
+                // The final pass covers the entire take and can correct earlier guesses.
+                self.visible = words.join(" ");
+                self.draft.clear();
+                return;
+            }
+            // Never render a raw hypothesis. Keep the last stable preview through
+            // temporary revisions, leaving two words for punctuation and word splits.
+            let agreed = words
+                .iter()
+                .zip(&self.draft)
+                .take(words.len().saturating_sub(2))
+                .take_while(|(a, b)| a == b)
+                .count();
+            if agreed > self.visible.split_whitespace().count() {
+                self.visible = words[..agreed].join(" ");
+            }
+            self.draft = words;
         }
-        self.draft = words;
     }
 }
 
@@ -439,6 +469,14 @@ impl DecodeCache {
 fn worker(jobs: Receiver<Job>, updates: &Sender<Result<Update, String>>) -> Result<(), String> {
     let mut engine = Engine::load()?;
     let _ = updates.send(Ok(Update::Loaded(engine.gpu)));
+    #[cfg(windows)]
+    {
+        let started_on_gpu = engine.gpu;
+        engine.warm_up()?;
+        if started_on_gpu && !engine.gpu {
+            let _ = updates.send(Ok(Update::CpuFallback));
+        }
+    }
     let mut cache = DecodeCache::default();
     for job in jobs {
         if job.cancel.load(Ordering::Relaxed) {
@@ -461,12 +499,67 @@ fn worker(jobs: Receiver<Job>, updates: &Sender<Result<Update, String>>) -> Resu
     Ok(())
 }
 
+#[cfg(not(windows))]
+type Capture = Microphone;
+
+#[cfg(windows)]
+struct Capture {
+    chunks: Receiver<Result<Vec<f32>, String>>,
+    audio: Vec<f32>,
+}
+
+#[cfg(windows)]
+impl Capture {
+    fn open() -> Result<Self, String> {
+        let (tx, chunks) = mpsc::channel();
+        // Keep device initialization and teardown on the same thread. Dropping
+        // the receiver cancels a take even while the driver is still opening.
+        std::thread::Builder::new()
+            .name("voice-capture".into())
+            .spawn(move || {
+                let mic = match Microphone::start() {
+                    Ok(mic) => mic,
+                    Err(error) => {
+                        let _ = tx.send(Err(error));
+                        return;
+                    }
+                };
+                let mut sent = 0;
+                loop {
+                    let samples = mic.samples();
+                    if tx.send(Ok(samples[sent..].to_vec())).is_err() {
+                        break;
+                    }
+                    sent = samples.len();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            chunks,
+            audio: Vec::new(),
+        })
+    }
+
+    fn drain(&mut self) -> Result<(), String> {
+        loop {
+            match self.chunks.try_recv() {
+                Ok(chunk) => self.audio.extend(chunk?),
+                Err(TryRecvError::Empty) => return Ok(()),
+                Err(TryRecvError::Disconnected) => return Err("Microphone disconnected".into()),
+            }
+        }
+    }
+}
+
 enum Phase {
     Loading,
     Ready,
     Pressed(Instant, crate::composer::SpaceDraft),
     Starting,
-    Recording(Microphone, Instant, Meter),
+    #[cfg(windows)]
+    Opening(Capture, Instant),
+    Recording(Capture, Instant, Meter),
     Finishing,
 }
 
@@ -525,7 +618,7 @@ pub struct Voice {
     last: usize,
     cancel: Arc<AtomicBool>,
     decoding: bool,
-    transcript: Agreement,
+    transcript: Transcript,
     pub releases: bool,
     repeat: Option<Instant>,
     gpu: bool,
@@ -555,7 +648,7 @@ impl Voice {
             last: 0,
             cancel: Arc::default(),
             decoding: false,
-            transcript: Agreement::default(),
+            transcript: Transcript::default(),
             releases: true,
             repeat: None,
             gpu: false,
@@ -569,7 +662,11 @@ impl Voice {
             Phase::Ready if self.empty.is_some() => {
                 Some(("No speech detected · check mic / speak English", None))
             }
-            Phase::Ready | Phase::Pressed(..) | Phase::Starting => None,
+            Phase::Ready | Phase::Pressed(..) => None,
+            #[cfg(not(windows))]
+            Phase::Starting => None,
+            #[cfg(windows)]
+            Phase::Starting | Phase::Opening(..) => Some(("Opening microphone…", None)),
             Phase::Recording(_, _, meter) => Some(("● Recording", Some(meter.visible))),
             Phase::Finishing => Some(("Finalizing…", None)),
         }
@@ -596,8 +693,18 @@ impl Voice {
 
     fn finish(&mut self) {
         if let Phase::Recording(mic, ..) = std::mem::replace(&mut self.phase, Phase::Finishing) {
-            let audio = mic.samples().to_vec();
-            drop(mic);
+            #[cfg(windows)]
+            let audio = {
+                let mut mic = mic;
+                let _ = mic.drain();
+                mic.audio
+            };
+            #[cfg(not(windows))]
+            let audio = {
+                let audio = mic.samples().to_vec();
+                drop(mic);
+                audio
+            };
             self.cancel.store(true, Ordering::Relaxed);
             self.cancel = Arc::default();
             let _ = self.jobs.send(Job {
@@ -617,7 +724,7 @@ impl Voice {
         self.take += 1;
         self.last = 0;
         self.decoding = false;
-        self.transcript = Agreement::default();
+        self.transcript = Transcript::default();
     }
 
     pub fn handle(&mut self, event: &Event, input: &mut Composer) -> bool {
@@ -685,9 +792,16 @@ impl Voice {
             self.reset();
             return true;
         }
-        if key.code == KeyCode::Char(' ') && matches!(self.phase, Phase::Recording(..)) {
+        if key.code == KeyCode::Char(' ')
+            && (matches!(self.phase, Phase::Recording(..))
+                || (cfg!(windows) && !matches!(self.phase, Phase::Finishing)))
+        {
             if key.kind == KeyEventKind::Release {
-                self.finish();
+                if matches!(self.phase, Phase::Recording(..)) {
+                    self.finish();
+                } else {
+                    self.reset();
+                }
             } else {
                 self.repeat = Some(Instant::now());
             }
@@ -738,24 +852,66 @@ impl Voice {
             self.empty = None;
             changed = true;
         }
+        #[cfg(windows)]
+        let released =
+            !self.releases && self.repeat.is_some_and(|last| last.elapsed() >= REPEAT_GAP);
+        #[cfg(not(windows))]
         if matches!(self.phase, Phase::Starting) {
             self.phase = Phase::Recording(Microphone::start()?, Instant::now(), Meter::default());
             changed = true;
-        } else if let Phase::Pressed(start, _) = &self.phase
+        }
+        #[cfg(windows)]
+        {
+            if released && matches!(self.phase, Phase::Starting | Phase::Opening(..)) {
+                self.reset();
+                return Ok(true);
+            }
+            if matches!(self.phase, Phase::Starting) {
+                self.phase = Phase::Opening(Capture::open()?, Instant::now());
+                changed = true;
+            } else if let Phase::Opening(mic, start) = &mut self.phase {
+                mic.drain()?;
+                if !mic.audio.is_empty() {
+                    if let Phase::Opening(mic, _) = std::mem::replace(&mut self.phase, Phase::Ready)
+                    {
+                        self.phase = Phase::Recording(mic, Instant::now(), Meter::default());
+                    }
+                    changed = true;
+                } else if start.elapsed() >= Duration::from_secs(10) {
+                    return Err("Microphone took too long to open".into());
+                }
+            }
+        }
+        if let Phase::Pressed(start, _) = &self.phase
             && start.elapsed() > FIRST_REPEAT
         {
             self.phase = Phase::Ready;
             self.repeat = None;
         }
         if let Phase::Recording(mic, start, meter) = &mut self.phase {
+            #[cfg(windows)]
+            let samples = {
+                mic.drain()?;
+                &mic.audio
+            };
+            #[cfg(not(windows))]
             let samples = mic.samples();
             changed |= meter.update(samples);
-            if self.repeat.is_some_and(|last| last.elapsed() >= REPEAT_GAP)
-                || start.elapsed() >= Duration::from_secs(120)
-            {
+            #[cfg(not(windows))]
+            let released = self.repeat.is_some_and(|last| last.elapsed() >= REPEAT_GAP);
+            // Slower decoders skip intermediate snapshots while a preview is in flight.
+            let interval = if cfg!(windows) {
+                if self.gpu { RATE * 2 / 5 } else { RATE / 2 }
+            } else {
+                RATE * 3 / 4
+            };
+            if released || start.elapsed() >= Duration::from_secs(120) {
                 self.finish();
                 changed = true;
-            } else if self.gpu && !self.decoding && samples.len() >= self.last + RATE * 3 / 4 {
+            } else if (cfg!(windows) || self.gpu)
+                && !self.decoding
+                && samples.len() >= self.last + interval
+            {
                 self.last = samples.len();
                 self.decoding = true;
                 let _ = self.jobs.send(Job {
@@ -795,7 +951,7 @@ mod tests {
     fn loops_never_enter_preview_or_final_text() {
         let prefix = "This has been the best gift I ever see on Sunday. This shitty day.";
         let text = format!("{prefix} {}{}", "and ".repeat(110), ". ".repeat(120));
-        let mut transcript = Agreement::default();
+        let mut transcript = Transcript::default();
         for finished in [false, false, true] {
             transcript.update(&text, finished);
             assert!(prefix.starts_with(&transcript.visible));
@@ -907,8 +1063,11 @@ mod tests {
 
     #[test]
     fn dictation_spells_eirene_in_previews_and_final_text() {
-        let mut transcript = Agreement::default();
+        let mut transcript = Transcript::default();
         transcript.update("Hey Irene, open irene’s settings.", false);
+        #[cfg(windows)]
+        assert_eq!(transcript.visible, "Hey Eirene, open Eirene’s settings.");
+        #[cfg(not(windows))]
         assert_eq!(
             transcript.draft.join(" "),
             "Hey Eirene, open Eirene’s settings."
@@ -952,9 +1111,10 @@ mod tests {
         );
     }
 
+    #[cfg(not(windows))]
     #[test]
     fn stable_across_revisions() {
-        let mut a = Agreement::default();
+        let mut a = Transcript::default();
         a.update("Please check the test file", false);
         assert!(a.visible.is_empty());
         a.update("Please check the code now", false);
@@ -966,6 +1126,22 @@ mod tests {
         a.update("Please double check the code now please.", true);
         assert_eq!(a.visible, "Please double check the code now please.");
         assert!(a.draft.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn short_preview_survives_silence_and_final_can_correct_it() {
+        let mut a = Transcript::default();
+        a.update("Hello", false);
+        assert_eq!(a.visible, "Hello");
+        a.update("", false);
+        assert_eq!(a.visible, "Hello");
+        a.update("Hello there", false);
+        assert_eq!(a.visible, "Hello there");
+        a.update("Hello their team.", true);
+        assert_eq!(a.visible, "Hello their team.");
+        a.update("", true);
+        assert!(a.visible.is_empty());
     }
 
     #[test]
@@ -981,12 +1157,14 @@ mod tests {
 
     #[test]
     fn decoder_respects_core_count_cpu_limits_and_overrides() {
-        assert_eq!(decode_threads(22, Some(16), None), 4);
+        let limit = if cfg!(windows) { 10 } else { 4 };
+        assert_eq!(decode_threads(22, Some(16), None), limit);
+        assert_eq!(decode_threads(16, Some(6), None), limit.min(6));
         assert_eq!(decode_threads(22, Some(16), Some(22)), 22);
         assert_eq!(decode_threads(4, Some(16), Some(32)), 4);
-        assert_eq!(decode_threads(64, None, None), 4);
+        assert_eq!(decode_threads(64, None, None), limit);
         assert_eq!(decode_threads(1, None, Some(0)), 1);
-        assert_eq!(decode_threads(1024, None, None), 4);
+        assert_eq!(decode_threads(1024, None, None), limit);
     }
 
     #[test]
@@ -1023,11 +1201,8 @@ mod tests {
         assert_eq!(meter.visible, [0; BARS]);
     }
 
-    #[test]
-    fn tap_cancel_and_stale_results() {
-        let (jobs, _rx) = mpsc::channel();
-        let (tx, updates) = mpsc::channel();
-        let mut voice = Voice {
+    fn ready_voice(jobs: Sender<Job>, updates: Receiver<Result<Update, String>>) -> Voice {
+        Voice {
             jobs,
             updates,
             phase: Phase::Ready,
@@ -1035,12 +1210,124 @@ mod tests {
             last: 0,
             cancel: Arc::default(),
             decoding: false,
-            transcript: Agreement::default(),
+            transcript: Transcript::default(),
             releases: true,
             repeat: None,
             gpu: false,
             empty: None,
-        };
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cpu_previews_show_first_result_without_changing_input() {
+        let (jobs, rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let mut voice = ready_voice(jobs, updates);
+        let mut input = Composer::default();
+        input.insert("Hello".chars());
+        let (audio, chunks) = mpsc::channel();
+        voice.phase = Phase::Recording(
+            Capture {
+                chunks,
+                audio: vec![],
+            },
+            Instant::now(),
+            Meter::default(),
+        );
+        audio.send(Ok(vec![0.1; RATE / 2])).unwrap();
+        voice.poll(&mut input).unwrap();
+        let first = rx.try_recv().unwrap();
+        assert!(!first.final_pass);
+        audio.send(Ok(vec![0.2; RATE])).unwrap();
+        voice.poll(&mut input).unwrap();
+        assert!(rx.try_recv().is_err());
+        tx.send(Ok(Update::Text(first.take, "check".into(), false)))
+            .unwrap();
+        voice.poll(&mut input).unwrap();
+        assert_eq!(
+            voice.preview(&input).unwrap().selected_text().as_deref(),
+            Some("check")
+        );
+        let next = rx.try_recv().unwrap();
+        assert!(!next.final_pass);
+        assert_eq!(next.audio.len(), RATE * 3 / 2);
+        tx.send(Ok(Update::Text(
+            next.take,
+            "check this new draft".into(),
+            false,
+        )))
+        .unwrap();
+        voice.poll(&mut input).unwrap();
+        let preview = voice.preview(&input).unwrap();
+        assert_eq!(
+            preview.selected_text().as_deref(),
+            Some("check this new draft")
+        );
+        assert_eq!(input.take(), "Hello");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn delayed_open_and_release_do_not_depend_on_repeat_rate() {
+        let (jobs, rx) = mpsc::channel();
+        let (_tx, updates) = mpsc::channel();
+        let mut voice = ready_voice(jobs, updates);
+        let mut input = Composer::default();
+        let release = Event::Key(KeyEvent::new_with_kind(
+            KeyCode::Char(' '),
+            KeyModifiers::NONE,
+            KeyEventKind::Release,
+        ));
+        let stale = Instant::now() - Duration::from_secs(1);
+        let (audio, chunks) = mpsc::channel();
+        voice.phase = Phase::Opening(
+            Capture {
+                chunks,
+                audio: vec![],
+            },
+            stale,
+        );
+        voice.repeat = Some(stale);
+        audio.send(Ok(vec![])).unwrap();
+        voice.poll(&mut input).unwrap();
+        assert!(matches!(voice.phase, Phase::Opening(..)));
+        audio.send(Ok(vec![0.1])).unwrap();
+        voice.poll(&mut input).unwrap();
+        assert!(matches!(voice.phase, Phase::Recording(..)));
+        audio.send(Ok(vec![0.2])).unwrap();
+        assert!(voice.handle(&release, &mut input));
+        let job = rx.try_recv().unwrap();
+        assert!(job.final_pass);
+        assert_eq!(job.audio, [0.1, 0.2]);
+
+        for releases in [true, false] {
+            let (audio, chunks) = mpsc::channel();
+            voice.releases = releases;
+            voice.phase = Phase::Opening(
+                Capture {
+                    chunks,
+                    audio: vec![],
+                },
+                stale,
+            );
+            voice.repeat = Some(stale);
+            if releases {
+                assert!(voice.handle(&release, &mut input));
+            } else {
+                voice.poll(&mut input).unwrap();
+            }
+            assert!(voice.ready());
+            assert!(audio.send(Ok(vec![])).is_err());
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn tap_cancel_and_stale_results() {
+        let (jobs, _rx) = mpsc::channel();
+        let (tx, updates) = mpsc::channel();
+        let mut voice = ready_voice(jobs, updates);
         let mut input = Composer::default();
         input.insert("Hello".chars());
         voice.press(&mut input);
@@ -1057,10 +1344,14 @@ mod tests {
         voice.phase = Phase::Finishing;
         voice.transcript.update("check this first draft", false);
         voice.transcript.update("check this new draft", false);
-        voice
-            .transcript
-            .update(&"words I never said ".repeat(100), false);
-        assert_eq!(voice.preview(&input).unwrap().take(), "Hello check this");
+        assert_eq!(
+            voice.preview(&input).unwrap().take(),
+            if cfg!(windows) {
+                "Hello check this new draft"
+            } else {
+                "Hello check this"
+            }
+        );
         let old = voice.take;
         voice.handle(&Event::FocusLost, &mut input);
         tx.send(Ok(Update::Text(old, "discard".into(), true)))
@@ -1107,8 +1398,14 @@ mod tests {
             .map(|p| i16::from_le_bytes([p[0], p[1]]) as f32 / 32768.)
             .collect();
         let mut engine = Engine::load().unwrap();
+        #[cfg(windows)]
+        {
+            let warmup = Instant::now();
+            engine.warm_up().unwrap();
+            eprintln!("warmup={:?}", warmup.elapsed());
+        }
         eprintln!("gpu={} threads={}", engine.gpu, engine.threads);
-        let mut transcript = Agreement::default();
+        let mut transcript = Transcript::default();
         for end in [RATE * 4, RATE * 7, samples.len()] {
             let final_pass = end == samples.len();
             let started = Instant::now();

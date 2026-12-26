@@ -26,6 +26,10 @@ if(NOT APPLE AND NOT CMAKE_CROSSCOMPILING AND NOT EIRENE_MUSL AND CMAKE_VERSION 
         set(GGML_VULKAN ON CACHE BOOL "" FORCE)
     endif()
 endif()
+if(MSVC AND GGML_VULKAN)
+    # Keep the shader generator's nested compiler probes below MSBuild's path limit.
+    set_property(DIRECTORY PROPERTY EP_BASE "${CMAKE_BINARY_DIR}/vk")
+endif()
 add_subdirectory("${SOURCE_DIR}/whisper.cpp-1.9.5" whisper-build EXCLUDE_FROM_ALL)
 add_library(eirene_voice STATIC voice.cpp)
 target_link_libraries(eirene_voice PRIVATE whisper)
