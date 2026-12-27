@@ -1,7 +1,5 @@
 name: Windows runtime
 on:
-  push:
-  pull_request:
   workflow_dispatch:
     inputs:
       packages:

@@ -1,13 +1,5 @@
 name: Voice
 on:
-  push:
-    paths:
-      - src/voice.rs
-      - native/voice/**
-      - assets/voice/**
-      - build.rs
-      - .github/workflows/voice.yml
-  pull_request:
   workflow_dispatch:
 permissions:
   contents: read
