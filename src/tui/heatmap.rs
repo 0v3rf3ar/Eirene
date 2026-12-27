@@ -489,6 +489,21 @@ pub(super) enum Panel {
 }
 
 impl Panel {
+    pub(super) fn web_view(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Self::Loading(_) => json!({"title":"Activity","pending":true}),
+            Self::Error(error) => json!({"title":"Activity","notice":error}),
+            Self::Ready(data, tm) => {
+                let today = ordinal(tm);
+                let days = (today - 83..=today)
+                    .map(|day| data.days.get(&day).copied().unwrap_or_default())
+                    .collect::<Vec<_>>();
+                json!({"title":"Activity","fields":{"Sessions":data.chats,"Turns":data.turns,"Tokens":data.tokens,"Artifacts":data.artifacts},"days":days})
+            }
+        }
+    }
+
     pub fn open(directory: PathBuf) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {

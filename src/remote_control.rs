@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -16,9 +16,26 @@ const PAIR_LIFETIME: Duration = Duration::from_secs(600);
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum Action {
-    Resize { columns: u16, rows: u16 },
-    Scroll { lines: i16 },
+    Resize {
+        columns: u16,
+        rows: u16,
+    },
+    Scroll {
+        lines: i16,
+    },
     Latest,
+    Models {
+        provider: String,
+        profile: Option<String>,
+    },
+    CancelPicker {
+        prompt: String,
+    },
+    ModePicker,
+    CancelModels,
+    Page {
+        end: usize,
+    },
     Dismiss,
     Send {
         text: String,
@@ -27,8 +44,14 @@ pub enum Action {
         files: Vec<Upload>,
     },
     StopTurn,
-    Choose { prompt: String, choice: String },
-    Answer { prompt: String, text: String },
+    Choose {
+        prompt: String,
+        choice: String,
+    },
+    Answer {
+        prompt: String,
+        text: String,
+    },
 }
 
 #[derive(Deserialize)]
@@ -47,8 +70,10 @@ pub struct Pairing {
 
 struct State {
     pairing: Option<Pairing>,
+    photos: std::collections::HashSet<String>,
     approved: std::collections::BTreeMap<Uuid, String>,
-    snapshot: Arc<[u8]>,
+    snapshot: Arc<Snapshot>,
+    last_frame_poll: Option<Instant>,
     revision: u64,
     started: Instant,
     last_poll: Option<Instant>,
@@ -72,6 +97,84 @@ fn acceptor(cert: &std::path::Path, key: &std::path::Path) -> io::Result<SslAcce
     tls.set_certificate_chain_file(cert)?;
     tls.check_private_key()?;
     Ok(tls.build())
+}
+
+/// Never include credentials, URL paths or query parameters in the web picker.
+fn connection_host(url: &str) -> Option<&str> {
+    url.split_once("://")?
+        .1
+        .split(['/', '?', '#'])
+        .next()?
+        .rsplit('@')
+        .next()
+}
+
+#[test]
+fn remote_connection_host_excludes_secrets() {
+    assert_eq!(
+        connection_host("https://user:pass@localhost:8080/secret/v1?key=value"),
+        Some("localhost:8080")
+    );
+    assert_eq!(connection_host("https://host?key=value"), Some("host"));
+    assert_eq!(connection_host("invalid"), None);
+}
+
+fn web_connections(config: &Config) -> Value {
+    let mut list = Vec::new();
+    for row in config.providers(None, true) {
+        let Some(protocol) = crate::providers::Protocol::parse(row.provider) else {
+            continue;
+        };
+        let mut add = |profile: Option<&str>, entry: &Value| {
+            let name = match row.provider {
+                "ollama-local" => "Ollama Local",
+                "ollama" => "Ollama Cloud",
+                _ => row.name,
+            };
+            let host = if protocol.needs_base_url() {
+                entry["base_url"].as_str().and_then(connection_host)
+            } else {
+                None
+            };
+            list.push(
+                json!({"provider":row.provider,"name":name,"profile":profile,
+                "host":host,"model":entry["model"].as_str()}),
+            );
+        };
+        add(None, &config.setting("providers")[row.provider]);
+        if protocol.needs_base_url()
+            && let Some(saved) = config.saved_profiles(protocol)
+        {
+            for (id, entry) in saved {
+                add(Some(id), entry);
+            }
+        }
+    }
+    Value::Array(list)
+}
+
+pub fn model_draft(
+    provider: &str,
+    profile: Option<&str>,
+) -> Option<crate::config::ConnectionDraft> {
+    let config = Config::load().ok()?;
+    let protocol = crate::providers::Protocol::parse(provider)?;
+    if !config
+        .providers(None, true)
+        .iter()
+        .any(|row| row.provider == provider && row.supported)
+    {
+        return None;
+    }
+    let mut draft = crate::config::ConnectionDraft::default();
+    if let Some(id) = profile {
+        if !protocol.needs_base_url() {
+            return None;
+        }
+        let entry = config.saved_profiles(protocol)?.get(id)?.clone();
+        draft.profile = Some(crate::config::CustomProfile::Saved(id.to_owned(), entry));
+    }
+    Some(draft)
 }
 
 impl Remote {
@@ -149,8 +252,10 @@ impl Remote {
         };
         let state = Arc::new(Mutex::new(State {
             pairing: None,
+            photos: Default::default(),
             approved: std::collections::BTreeMap::new(),
-            snapshot: Arc::from(&b"null"[..]),
+            snapshot: Arc::new(Snapshot::new(b"null".to_vec())),
+            last_frame_poll: None,
             revision: 0,
             started: Instant::now(),
             last_poll: None,
@@ -246,13 +351,28 @@ impl Remote {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
     }
 
+    pub fn needs_terminal_frame(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .last_frame_poll
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+    }
+
     pub fn publish(&self, snapshot: Value) {
         let Ok(bytes) = serde_json::to_vec(&snapshot) else {
             return;
         };
         let mut state = self.state.lock().unwrap();
-        if *state.snapshot != bytes {
-            state.snapshot = bytes.into();
+        if state.snapshot.bytes != bytes {
+            state.photos = snapshot["conversation"]["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|message| message["photos"].as_array().into_iter().flatten())
+                .filter_map(|photo| photo["id"].as_str().map(str::to_owned))
+                .collect();
+            state.snapshot = Arc::new(Snapshot::new(bytes));
             state.revision += 1;
         }
     }
@@ -291,20 +411,73 @@ fn reply(
     stream.write_all(bytes)
 }
 
-// Compress changed snapshots on the HTTP thread, outside the state lock.
-fn reply_snapshot(stream: impl Write, tag: &str, bytes: &[u8], gzip: bool) -> io::Result<()> {
-    let mut headers = format!("ETag: {tag}\r\nVary: Accept-Encoding\r\n");
-    let compressed;
-    let body = if gzip && bytes.len() > 1024 {
-        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        encoder.write_all(bytes)?;
-        compressed = encoder.finish()?;
-        headers.push_str("Content-Encoding: gzip\r\n");
-        compressed.as_slice()
-    } else {
-        bytes
-    };
-    reply(stream, "200 OK", "application/json", &headers, body)
+// Compress once per revision on the HTTP thread, outside the UI state lock.
+struct Snapshot {
+    bytes: Vec<u8>,
+    compressed: OnceLock<Vec<u8>>,
+}
+
+impl Snapshot {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            compressed: OnceLock::new(),
+        }
+    }
+}
+
+fn accepts_gzip(header: Option<&str>) -> bool {
+    header.is_some_and(|value| {
+        value.split(',').any(|entry| {
+            let mut parts = entry.trim().split(';');
+            parts
+                .next()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("gzip"))
+                && parts.all(|param| {
+                    param
+                        .trim()
+                        .strip_prefix("q=")
+                        .and_then(|q| q.parse::<f32>().ok())
+                        .is_some_and(|q| q > 0.0 && q <= 1.0)
+                })
+        })
+    })
+}
+
+fn reply_encoded(
+    stream: impl Write,
+    mime: &str,
+    headers: &str,
+    bytes: &[u8],
+    gzip: bool,
+    cache: &OnceLock<Vec<u8>>,
+) -> io::Result<()> {
+    let mut headers = format!("{headers}Vary: Accept-Encoding\r\n");
+    let mut body = bytes;
+    if gzip && bytes.len() > 1024 {
+        if cache.get().is_none() {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(bytes)?;
+            let _ = cache.set(encoder.finish()?);
+        }
+        if let Some(compressed) = cache.get().filter(|v| v.len() < bytes.len()) {
+            headers.push_str("Content-Encoding: gzip\r\n");
+            body = compressed;
+        }
+    }
+    reply(stream, "200 OK", mime, &headers, body)
+}
+
+fn reply_snapshot(stream: impl Write, tag: &str, data: &Snapshot, gzip: bool) -> io::Result<()> {
+    reply_encoded(
+        stream,
+        "application/json",
+        &format!("ETag: {tag}\r\n"),
+        &data.bytes,
+        gzip,
+        &data.compressed,
+    )
 }
 
 struct Endpoint<'a> {
@@ -416,14 +589,17 @@ fn serve(
         reader.read_exact(&mut body)?;
     }
     let route = route.unwrap();
-    let csp = "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'\r\n";
+    let gzip = accepts_gzip(field("Accept-Encoding"));
+    let csp = "Content-Security-Policy: default-src 'self'; img-src 'self' blob:; style-src 'unsafe-inline'; frame-ancestors 'none'; frame-src 'self'; object-src 'none'; base-uri 'none'\r\n";
     if method == "GET" && route.is_empty() {
-        return reply(
+        static COMPRESSED: OnceLock<Vec<u8>> = OnceLock::new();
+        return reply_encoded(
             stream,
-            "200 OK",
             "text/html; charset=utf-8",
             csp,
             PAGE.as_bytes(),
+            gzip,
+            &COMPRESSED,
         );
     }
     if method == "GET"
@@ -458,13 +634,26 @@ fn serve(
             include_bytes!("../img/eirene.png"),
         );
     }
-    if method == "GET" && route == "app.js" {
-        return reply(
+    if method == "GET" && route == "mermaid.js" {
+        static COMPRESSED: OnceLock<Vec<u8>> = OnceLock::new();
+        return reply_encoded(
             stream,
-            "200 OK",
+            "text/javascript; charset=utf-8",
+            "Content-Security-Policy: default-src 'none'\r\n",
+            crate::mermaid::WORKER.as_bytes(),
+            gzip,
+            &COMPRESSED,
+        );
+    }
+    if method == "GET" && route == "app.js" {
+        static COMPRESSED: OnceLock<Vec<u8>> = OnceLock::new();
+        return reply_encoded(
+            stream,
             "text/javascript; charset=utf-8",
             "",
             SCRIPT.as_bytes(),
+            gzip,
+            &COMPRESSED,
         );
     }
     let mut state = shared.lock().unwrap();
@@ -480,20 +669,37 @@ fn serve(
     }
     let approved = cookie.is_some_and(|id| state.approved.contains_key(&id));
     match (method, route) {
+        ("GET", "providers") if approved => {
+            drop(state);
+            match Config::load() {
+                Ok(config) => reply(
+                    stream,
+                    "200 OK",
+                    "application/json",
+                    "",
+                    &serde_json::to_vec(&web_connections(&config))?,
+                ),
+                Err(_) => reply(
+                    stream,
+                    "500 Internal Server Error",
+                    "text/plain",
+                    "",
+                    "Cannot read configured providers".as_bytes(),
+                ),
+            }
+        }
         ("GET", "state") => {
             if approved {
                 state.last_poll = Some(Instant::now());
+                if field("X-Eirene-View") != Some("chat") {
+                    state.last_frame_poll = state.last_poll;
+                }
                 let tag = format!("\"{}\"", state.revision);
                 let bytes = state.snapshot.clone();
                 drop(state);
                 return if field("If-None-Match") == Some(tag.as_str()) {
                     reply(stream, "304 Not Modified", "application/json", "", b"")
                 } else {
-                    let gzip = field("Accept-Encoding").is_some_and(|value| {
-                        value
-                            .split(',')
-                            .any(|encoding| encoding.trim().eq_ignore_ascii_case("gzip"))
-                    });
                     reply_snapshot(stream, &tag, &bytes, gzip)
                 };
             }
@@ -560,8 +766,8 @@ fn serve(
             reply(stream, "204 No Content", "text/plain", &header, b"")
         }
         ("POST", "action") if approved => {
-            let action = serde_json::from_slice::<Action>(&body)?;
             drop(state);
+            let action = serde_json::from_slice::<Action>(&body)?;
             if let Action::Send { file, files, .. } = &action {
                 let uploads = file.iter().chain(files);
                 if uploads.clone().count() > 12
@@ -590,6 +796,33 @@ fn serve(
                 reply(stream, "204 No Content", "text/plain", "", b"")
             } else {
                 reply(stream, "409 Conflict", "text/plain", "", b"Try again")
+            }
+        }
+        ("GET", asset) if approved && asset.starts_with("photo/") => {
+            let id = &asset[6..];
+            let allowed = state.photos.contains(id);
+            drop(state);
+            if allowed
+                && let Ok(path) = crate::attachments::path(id)
+                && let Ok(meta) = path.metadata()
+                && meta.len() <= 20_000_000
+                && let Ok(bytes) = std::fs::read(path)
+                && let Ok(
+                    format @ (image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::Gif
+                    | image::ImageFormat::WebP),
+                ) = image::guess_format(&bytes)
+            {
+                reply(
+                    stream,
+                    "200 OK",
+                    format.to_mime_type(),
+                    "Content-Security-Policy: sandbox; default-src 'none'\r\n",
+                    &bytes,
+                )
+            } else {
+                reply(stream, "404 Not Found", "text/plain", "", b"Not found")
             }
         }
         ("GET", asset) if approved && asset.starts_with("artifact/") => {
@@ -651,11 +884,38 @@ pub fn pairing_qr(link: &str) -> io::Result<Vec<String>> {
 }
 
 #[test]
+fn remote_asset_compression() {
+    assert!(accepts_gzip(Some("br, gzip;q=0.8")));
+    assert!(!accepts_gzip(Some("gzip;q=0, br")));
+    for asset in [PAGE, SCRIPT] {
+        let cache = OnceLock::new();
+        let mut response = Vec::new();
+        reply_encoded(
+            &mut response,
+            "text/plain",
+            "",
+            asset.as_bytes(),
+            true,
+            &cache,
+        )
+        .unwrap();
+        let compressed = cache.get().unwrap();
+        let mut decoded = String::new();
+        flate2::read::GzDecoder::new(compressed.as_slice())
+            .read_to_string(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, asset);
+        assert!(compressed.len() < asset.len());
+    }
+}
+
+#[test]
 fn remote_snapshot_compression_round_trips() {
     let payload = br#"{"text":"a repeated transcript row"}"#.repeat(128);
-    for gzip in [true, false] {
+    let snapshot = Snapshot::new(payload.clone());
+    for gzip in [true, true, false] {
         let mut response = Vec::new();
-        reply_snapshot(&mut response, "\"7\"", &payload, gzip).unwrap();
+        reply_snapshot(&mut response, "\"7\"", &snapshot, gzip).unwrap();
         let boundary = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let headers = std::str::from_utf8(&response[..boundary]).unwrap();
         let body = &response[boundary + 4..];

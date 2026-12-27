@@ -597,6 +597,20 @@ enum PickKind {
     },
 }
 impl PickKind {
+    fn web_choices(&self) -> bool {
+        matches!(
+            self,
+            Self::Approval { .. }
+                | Self::Question(_)
+                | Self::ClearPlan
+                | Self::ImplementPlan
+                | Self::ReasoningEffort { .. }
+                | Self::Mode
+                | Self::Model { .. }
+                | Self::Theme
+        )
+    }
+
     fn is_inline(&self) -> bool {
         matches!(
             self,
@@ -2071,6 +2085,13 @@ struct UpdateJob {
     latest: Option<crate::update::Progress>,
 }
 
+struct WebMessage {
+    prefix: String,
+    body: String,
+    state: &'static str,
+    rendered: serde_json::Value,
+}
+
 struct Chat {
     voice: Option<crate::voice::Voice>,
     caret: CaretBlink,
@@ -2195,7 +2216,11 @@ struct Chat {
     remote_input: Option<RemoteInput>,
     memory_edit: Option<u64>,
     remote_scroll: Option<TranscriptScroll>,
+    remote_end: Option<usize>,
+    remote_usage: Option<(usize, sessions::SessionUsage)>,
     message_files: HashMap<usize, Vec<serde_json::Value>>,
+    web_messages: HashMap<usize, WebMessage>,
+    web_catalog: Option<Arc<Cancellation>>,
     remote_overlay_offset: usize,
     remote_aside_offset: usize,
     remote_diff_offset: usize,
@@ -2664,7 +2689,11 @@ pub fn run(
         remote_input: None,
         memory_edit: None,
         remote_scroll: None,
+        remote_end: None,
+        remote_usage: None,
         message_files,
+        web_messages: HashMap::new(),
+        web_catalog: None,
         remote_overlay_offset: 0,
         remote_aside_offset: 0,
         remote_diff_offset: 0,
@@ -2799,7 +2828,11 @@ pub fn run(
         if chat.remote.is_some() {
             let refresh = Instant::now() >= next_remote_snapshot;
             if refresh {
-                let interval = if chat.updates.is_some() { 400 } else { 850 };
+                let interval = if chat.updates.is_some() || chat.aside_updates.is_some() {
+                    250
+                } else {
+                    850
+                };
                 next_remote_snapshot = Instant::now() + Duration::from_millis(interval);
             }
             repaint |= chat.poll_remote(refresh);
@@ -4781,6 +4814,7 @@ impl Chat {
             self.clear_suggestion();
             self.companion.wake();
             self.companion.asked = true;
+            self.remote_prompt = Some(uuid::Uuid::new_v4());
             self.picker = Some(Picker {
                 kind: PickKind::Question(answer),
                 title,
@@ -5168,7 +5202,6 @@ impl Chat {
                     answer,
                 } => {
                     if updates.cancellation.check().is_ok() {
-                        self.remote_prompt = Some(uuid::Uuid::new_v4());
                         self.show_question(question, choices, freeform, Some(answer), plan);
                     }
                     return true;
@@ -5383,6 +5416,11 @@ impl Chat {
                     return true;
                 }
                 Update::Models { result, checking } => {
+                    let web = self
+                        .web_catalog
+                        .take()
+                        .is_some_and(|job| Arc::ptr_eq(&job, &updates.cancellation));
+                    let cancelled = updates.cancellation.check().is_err();
                     let result = updates.cancellation.check().and(result);
                     self.updates = None;
                     if self.clear_deadline.is_some()
@@ -5393,6 +5431,9 @@ impl Chat {
                     {
                         return true;
                     }
+                    if web && (self.picker.is_some() || cancelled) {
+                        return true;
+                    }
                     match result {
                         Ok(catalog) if !catalog.models.is_empty() => {
                             let selected = catalog
@@ -5400,6 +5441,7 @@ impl Chat {
                                 .iter()
                                 .position(|name| Some(name) == catalog.preferred.as_ref())
                                 .unwrap_or(0);
+                            self.remote_prompt = Some(uuid::Uuid::new_v4());
                             self.picker = Some(Picker {
                                 kind: PickKind::Model {
                                     provider: catalog.provider,
@@ -5426,6 +5468,14 @@ impl Chat {
                                 selected,
                                 filter: String::new(),
                             });
+                        }
+                        Ok(_) if web => {
+                            self.remote_notice = Some("This provider returned no models.")
+                        }
+                        Err(_) if web => {
+                            self.remote_notice = Some(
+                                "Could not load models. Check the provider connection or choose another provider.",
+                            )
                         }
                         Ok(_) => self
                             .history
@@ -5544,6 +5594,7 @@ impl Chat {
                             };
                             if offer_plan {
                                 self.clear_suggestion();
+                                self.remote_prompt = Some(uuid::Uuid::new_v4());
                                 self.picker = Some(Picker {
                                     kind: PickKind::ImplementPlan,
                                     title: "Implement this plan?".into(),
@@ -6497,6 +6548,7 @@ impl Chat {
             .iter()
             .position(|(key, _, _)| *key == self.theme)
             .unwrap_or(0);
+        self.remote_prompt = Some(uuid::Uuid::new_v4());
         self.picker = Some(Picker {
             kind: PickKind::Theme,
             title: "interface themes".into(),
@@ -7238,6 +7290,10 @@ impl Chat {
     }
 
     fn open_models_for(&mut self, provider: Option<String>, draft: config::ConnectionDraft) {
+        self.load_models(provider, draft, false);
+    }
+
+    fn load_models(&mut self, provider: Option<String>, draft: config::ConnectionDraft, web: bool) {
         let current_provider = self.active_provider;
         let current_model = self.model.clone().or_else(|| self.active_model.clone());
         let (send, receive) = mpsc::channel();
@@ -7262,7 +7318,11 @@ impl Chat {
             },
             |provider| format!("checking {}…", provider.label()),
         );
-        self.history.push(("ⓘ ".into(), notice));
+        if web {
+            self.web_catalog = Some(Arc::clone(&cancellation));
+        } else {
+            self.history.push(("ⓘ ".into(), notice));
+        }
         std::thread::spawn(move || {
             let result = (|| {
                 let config = config::Config::load()?;
@@ -7390,6 +7450,7 @@ impl Chat {
                 )
             })
             .unzip();
+        self.remote_prompt = Some(uuid::Uuid::new_v4());
         self.picker = Some(Picker {
             title: format!("reasoning level for {model}"),
             kind: PickKind::ReasoningEffort {
@@ -8925,6 +8986,7 @@ impl Chat {
         let action = action.trim().to_ascii_lowercase();
         match action.as_str() {
             "" => {
+                self.remote_prompt = Some(uuid::Uuid::new_v4());
                 self.picker = Some(Picker {
                     kind: PickKind::Mode,
                     title: "which mode?".into(),
@@ -10329,6 +10391,10 @@ impl Chat {
                             crate::remote_control::Remote::start(id.clone(), title)
                         });
                     self.remote_scroll = None;
+                    self.remote_end = None;
+                    self.remote_usage = None;
+                    self.web_catalog = None;
+                    self.web_messages.clear();
                     self.remote_overlay_offset = 0;
                     self.remote_aside_offset = 0;
                     self.remote_diff_offset = 0;
@@ -10399,6 +10465,155 @@ impl Chat {
         }
     }
 
+    // Web pagination follows history entries, independently of terminal viewport and overlays.
+    fn web_conversation(&mut self) -> serde_json::Value {
+        let total = self.history.len() + self.follow_ups.len();
+        let end = self.remote_end.unwrap_or(total).clamp(total.min(32), total);
+        let start = end.saturating_sub(32);
+        // Keep only the visible page. Polls during a turn should not re-highlight past code.
+        self.web_messages.retain(|id, _| (start..end).contains(id));
+        let mut messages = Vec::new();
+        for id in start..end {
+            let (kind, body) = if let Some((prefix, text)) = self.history.get(id) {
+                (prefix.as_str(), text.as_str())
+            } else if let Some(draft) = self.follow_ups.get(id - self.history.len()) {
+                ("queued", draft.text.as_str())
+            } else {
+                continue;
+            };
+            let mut state = "";
+            let body = if let Some(card) = self.live_tool_cards.get(&id) {
+                state = if card.failed {
+                    "Failed"
+                } else if card.completed {
+                    "Done"
+                } else {
+                    "Running"
+                };
+                card.standalone.text(true)
+            } else if let Some(group) = self.live_tool_groups.get(&id) {
+                messages.push(remote_message(
+                    id,
+                    kind,
+                    &group.title(&self.live_tool_cards, self.accessible_icons),
+                    "",
+                ));
+                continue;
+            } else {
+                if self.answer_row == Some(id) && self.updates.is_some() {
+                    state = "Streaming";
+                }
+                body
+            };
+            if !body.is_empty() {
+                if let Some(cached) = self.web_messages.get(&id)
+                    && cached.prefix == kind
+                    && cached.body == body
+                    && cached.state == state
+                {
+                    messages.push(cached.rendered.clone());
+                } else {
+                    let rendered = remote_message(id, kind, body, state);
+                    if body.len() <= 65536 {
+                        self.web_messages.insert(
+                            id,
+                            WebMessage {
+                                prefix: kind.to_owned(),
+                                body: body.to_owned(),
+                                state,
+                                rendered: rendered.clone(),
+                            },
+                        );
+                    }
+                    messages.push(rendered);
+                }
+                if kind == "❯ "
+                    && let Some(files) = self.message_files.get(&id)
+                {
+                    let mut caption = body.to_owned();
+                    let mut photos = Vec::new();
+                    for file in files {
+                        if matches!(
+                            file["mime_type"].as_str(),
+                            Some("image/png" | "image/jpeg" | "image/webp" | "image/gif")
+                        ) {
+                            if let Some(token) = file["token"].as_str() {
+                                caption = caption.replacen(token, "", 1);
+                            }
+                            photos.push(serde_json::json!({"id":file["id"],"name":file["name"]}));
+                        }
+                    }
+                    if !photos.is_empty() {
+                        let message = messages.last_mut().unwrap();
+                        message["photos"] = photos.into();
+                        message["text"] = caption.trim().into();
+                    }
+                }
+            }
+        }
+        serde_json::json!({"messages":messages,"start":start,"end":end,"older":start>0,"back":total-end})
+    }
+
+    fn web_panel(&self) -> Option<serde_json::Value> {
+        use serde_json::json;
+        if let Some(panel) = &self.reference {
+            if let Some(usage) = &panel.usage {
+                return Some(
+                    json!({"title":"Usage","usage":usage.usage,"rates":usage.rates,"limits":usage.limits,"account":usage.account}),
+                );
+            }
+            if panel.help.is_some() {
+                return Some(json!({"title":"Help","help":true}));
+            }
+            if !panel.body.is_empty() {
+                return Some(
+                    json!({"title":panel.title,"content":remote_message(0,"",&panel.body,"")}),
+                );
+            }
+            if let Some(p) = &panel.sandbox {
+                return Some(
+                    json!({"title":"Sandbox","fields":{"Permissions":p.permission,"Runtime":p.runtime,"Status":p.status,"Workspace":p.workspace,"Mode":p.mode,"Edits":p.edits,"External":p.external,"Network":p.network},"facts":p.notes}),
+                );
+            }
+            if let Some(p) = &panel.memory {
+                return Some(
+                    json!({"title":"Memory","facts":p.notes.iter().map(|n|format!("{} · {}",n.date,n.text)).collect::<Vec<_>>()}),
+                );
+            }
+            if let Some(p) = &panel.status {
+                return Some(
+                    json!({"title":"Connections","facts":p.servers.iter().map(|s|format!("{} · {}",s.name,if !s.enabled {"Disabled"} else if s.untrusted {"Untrusted"} else {"Enabled"})).collect::<Vec<_>>()}),
+                );
+            }
+            if let Some(p) = &panel.process {
+                return Some(json!({"title":p.view.title,"output":p.view.output}));
+            }
+            if let Some(p) = &panel.heatmap {
+                return Some(p.web_view());
+            }
+            return Some(json!({"title":panel.title}));
+        }
+        if let Some(aside) = &self.aside {
+            return Some(
+                json!({"kind":"btw","title":aside.question,"content":remote_message(0,"",&aside.answer,""),"pending":aside.asking}),
+            );
+        }
+        self.diff.as_ref().map(|diff| json!({"title":"Changes","notice":diff.notice,
+            "files":diff.files.iter().map(|file| json!({"path":file.path,"added":file.added,"removed":file.removed,
+                "note":file.note,"lines":file.rows.iter().map(|row| (row.marker,&row.text)).collect::<Vec<_>>() })).collect::<Vec<_>>() }))
+    }
+
+    fn web_can_switch(&self) -> bool {
+        self.updates.is_none()
+            && self.picker.is_none()
+            && self.remote_input.is_none()
+            && self.connection_prompt.is_none()
+            && self.mcp_input.is_none()
+            && self.freeform_answer.is_none()
+            && self.memory_edit.is_none()
+            && self.aside_updates.is_none()
+    }
+
     fn poll_remote(&mut self, refresh: bool) -> bool {
         let Some(remote) = &self.remote else {
             return false;
@@ -10430,7 +10645,14 @@ impl Chat {
                 Action::Resize { columns, rows } => {
                     self.remote_size = (columns.clamp(24, 240), rows.clamp(16, 100));
                 }
-                Action::Latest => self.remote_scroll = None,
+                Action::Latest => {
+                    self.remote_scroll = None;
+                    self.remote_end = None;
+                }
+                Action::Page { end } => {
+                    self.remote_end =
+                        (end < self.history.len() + self.follow_ups.len()).then_some(end);
+                }
                 Action::Scroll { lines } => {
                     let (width, height) = self.remote_size;
                     let key = if lines < 0 {
@@ -10480,10 +10702,67 @@ impl Chat {
                     }
                 }
                 Action::Dismiss => {
-                    if self.reference.take().is_none()
-                        && (self.diff.is_some() || self.diff_read.is_some())
+                    if self.reference.take().is_none() {
+                        if self.aside.take().is_some() {
+                            self.aside_updates = None;
+                        } else if self.diff.is_some() || self.diff_read.is_some() {
+                            self.close_diff();
+                        }
+                    }
+                }
+                Action::Models { provider, profile } if self.web_can_switch() => {
+                    self.remote_notice = None;
+                    if let Some(draft) =
+                        crate::remote_control::model_draft(&provider, profile.as_deref())
                     {
-                        self.close_diff();
+                        self.load_models(Some(provider), draft, true);
+                    } else {
+                        self.remote_notice =
+                            Some("Connection unavailable. Reopen the model picker.");
+                    }
+                }
+                Action::CancelModels => {
+                    if let Some(job) = &self.web_catalog {
+                        job.cancel();
+                    }
+                }
+                Action::ModePicker if self.web_can_switch() => self.mode_command(""),
+                Action::CancelPicker { prompt }
+                    if prompt_id.as_deref() == Some(&prompt)
+                        && self.picker.as_ref().is_some_and(|picker| {
+                            matches!(
+                                picker.kind,
+                                PickKind::Model { .. }
+                                    | PickKind::ReasoningEffort {
+                                        implement: false,
+                                        ..
+                                    }
+                                    | PickKind::Mode
+                            )
+                        }) =>
+                {
+                    self.pick(KeyCode::Esc, KeyModifiers::NONE);
+                }
+                Action::Send {
+                    text,
+                    file: None,
+                    files,
+                } if files.is_empty()
+                    && text.starts_with("/btw ")
+                    && text.len() <= 16000
+                    && self.picker.is_none()
+                    && self.connection_prompt.is_none()
+                    && self.mcp_input.is_none()
+                    && self.aside.is_none() =>
+                {
+                    let question = text[5..].trim();
+                    self.remote_notice = None;
+                    if !question.is_empty() {
+                        self.ask_aside(question);
+                        if self.aside.is_none() {
+                            self.remote_notice =
+                                Some("Connect a model on your computer to ask a side question.");
+                        }
                     }
                 }
                 Action::Send { text, file, files }
@@ -10498,6 +10777,7 @@ impl Chat {
                         && text.len() <= 16000 =>
                 {
                     self.remote_scroll = None;
+                    self.remote_end = None;
                     self.remote_notice = None;
                     let command =
                         canonical_command(text.split_whitespace().next().unwrap_or_default());
@@ -10547,12 +10827,8 @@ impl Chat {
                 }
                 Action::Choose { prompt, choice } if prompt_id.as_deref() == Some(&prompt) => {
                     if let Some(picker) = &mut self.picker
-                        && matches!(
-                            picker.kind,
-                            PickKind::Approval { .. }
-                                | PickKind::Question(Some(_))
-                                | PickKind::ClearPlan
-                        )
+                        && picker.kind.web_choices()
+                        && choice != "freeform"
                         && let Some(index) =
                             picker.results.iter().position(|(_, key)| *key == choice)
                     {
@@ -10567,13 +10843,20 @@ impl Chat {
                         && text.len() <= 4000 =>
                 {
                     if let Some(picker) = &mut self.picker
-                        && matches!(picker.kind, PickKind::Question(Some(_)))
+                        && matches!(picker.kind, PickKind::Question(_))
                         && let Some(index) =
                             picker.results.iter().position(|(_, key)| key == "freeform")
                     {
                         picker.filter.clear();
                         picker.selected = index;
-                        self.pick(KeyCode::Enter, KeyModifiers::NONE);
+                        if matches!(picker.kind, PickKind::Question(None))
+                            && self.mode != Mode::Plan
+                        {
+                            self.freeform_answer =
+                                Some((self.picker.take().unwrap(), self.input.take_draft()));
+                        } else {
+                            self.pick(KeyCode::Enter, KeyModifiers::NONE);
+                        }
                         self.finish_question_answer(text);
                     }
                 }
@@ -10603,15 +10886,21 @@ impl Chat {
         }
         let prompt = self.picker.as_ref().and_then(|picker| {
             let id = self.remote_prompt?;
-            if !matches!(picker.kind, PickKind::Approval { .. } | PickKind::Question(Some(_)) | PickKind::ClearPlan) {
+            if !picker.kind.web_choices() {
                 return None;
             }
-            let mut title = picker.title.clone();
-            if let PickKind::Approval { reason, .. } = &picker.kind {
-                title.push_str(&format!("\n{reason}"));
-            }
+            let (kind, reason) = match &picker.kind {
+                PickKind::Approval { reason, .. } => ("approval", reason.as_str()),
+                PickKind::Question(_) => ("question", ""),
+                PickKind::Model {..} => ("models",""),
+                PickKind::ReasoningEffort {implement:false,..} => ("reasoning",""),
+                PickKind::ImplementPlan | PickKind::ClearPlan => ("plan", ""),
+                _ => ("choice", ""),
+            };
             Some(serde_json::json!({
-                "id": id, "title": title,
+                "id": id, "title": picker.title, "kind":kind, "reason":reason,
+                "selected":picker.selected,
+                "hints":match &picker.kind { PickKind::ReasoningEffort { hints,.. } => Some(hints), _ => None },
                 "choices": picker.results.iter().filter(|(_, key)| key != "freeform").map(|(label,key)| {
                     if key == "recommended" { (format!("{label} {}", crate::questions::RECOMMENDED), key) } else { (label.clone(), key) }
                 }).collect::<Vec<_>>(),
@@ -10619,7 +10908,11 @@ impl Chat {
             }))
         });
         let (width, height) = self.remote_size;
-        let frame = if self.connection_prompt.is_none()
+        let frame = if self
+            .remote
+            .as_ref()
+            .is_some_and(|remote| remote.needs_terminal_frame())
+            && self.connection_prompt.is_none()
             && self.mcp_input.is_none()
             && self.picker.as_ref().is_none_or(|picker| {
                 matches!(
@@ -10644,6 +10937,7 @@ impl Chat {
         } else {
             None
         };
+        let conversation = self.web_conversation();
         let Some(remote) = &self.remote else {
             return changed;
         };
@@ -10652,10 +10946,68 @@ impl Chat {
             .flat_map(|(_, rows)| rows.iter())
             .filter(|(name, _)| REMOTE_COMMANDS.contains(name))
             .collect::<Vec<_>>();
+        let turns = self.live_usage.totals.recorded_turns;
+        if self
+            .remote_usage
+            .as_ref()
+            .is_none_or(|(last, _)| *last != turns)
+        {
+            let mut usage = self
+                .resume
+                .as_ref()
+                .and_then(|id| sessions::usage(&self.directory, id, true).ok())
+                .unwrap_or_else(|| self.live_usage.clone());
+            if let Ok(config) = config::Config::load() {
+                usage.estimate_cost(&config);
+            }
+            self.remote_usage = Some((turns, usage));
+        }
+        let mut usage = self
+            .remote_usage
+            .as_ref()
+            .expect("usage initialized above")
+            .1
+            .clone();
+        let model = self
+            .active_model
+            .as_deref()
+            .or(self.model.as_deref())
+            .unwrap_or_default();
+        if self.answer_row.is_some()
+            && let Some(record) = &self.active_usage
+        {
+            usage.include_turn(model, record);
+        }
+        if self.answer_row.is_some() && self.unmetered_output > 0 {
+            usage.totals.output_tokens = usage
+                .totals
+                .output_tokens
+                .saturating_add(self.unmetered_output);
+        }
+        let local = if prompt.is_some() {
+            None
+        } else if self.connection_prompt.is_some() || self.mcp_input.is_some() {
+            Some("Complete the private connection setup on your computer.")
+        } else if self.picker.is_some()
+            || self.remote_input.is_some()
+            || self.memory_edit.is_some()
+            || self.freeform_answer.is_some()
+        {
+            Some("A local selection is open. Finish it on your computer to continue.")
+        } else {
+            None
+        };
+        let limits = self
+            .active_provider
+            .and_then(|provider| self.rate_limits.get(&(provider, model.to_owned())))
+            .map(|(_, rows)| rows);
         remote.publish(serde_json::json!({
             "status": "ready", "title": remote.title, "frame": frame, "busy": self.updates.is_some(),
             "notice": self.remote_notice.or_else(|| (self.diff_read.is_some() && self.diff.is_none()).then_some("Reading Git changes…")), "commands": commands,
-            "prompt": prompt,
+            "prompt": prompt, "local":local, "panel":self.web_panel(), "conversation":conversation,
+            "info":{"loadingModels":self.web_catalog.is_some(),"canSwitch":self.web_can_switch(),"model":model,"provider":self.active_provider,"mode":self.mode.key(),"usage":usage,
+                "minutes":self.session_opened.elapsed().as_secs()/60,"limits":limits,"estimating":self.answer_row.is_some() && self.unmetered_output>0,
+                "access":if self.sandbox_read_only {"Read only"} else if self.full_access {"Full access"} else {"Sandboxed"}},
             "artifacts": crate::artifacts::remote_list(&remote.session).unwrap_or_default(),
         }));
         changed
@@ -15022,6 +15374,155 @@ impl Frame {
         }
         output.flush()
     }
+}
+
+fn web_code(language: &str, code: &str) -> serde_json::Value {
+    use serde_json::json;
+    // Keep source intact for copy, even when the grammar is missing or fails.
+    let plain = || json!([[null, code]]);
+    if crate::chat_markdown::is_mermaid(language) {
+        return plain();
+    }
+    let Some(syntax) = crate::syntax::for_label(language).filter(|_| code.len() <= 65536) else {
+        return plain();
+    };
+    let mut highlighter =
+        syntect::easy::HighlightLines::new(syntax, crate::chat_markdown::syntax_theme());
+    let mut runs: Vec<(String, String)> = Vec::new();
+    for line in syntect::util::LinesWithEndings::from(code) {
+        if line.len() > 4096 {
+            return plain();
+        }
+        let Ok(parts) = highlighter.highlight_line(line, &crate::syntax::SYNTAX) else {
+            return plain();
+        };
+        for (style, part) in parts {
+            let c = style.foreground;
+            let color = format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+            if let Some((prev, text)) = runs.last_mut()
+                && prev == &color
+            {
+                text.push_str(part);
+            } else {
+                runs.push((color, part.to_owned()));
+            }
+        }
+    }
+    json!(runs)
+}
+
+fn remote_message(id: usize, prefix: &str, body: &str, state: &str) -> serde_json::Value {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    use serde_json::json;
+    let role = match prefix {
+        "❯ " => "user",
+        "" => "assistant",
+        "queued" => "queued",
+        "tool" | "tool group" | "◆ " => "tool",
+        "shell" | "$ " => "shell",
+        "! " => "error",
+        _ => "notice",
+    };
+    if role == "shell" || role == "tool" {
+        let lang = if body.trim_start().starts_with(['{', '[']) {
+            "json"
+        } else {
+            "shell"
+        };
+        return json!({"id":id,"role":role,"text":body,"state":state,"runs":web_code(lang,body)});
+    }
+    if role != "assistant" {
+        return json!({"id":id,"role":role,"text":body,"state":state});
+    }
+    // Send only structural tokens. Raw HTML is literal text, never browser markup.
+    let mut code = String::new();
+    let mut language: Option<String> = None;
+    let chart_body = crate::chat_markdown::chart_fences(body);
+    let tokens: Vec<_> = Parser::new_ext(
+        &chart_body,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH,
+    )
+    .filter_map(|event| {
+        Some(match event {
+            Event::End(pulldown_cmark::TagEnd::CodeBlock) => {
+                let mut lang = language.take().unwrap_or_default();
+                if lang.is_empty() && crate::chat_markdown::looks_like_chart(&code) {
+                    lang = "mermaid".into();
+                }
+                let token = json!(["source", lang, web_code(&lang, &code)]);
+                code.clear();
+                token
+            }
+            Event::Text(text) if language.is_some() => {
+                code.push_str(&text);
+                return None;
+            }
+            Event::Start(tag) => json!([match tag {
+                Tag::Paragraph => "p",
+                Tag::Heading { level, .. } => return Some(json!([level.to_string()])),
+                Tag::List(Some(n)) => return Some(json!(["ol", n])),
+                Tag::List(None) => "ul",
+                Tag::Item => "li",
+                Tag::Strong => "strong",
+                Tag::Emphasis => "em",
+                Tag::Strikethrough => "del",
+                Tag::BlockQuote(_) => "blockquote",
+                Tag::CodeBlock(kind) => {
+                    language = Some(match kind {
+                        pulldown_cmark::CodeBlockKind::Fenced(label) => label
+                            .split_whitespace()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        _ => String::new(),
+                    });
+                    return None;
+                }
+                Tag::Link { dest_url, .. } => return Some(json!(["a", dest_url.as_ref()])),
+                Tag::Table(_) => "table",
+                Tag::TableHead | Tag::TableRow => "tr",
+                Tag::TableCell => "td",
+                _ => "span",
+            }]),
+            Event::End(_) => json!(null),
+            Event::Code(text) => json!(["code", text.as_ref()]),
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                json!(text.as_ref())
+            }
+            Event::SoftBreak => json!("\n"),
+            Event::HardBreak => json!(["br"]),
+            Event::Rule => json!(["hr"]),
+            _ => json!(""),
+        })
+    })
+    .collect();
+    json!({"id":id,"role":role,"tokens":tokens,"state":state})
+}
+
+#[test]
+fn remote_highlight_preserves_code() {
+    let source = "let value = 42; // <tag>\n";
+    let message = remote_message(1, "", &format!("```rust\n{source}```"), "");
+    let token = &message["tokens"][0];
+    assert_eq!(token[1], "rust");
+    let runs = token[2].as_array().unwrap();
+    assert!(runs.len() > 1);
+    assert_eq!(
+        runs.iter()
+            .map(|r| r[1].as_str().unwrap())
+            .collect::<String>(),
+        source
+    );
+    assert_eq!(web_code("unknownlang", source)[0][1], source);
+}
+
+#[test]
+fn remote_messages_keep_markup_inert() {
+    let msg = remote_message(3, "", "**Hi** <script>x</script>", "Streaming");
+    assert_eq!(msg["tokens"][1][0], "strong");
+    assert_eq!(msg["tokens"][4], " ");
+    assert_eq!(msg["tokens"][5], "<script>");
+    assert_eq!(remote_message(1, "❯ ", "**Hi**", "")["text"], "**Hi**");
 }
 
 fn remote_css(color: Color) -> Option<String> {
