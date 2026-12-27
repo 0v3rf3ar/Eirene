@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{self, Write};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -13,18 +13,18 @@ pub(crate) const ROWS: u16 = 4;
 const COLUMNS: u16 = 16;
 
 #[derive(Default)]
-pub(crate) struct DraftImages {
+pub(crate) struct AttachmentImages {
     images: HashMap<String, ImageState>,
     uploaded: usize,
 }
 
 enum ImageState {
     Loading(Receiver<Option<Thumbnail>>),
-    Ready(Option<Rc<Thumbnail>>),
+    Ready(Option<Arc<Thumbnail>>),
 }
 
 #[derive(PartialEq)]
-struct Thumbnail {
+pub(crate) struct Thumbnail {
     width: usize,
     height: usize,
     sixel_pixels: Vec<u8>,
@@ -44,6 +44,34 @@ impl Thumbnail {
         limits.max_alloc = Some(64 * 1024 * 1024);
         reader.limits(limits);
         let image = reader.decode().ok()?.thumbnail(160, 96).into_rgba8();
+        Self::from_pixels(image)
+    }
+
+    pub fn diagram(
+        self: &Arc<Self>,
+        width: u16,
+        cell: (u16, u16),
+        max_rows: u16,
+    ) -> ImagePlacement {
+        let scale = (f64::from(width) * f64::from(cell.0) / self.width as f64)
+            .min(f64::from(max_rows) * f64::from(cell.1) / self.height as f64);
+        let pixels = (
+            ((self.width as f64 * scale) as usize).max(1),
+            ((self.height as f64 * scale) as usize).max(1),
+        );
+        ImagePlacement {
+            row: 0,
+            column: 0,
+            columns: pixels.0.div_ceil(cell.0 as usize) as u16,
+            rows: pixels.1.div_ceil(cell.1 as usize) as u16,
+            pixels,
+            source_top: 0,
+            source_height: self.height,
+            thumbnail: Arc::clone(self),
+        }
+    }
+
+    pub fn from_pixels(image: image::RgbaImage) -> Option<Self> {
         let (width, height) = image.dimensions();
         if width == 0 || height == 0 {
             return None;
@@ -52,6 +80,18 @@ impl Thumbnail {
         let mut encoder = png::Encoder::new(&mut png, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.write_header().ok()?.write_image_data(&image).ok()?;
+        Self::with_png(image, png)
+    }
+
+    pub fn from_png(png: Vec<u8>) -> Option<Self> {
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+            .ok()?
+            .into_rgba8();
+        Self::with_png(image, png)
+    }
+
+    fn with_png(image: image::RgbaImage, png: Vec<u8>) -> Option<Self> {
+        let (width, height) = image.dimensions();
         let mut sixel_pixels = image.into_raw();
         for pixel in sixel_pixels.as_chunks_mut::<4>().0 {
             for color in &mut pixel[..3] {
@@ -67,23 +107,50 @@ impl Thumbnail {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct ImagePlacement {
     pub row: u16,
     column: u16,
     columns: u16,
     rows: u16,
     pixels: (usize, usize),
-    thumbnail: Rc<Thumbnail>,
+    source_top: usize,
+    source_height: usize,
+    thumbnail: Arc<Thumbnail>,
 }
 
 impl ImagePlacement {
+    pub fn diagram_width(&self) -> usize {
+        // Leave room for both borders and the compact view selector.
+        (usize::from(self.columns) + 2).max(15)
+    }
+
+    // Scroll a diagram in cell rows without decoding or re-encoding its PNG.
+    pub fn visible_rows(&self, offset: u16, row: u16, room: u16, inset: u16) -> Self {
+        let mut view = self.clone();
+        view.row = row;
+        view.column = inset + (self.diagram_width() as u16 - self.columns) / 2;
+        view.rows = (self.rows - offset).min(room);
+        let boundary =
+            |line: u16| usize::from(line) * self.thumbnail.height / usize::from(self.rows);
+        view.source_top = boundary(offset).min(self.thumbnail.height - 1);
+        view.source_height = boundary(offset + view.rows)
+            .saturating_sub(view.source_top)
+            .max(1);
+        view.pixels.1 = (self.pixels.1 * usize::from(view.rows) / usize::from(self.rows)).max(1);
+        view
+    }
+
     pub fn rows(&self) -> std::ops::Range<u16> {
         self.row..self.row + self.rows
     }
 }
 
-impl DraftImages {
+impl AttachmentImages {
+    pub fn failed(&self, id: &str) -> bool {
+        matches!(self.images.get(id), Some(ImageState::Ready(None)))
+    }
+
     pub fn sync(&mut self, ids: &[String]) -> bool {
         let previous = self.images.len();
         self.images.retain(|id, _| ids.contains(id));
@@ -100,7 +167,7 @@ impl DraftImages {
             if let ImageState::Loading(receive) = state {
                 match receive.try_recv() {
                     Ok(image) => {
-                        *state = ImageState::Ready(image.map(Rc::new));
+                        *state = ImageState::Ready(image.map(Arc::new));
                         changed = true;
                     }
                     Err(TryRecvError::Disconnected) => *state = ImageState::Ready(None),
@@ -139,7 +206,9 @@ impl DraftImages {
                 columns,
                 rows,
                 pixels,
-                thumbnail: Rc::clone(thumbnail),
+                source_top: 0,
+                source_height: thumbnail.height,
+                thumbnail: Arc::clone(thumbnail),
             });
             column += columns + 2;
         }
@@ -177,9 +246,9 @@ impl DraftImages {
             );
             if sixel {
                 sequence.push_str(&encode_sixel(
-                    &thumbnail.sixel_pixels,
+                    &thumbnail.sixel_pixels[preview.source_top * thumbnail.width * 4..],
                     thumbnail.width,
-                    thumbnail.height,
+                    preview.source_height,
                     preview.pixels.0,
                     preview.pixels.1,
                 ));
@@ -200,8 +269,12 @@ impl DraftImages {
                 }
                 let _ = write!(
                     sequence,
-                    "\x1b_Ga=p,i={id},p=1,c={},r={},z=1,C=1,q=2\x1b\\",
-                    preview.columns, preview.rows
+                    "\x1b_Ga=p,i={id},p=1,c={},r={},y={},w={},h={},z=1,C=1,q=2\x1b\\",
+                    preview.columns,
+                    preview.rows,
+                    preview.source_top,
+                    thumbnail.width,
+                    preview.source_height
                 );
             }
             sequence.push_str("\x1b8");
@@ -210,5 +283,22 @@ impl DraftImages {
             self.uploaded = previews.len();
         }
         write_terminal(output, &sequence)
+    }
+}
+
+#[test]
+fn diagram_stays_inside_borders_when_scrolled() {
+    let pic = Arc::new(Thumbnail::from_pixels(image::RgbaImage::new(80, 120)).unwrap());
+    for (width, height, expected) in [(76, 36, 48), (22, 36, 20), (76, 6, 8)] {
+        let layout = pic.diagram(width - 2, (10, 20), height);
+        assert_eq!(layout.columns, expected);
+        assert!(layout.diagram_width() <= usize::from(width));
+        for inset in [0, 1, 3] {
+            let view = layout.visible_rows(2, 0, 3, inset);
+            let left = view.column - inset;
+            let right = layout.diagram_width() as u16 - left - view.columns;
+            assert!(left >= 1 && right >= 1 && left.abs_diff(right) <= 1);
+            assert_eq!(view.rows(), 0..3);
+        }
     }
 }

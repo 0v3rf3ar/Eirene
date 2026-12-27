@@ -28,6 +28,7 @@ mod mcp;
 mod mcp_cli;
 mod mcp_oauth;
 mod memory;
+mod mermaid;
 mod plans;
 mod process_menu;
 mod prompt_input;

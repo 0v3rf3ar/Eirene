@@ -57,3 +57,7 @@ with zstd. Source: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739
 Original SHA-256: 4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f
 The binary links whisper.cpp 1.9.5 (MIT, see assets/voice/whisper.cpp.LICENSE)
 and miniaudio 0.11.23 by David Reid (public domain).
+
+Mermaid rendering includes beautiful-mermaid 0.1.3 by Luki Labs, Dagre and
+Graphlib under the MIT license. The licenses are in vendor/beautiful-mermaid
+and included in the embedded JavaScript.

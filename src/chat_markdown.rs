@@ -304,93 +304,247 @@ fn table_rule(output: &mut Vec<Line>, widths: &[usize], rule: &str) {
     output.push(line);
 }
 
+// Some models emit standalone charts with indented data and no code fences.
+// Do not rewrite examples inside other fenced languages.
+pub(crate) fn chart_fences(text: &str) -> std::borrow::Cow<'_, str> {
+    if !(text.contains("pie ") || text.contains("pie\n") || text.contains("gantt"))
+        || text.contains("```")
+        || text.contains("~~~")
+    {
+        return text.into();
+    }
+    let mut output = String::new();
+    let mut lines = text.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        let header = line.trim_end();
+        if matches!(header, "pie" | "gantt")
+            || header.starts_with("pie title ")
+            || header.starts_with("pie showData")
+        {
+            let mut chart = line.to_owned();
+            while lines
+                .peek()
+                .is_some_and(|s| s.trim().is_empty() || s.starts_with([' ', '\t']))
+            {
+                chart.push_str(lines.next().unwrap());
+            }
+            if looks_like_chart(&chart) {
+                output.push_str("```mermaid\n");
+                output.push_str(chart.trim_end());
+                if lines.peek().is_some() {
+                    output.push_str("\n```\n\n");
+                }
+            } else {
+                output.push_str(&chart);
+            }
+        } else {
+            output.push_str(line);
+        }
+    }
+    output.into()
+}
+
+pub(crate) fn looks_like_chart(source: &str) -> bool {
+    let source = source.trim();
+    (source.starts_with("pie ") || source.starts_with("pie\n"))
+        && source.contains('"')
+        && source.contains(':')
+        || source.starts_with("gantt\n") && source.contains(':')
+}
+
+pub(crate) fn is_mermaid(language: &str) -> bool {
+    language.eq_ignore_ascii_case("mermaid") || language.eq_ignore_ascii_case("mmd")
+}
+
+pub(crate) fn mermaid_line(text: &str, palette: tui_theme::Palette, diagram: bool) -> Line {
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?ix)
+        (?P<comment>%%.*)
+        |(?P<string>"[^"]*"|\|[^|]*\||\[[^\]]*\])
+        |(?P<keyword>\b(?:showData|excludes|axisFormat|milestone|crit|done|active|after|graph|flowchart|sequenceDiagram|stateDiagram(?:-v2)?|classDiagram|erDiagram|pie|timeline|mindmap|gantt|journey|gitGraph|xychart-beta|quadrantChart|participant|actor|note|over|as|loop|alt|else|opt|par|and|end|subgraph|direction|class|state|style|classDef|section|title|dateFormat|LR|RL|TD|TB|BT)\b)
+        |(?P<arrow>[-.=<>:ox]+>+|---|==+|:::|[-.]{2,})
+        |(?P<number>\b\d+(?:\.\d+)?\b)
+    "#).unwrap()
+    });
+    static DRAWING: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?P<arrow>[<>*►◄▼▲→←↑↓▶◀⇒]+|\bv\b|\^)|(?P<number>\b\d+(?:\.\d+)?%?)|(?P<shade>░+|\.{2,})|(?P<edge>[-+|#=─-╿█]+)|(?P<string>[\p{L}_]+)").unwrap()
+    });
+    let mut line = Line {
+        text: text.into(),
+        ..Default::default()
+    };
+    if palette.reply_accent() == Color::Reset {
+        return line;
+    }
+    let light = palette.light_background();
+    for token in (if diagram { &*DRAWING } else { &*CODE }).captures_iter(text) {
+        let color = if token.name("comment").is_some() || token.name("shade").is_some() {
+            palette.dim_text()
+        } else if token.name("arrow").is_some() {
+            tui_theme::rgb(if light { 0xb04400 } else { 0xffb86c })
+        } else if token.name("number").is_some() {
+            tui_theme::rgb(if light { 0x7130ab } else { 0xc4a7ff })
+        } else if token.name("string").is_some() {
+            if diagram {
+                palette.foreground
+            } else {
+                tui_theme::rgb(if light { 0x147447 } else { 0x78dfad })
+            }
+        } else {
+            palette.reply_accent()
+        };
+        line.spans.push((
+            token.get(0).unwrap().range(),
+            Style {
+                foreground: Some(color),
+                ..Default::default()
+            },
+        ));
+    }
+    line
+}
+
 fn code_block(
     output: &mut Vec<Line>,
+    block: Option<std::sync::Arc<crate::mermaid::Block>>,
     language: &str,
     code: &str,
     width: usize,
     wrap: Wrap,
     palette: tui_theme::Palette,
 ) {
-    let syntax_theme = if palette.light_background() {
-        syntax_theme_for("InspiredGitHub")
-    } else {
-        syntax_theme()
+    let mermaid = is_mermaid(language);
+    let syntax_theme = || {
+        if palette.light_background() {
+            syntax_theme_for("InspiredGitHub")
+        } else {
+            syntax_theme()
+        }
     };
     let accent = palette.reply_accent();
-    let mut highlighter = (!language.is_empty() && accent != Color::Reset)
+    let mut highlighter = (!mermaid && !language.is_empty() && accent != Color::Reset)
         .then(|| crate::syntax::for_label(language))
         .flatten()
-        .map(|syntax| HighlightLines::new(syntax, syntax_theme));
+        .map(|syntax| HighlightLines::new(syntax, syntax_theme()));
     let border = Style {
         foreground: (accent != Color::Reset).then_some(accent),
         ..dim()
     };
-    let language = terminal_cells::clip(language, width.saturating_sub(6)).0;
-    let label = if language.is_empty() {
-        "─".to_owned()
-    } else {
-        format!("─ {language} ")
-    };
+    let image = block.as_ref().and_then(|b| b.image.as_ref());
+    let width = image.map_or(width, |pic| pic.diagram_width());
+    let preview = block.as_ref().map_or("", |block| block.label);
+    let language = terminal_cells::clip(language, width.saturating_sub(6 + preview.len())).0;
     let mut top = Line {
         copy: CopyText::Decoration,
         ..Line::default()
     };
-    top.append(
-        &format!(
-            "╭{label}{}╮",
-            "─".repeat(width.saturating_sub(cells(&label) + 2))
-        ),
-        &border,
-    );
-    output.push(top);
-    for source in LinesWithEndings::from(code) {
-        let mut styled = Line::default();
-        if let Some(parts) = highlighter
-            .as_mut()
-            .and_then(|highlighter| highlighter.highlight_line(source, &SYNTAX).ok())
-        {
-            for (highlight, part) in parts {
-                let color = highlight.foreground;
-                styled.append(
-                    part.trim_end_matches('\n'),
-                    &Style {
-                        foreground: Some(
-                            if Some(color) == syntax_theme.settings.foreground
-                                && palette.foreground != Color::Reset
-                            {
-                                palette.foreground
-                            } else {
-                                Color::Rgb {
-                                    r: color.r,
-                                    g: color.g,
-                                    b: color.b,
-                                }
-                            },
-                        ),
-                        ..Default::default()
-                    },
-                );
+    top.append("╭─", &border);
+    if !language.is_empty() {
+        top.append(&format!(" {language}"), &border);
+        top.append(" ", &border);
+    }
+    let remaining = width
+        .saturating_sub(cells(&top.text) + 1 + preview.len() + usize::from(!preview.is_empty()));
+    top.append(&"─".repeat(remaining), &border);
+    if let Some(block) = &block {
+        top.append("[", &border);
+        for (index, (name, view)) in block.choices().enumerate() {
+            if index > 0 {
+                top.append(" | ", &border);
             }
-        } else {
-            styled.text.push_str(source.trim_end_matches('\n'));
+            let mut attributes = vec![Attribute::Bold];
+            if block.selected == Some(view) {
+                attributes.push(Attribute::Reverse);
+            }
+            top.append(
+                name,
+                &Style {
+                    foreground: (accent != Color::Reset).then_some(accent),
+                    attributes,
+                    ..Default::default()
+                },
+            );
         }
-        for (index, content) in wrap_line(styled, width.saturating_sub(4).max(1), wrap)
-            .into_iter()
-            .enumerate()
-        {
-            let padding = width.saturating_sub(cells(&content.text) + 4);
+        top.append("]─", &border);
+    }
+    top.append("╮", &border);
+    let first = output.len();
+    output.push(top);
+    if let Some(pic) = image {
+        let mut row = Line {
+            copy: CopyText::Decoration,
+            ..Line::default()
+        };
+        row.append(&format!("│{}│", " ".repeat(width - 2)), &border);
+        output.extend(pic.rows().map(|_| row.clone()));
+    } else if let Some(text) = block.as_ref().and_then(|block| block.text.as_deref()) {
+        let widest = text.lines().map(cells).max().unwrap_or(0);
+        let indent = width.saturating_sub(widest + 4) / 2;
+        for content in text.lines() {
             let mut row = Line::default();
-            row.append("│ ", &border);
+            row.append(&format!("│ {}", " ".repeat(indent)), &border);
             let start = row.text.len();
-            append_line(&mut row, content);
+            append_line(&mut row, mermaid_line(content, palette, true));
             row.copy = CopyText::Code {
                 start,
                 end: row.text.len(),
-                continuation: index != 0,
+                continuation: false,
             };
-            row.append(&format!("{} │", " ".repeat(padding)), &border);
+            let padding = width.saturating_sub(cells(&row.text) + 1);
+            row.append(&format!("{}│", " ".repeat(padding)), &border);
             output.push(row);
+        }
+    } else {
+        for source in LinesWithEndings::from(code) {
+            let mut styled = Line::default();
+            if mermaid {
+                styled = mermaid_line(source.trim_end_matches('\n'), palette, false);
+            } else if let Some(parts) = highlighter
+                .as_mut()
+                .and_then(|highlighter| highlighter.highlight_line(source, &SYNTAX).ok())
+            {
+                for (highlight, part) in parts {
+                    let color = highlight.foreground;
+                    styled.append(
+                        part.trim_end_matches('\n'),
+                        &Style {
+                            foreground: Some(
+                                if Some(color) == syntax_theme().settings.foreground
+                                    && palette.foreground != Color::Reset
+                                {
+                                    palette.foreground
+                                } else {
+                                    Color::Rgb {
+                                        r: color.r,
+                                        g: color.g,
+                                        b: color.b,
+                                    }
+                                },
+                            ),
+                            ..Default::default()
+                        },
+                    );
+                }
+            } else {
+                styled.text.push_str(source.trim_end_matches('\n'));
+            }
+            for (index, content) in wrap_line(styled, width.saturating_sub(4).max(1), wrap)
+                .into_iter()
+                .enumerate()
+            {
+                let padding = width.saturating_sub(cells(&content.text) + 4);
+                let mut row = Line::default();
+                row.append("│ ", &border);
+                let start = row.text.len();
+                append_line(&mut row, content);
+                row.copy = CopyText::Code {
+                    start,
+                    end: row.text.len(),
+                    continuation: index != 0,
+                };
+                row.append(&format!("{} │", " ".repeat(padding)), &border);
+                output.push(row);
+            }
         }
     }
     let mut bottom = Line {
@@ -402,9 +556,17 @@ fn code_block(
         &border,
     );
     output.push(bottom);
+    if let Some(block) = block {
+        for (offset, row) in output[first..].iter_mut().enumerate() {
+            row.mermaid = Some((block.clone(), offset));
+        }
+    }
 }
 
-struct Renderer {
+type Preview<'a> = &'a mut dyn FnMut(&str) -> Option<std::sync::Arc<crate::mermaid::Block>>;
+
+struct Renderer<'a> {
+    preview: Preview<'a>,
     palette: tui_theme::Palette,
     output: Vec<Line>,
     line: Line,
@@ -420,7 +582,7 @@ struct Renderer {
     table: Option<Table>,
 }
 
-impl Renderer {
+impl Renderer<'_> {
     fn style(&self) -> Style {
         self.styles.last().cloned().unwrap_or_default()
     }
@@ -724,8 +886,19 @@ impl Renderer {
             }
             TagEnd::CodeBlock => {
                 if let Some((language, code)) = self.code.take() {
+                    let language = if language.is_empty() && looks_like_chart(&code) {
+                        "mermaid".to_owned()
+                    } else {
+                        language
+                    };
+                    let block = if is_mermaid(&language) {
+                        (self.preview)(&code)
+                    } else {
+                        None
+                    };
                     code_block(
                         &mut self.output,
+                        block,
                         &language,
                         &code,
                         self.width,
@@ -776,6 +949,7 @@ impl Renderer {
     }
 }
 
+#[cfg(test)]
 pub fn render(
     text: &str,
     width: usize,
@@ -783,8 +957,21 @@ pub fn render(
     code_wrap: Wrap,
     palette: tui_theme::Palette,
 ) -> Vec<Line> {
+    render_with_previews(text, width, word_wrap, code_wrap, palette, &mut |_| None)
+}
+
+pub fn render_with_previews(
+    text: &str,
+    width: usize,
+    word_wrap: Wrap,
+    code_wrap: Wrap,
+    palette: tui_theme::Palette,
+    preview: Preview<'_>,
+) -> Vec<Line> {
     let source = clean(&text.replace('\t', "    "));
+    let source = chart_fences(&source);
     let mut renderer = Renderer {
+        preview,
         output: Vec::new(),
         palette,
         line: Line::default(),
@@ -811,4 +998,29 @@ pub fn render(
         renderer.output.pop();
     }
     renderer.output
+}
+
+#[test]
+fn mermaid_source_is_highlighted_without_renderer() {
+    let palette = tui_theme::THEMES
+        .iter()
+        .find(|t| t.0 == "dracula")
+        .unwrap()
+        .2;
+    let lines = render(
+        "```mermaid\nflowchart LR\n A --> B\n```",
+        80,
+        |s, _| vec![s.into()],
+        |s, _| vec![s.into()],
+        palette,
+    );
+    assert!(!lines[0].text.contains("[Preview]"));
+    assert!(lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .any(|(range, style)| &line.text[range.clone()] == "-->" && style.foreground.is_some())
+    }));
+    assert!(lines.iter().all(|l| l.mermaid.is_none()));
+    let diagram = mermaid_line("│A├──►│B│", palette, true);
+    assert!(diagram.spans.iter().any(|(range,style)| &diagram.text[range.clone()]=="►" && style.foreground.is_some()));
 }

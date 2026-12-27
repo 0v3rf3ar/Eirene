@@ -33,6 +33,7 @@ pub(crate) enum CopyText {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Line {
+    pub(crate) mermaid: Option<(std::sync::Arc<crate::mermaid::Block>, usize)>,
     pub text: String,
     pub spans: Vec<(Range<usize>, Style)>,
     pub(crate) copy: CopyText,

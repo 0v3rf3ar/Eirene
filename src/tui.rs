@@ -13,7 +13,7 @@ use crate::aside_markup::CopyText;
 use crate::search_api::Provider as SearchProvider;
 use crate::tui_companion::{Companion, Placement};
 use crate::tui_effects::{Effect, Snow};
-use crate::tui_image_preview::{self, DraftImages, ImagePlacement};
+use crate::tui_image_preview::{self, AttachmentImages, ImagePlacement};
 use crate::tui_snow::{self, FlakePlacement, SnowSprites};
 use crate::tui_theme::{self, Palette};
 use crate::{
@@ -1415,6 +1415,8 @@ struct TranscriptWindow {
 }
 
 struct RenderedMarkdown {
+    graphics: Option<((u16, u16), u16)>,
+    has_diagrams: bool,
     source_len: usize,
     width: usize,
     palette: Palette,
@@ -1422,6 +1424,7 @@ struct RenderedMarkdown {
 }
 
 struct TranscriptLine {
+    mermaid: Option<(Arc<crate::mermaid::Block>, usize)>,
     text: String,
     tool: Option<usize>,
     tool_detail: bool,
@@ -2120,6 +2123,7 @@ struct Chat {
     transcript_scroll: Option<TranscriptScroll>,
     scrollbar_drag: Option<ScrollbarDrag>,
     chat_selection: Option<ChatSelection>,
+    diagrams: crate::mermaid::Diagrams,
     markdown: std::cell::RefCell<HashMap<usize, RenderedMarkdown>>,
     input: Composer,
     slash_index: usize,
@@ -2156,7 +2160,7 @@ struct Chat {
     clipboard: String,
     update_notice: Option<(String, Instant)>,
     copy_feedback: Option<(usize, Instant)>,
-    draft_images: DraftImages,
+    attachment_images: AttachmentImages,
     composer_drag: bool,
     recap_enabled: bool,
     recap_marks: HashMap<String, usize>,
@@ -2587,6 +2591,7 @@ pub fn run(
         transcript_scroll: None,
         scrollbar_drag: None,
         chat_selection: None,
+        diagrams: Default::default(),
         markdown: Default::default(),
         input,
         slash_index: 0,
@@ -2621,7 +2626,7 @@ pub fn run(
         clipboard: String::new(),
         update_notice: None,
         copy_feedback: None,
-        draft_images: DraftImages::default(),
+        attachment_images: AttachmentImages::default(),
         composer_drag: false,
         recap_enabled: config.interface_flag("recap", true),
         recap_marks: HashMap::new(),
@@ -2722,7 +2727,7 @@ pub fn run(
             chat.voice = None;
             chat.clear_slash_scroll();
             let _ = chat.snow_sprites.clear(&mut output);
-            let _ = chat.draft_images.clear(&mut output);
+            let _ = chat.attachment_images.clear(&mut output);
             drop(screen.take());
             chat.link_pointer = false;
             background.detach()?;
@@ -2886,6 +2891,7 @@ pub fn run(
             repaint = true;
         }
         let wait = if chat.updates.is_some()
+            || chat.diagrams.busy()
             || chat.aside_updates.is_some()
             || chat.voice.as_ref().is_some_and(|v| v.busy())
         {
@@ -2999,6 +3005,15 @@ pub fn run(
             None
         };
         if let Some(mut event) = event {
+            if let Event::Mouse(mouse) = &event
+                && mouse_captured == Some(true)
+                && mouse.kind == MouseEventKind::Up(MouseButton::Left)
+                && let Some(view) = frame.as_ref()
+                && chat.diagram_click(view, mouse.row, mouse.column)
+            {
+                chat.draw(&mut output, &mut frame, &mut mouse_captured)?;
+                continue;
+            }
             match event {
                 Event::FocusLost => {
                     chat.caret.visible = false;
@@ -3499,7 +3514,8 @@ pub fn run(
                         MouseEventKind::Moved => {
                             let over_link = frame.overlay.is_none()
                                 && chat.picker.is_none()
-                                && frame.markdown_link(mouse.row, mouse.column).is_some();
+                                && (frame.markdown_link(mouse.row, mouse.column).is_some()
+                                    || frame.diagram_at(mouse.row, mouse.column).is_some());
                             if over_link != chat.link_pointer {
                                 chat.link_pointer = over_link;
                                 write!(
@@ -4317,7 +4333,7 @@ pub fn run(
                 let id = id.clone();
                 background.prepare(&id)?;
                 chat.clear_slash_scroll();
-                chat.draft_images.clear(&mut output)?;
+                chat.attachment_images.clear(&mut output)?;
                 chat.companion.clear(&mut output)?;
                 chat.snow_sprites.clear(&mut output)?;
                 drop(screen.take());
@@ -4342,7 +4358,7 @@ pub fn run(
         }
         if let Some((command, session)) = chat.terminal_shell.take() {
             chat.clear_slash_scroll();
-            chat.draft_images.clear(&mut output)?;
+            chat.attachment_images.clear(&mut output)?;
             chat.companion.clear(&mut output)?;
             chat.snow_sprites.clear(&mut output)?;
             drop(screen.take());
@@ -4368,7 +4384,7 @@ pub fn run(
                 !matches!(action, crate::providers::copilot::AccountAction::Use(_));
             let result = if needs_terminal {
                 chat.clear_slash_scroll();
-                chat.draft_images.clear(&mut output)?;
+                chat.attachment_images.clear(&mut output)?;
                 chat.companion.clear(&mut output)?;
                 chat.snow_sprites.clear(&mut output)?;
                 drop(screen.take());
@@ -4464,8 +4480,14 @@ pub fn run(
             }
             repaint = true;
         }
+        if chat.diagrams.poll() {
+            chat.markdown
+                .get_mut()
+                .retain(|_, entry| !entry.has_diagrams);
+            repaint = true;
+        }
         if chat.companion.supported() && !chat.accessible_icons {
-            repaint |= chat.draft_images.sync(&chat.input.image_ids());
+            repaint |= chat.attachment_images.sync(&chat.input.image_ids());
         }
         let tick = chat.answer_row.map(|_| chat.working_tick());
         repaint |= working_tick != tick;
@@ -4509,7 +4531,7 @@ pub fn run(
         wave.clear(&mut output)?;
     }
     chat.snow_sprites.clear(&mut output)?;
-    chat.draft_images.clear(&mut output)?;
+    chat.attachment_images.clear(&mut output)?;
     chat.companion.clear(&mut output)?;
     if let Some(pane) = &chat.herdr_pane {
         pane.release();
@@ -6436,6 +6458,7 @@ impl Chat {
                 self.live_usage = sessions::SessionUsage::default();
                 self.turn_note = transcript.turn_note.clone();
                 self.markdown.get_mut().clear();
+                self.diagrams = Default::default();
                 self.history = transcript_history(
                     transcript,
                     &mut self.tool_output,
@@ -8212,6 +8235,7 @@ impl Chat {
             self.recap_marks.remove(id);
         }
         self.markdown.get_mut().clear();
+        self.diagrams = Default::default();
         self.history.clear();
         self.session_opened = Instant::now();
         self.set_window_title("eirene");
@@ -8446,7 +8470,7 @@ impl Chat {
             self.history.push(("ⓘ ".into(), notice));
             return Ok(false);
         }
-        self.draft_images.clear(output)?;
+        self.attachment_images.clear(output)?;
         self.companion.clear(output)?;
         #[cfg(windows)]
         execute!(
@@ -10895,30 +10919,58 @@ impl Chat {
         }
     }
 
+    fn diagram_click(&mut self, frame: &Frame, row: u16, column: u16) -> bool {
+        if frame.mermaid.is_empty()
+            || frame.overlay.is_some()
+            || self.picker.is_some()
+            || self.connection_prompt.is_some()
+            || self.mcp_input.is_some()
+        {
+            return false;
+        }
+        let Some((index, view)) = frame.diagram_at(row, column) else {
+            return false;
+        };
+        self.chat_selection = None;
+        let block = &frame.mermaid[index];
+        self.diagrams.select(block, view);
+        self.markdown.get_mut().remove(&block.key.0);
+        true
+    }
+
     fn markdown_rows(
         &self,
         index: usize,
         source: &str,
         width: usize,
+        graphics: Option<((u16, u16), u16)>,
     ) -> std::rc::Rc<[crate::aside_markup::Line]> {
         let mut cache = self.markdown.borrow_mut();
         if let Some(rendered) = cache.get(&index)
             && rendered.width == width
+            && (!rendered.has_diagrams || rendered.graphics == graphics)
             && rendered.source_len == source.len()
             && rendered.palette == self.palette
         {
             return rendered.lines.clone();
         }
-        let lines = std::rc::Rc::from(crate::chat_markdown::render(
+        let mut ordinal = 0;
+        let lines = std::rc::Rc::from(crate::chat_markdown::render_with_previews(
             source,
             width,
             wrap_notice,
             wrap,
             self.palette,
+            &mut |code| {
+                ordinal += 1;
+                self.diagrams.block((index, ordinal), code, width, graphics)
+            },
         ));
         cache.insert(
             index,
             RenderedMarkdown {
+                graphics,
+                has_diagrams: ordinal > 0,
                 source_len: source.len(),
                 width,
                 palette: self.palette,
@@ -10934,6 +10986,7 @@ impl Chat {
         room: usize,
         banner_rows: usize,
         requested: usize,
+        image_cell: Option<(u16, u16)>,
     ) -> TranscriptWindow {
         let mut lines = VecDeque::new();
         let scroll = self.transcript_scroll.as_ref();
@@ -11009,7 +11062,12 @@ impl Chat {
                     .get(&index)
                     .is_some_and(|card| !card.diff_rows.is_empty());
                 let rendered = match prefix {
-                    "" => Some(self.markdown_rows(index, text.trim_end(), width)),
+                    "" => Some(self.markdown_rows(
+                        index,
+                        text.trim_end(),
+                        width,
+                        image_cell.map(|cell| (cell, room.saturating_sub(5).clamp(4, 36) as u16)),
+                    )),
                     "$ " | "shell" => {
                         let command = (prefix == "$ ").then_some(text);
                         let output_row = index + usize::from(command.is_some());
@@ -11096,6 +11154,7 @@ impl Chat {
                         && line_index.is_some())
                     .then_some(index);
                     lines.push_front(TranscriptLine {
+                        mermaid: line.and_then(|l| l.mermaid.clone()),
                         text: line.map_or_else(String::new, |line| line.text.clone()),
                         markdown: line.map_or_else(Vec::new, |line| line.spans.clone()),
                         copy: line.map_or(CopyText::All, |line| line.copy),
@@ -11339,7 +11398,7 @@ impl Chat {
                 wave.clear(output)?;
             }
             if previews_changed {
-                self.draft_images.clear(output)?;
+                self.attachment_images.clear(output)?;
             }
             if frame.companion.is_none() {
                 self.companion.clear(output)?;
@@ -11363,7 +11422,8 @@ impl Chat {
                 wave.paint(output)?;
             }
             if paint_previews && !frame.previews.is_empty() {
-                self.draft_images.paint(&frame.previews, sixel, output)?;
+                self.attachment_images
+                    .paint(&frame.previews, sixel, output)?;
             }
         }
         packet.extend_from_slice(b"\x1b[?2026l");
@@ -11468,16 +11528,20 @@ impl Chat {
             - u16::from(process_bar.is_some())
             - u16::from(goal_line.is_some())
             - u16::from(remote_device.is_some());
-        let mut previews = if chrome_bottom >= 12
+        let image_cell = if chrome_bottom >= 12
             && self.picker.is_none()
             && self.mcp_input.is_none()
             && self.connection_prompt.is_none()
             && self.reference.is_none()
             && self.aside.is_none()
             && !self.accessible_icons
-            && let Some(cell) = self.companion.image_preview_cell()
         {
-            self.draft_images
+            self.companion.image_preview_cell()
+        } else {
+            None
+        };
+        let mut previews = if let Some(cell) = image_cell {
+            self.attachment_images
                 .layout(&self.input.image_ids(), width, cell)
         } else {
             Vec::new()
@@ -12165,9 +12229,16 @@ impl Chat {
             .as_ref()
             .map_or(0, |scroll| scroll.rows_back);
         let room = usize::from(transcript_end);
-        let window = self.transcript_window(transcript_columns, room, banner_len, requested);
+        let window =
+            self.transcript_window(transcript_columns, room, banner_len, requested, image_cell);
         let window = if window.rows_back < requested {
-            self.transcript_window(transcript_columns, room, banner_len, window.rows_back)
+            self.transcript_window(
+                transcript_columns,
+                room,
+                banner_len,
+                window.rows_back,
+                image_cell,
+            )
         } else {
             window
         };
@@ -12265,6 +12336,7 @@ impl Chat {
         frame.transcript_rows = room;
         let rows_back = window.rows_back;
         frame.transcript_back = rows_back;
+        let mut diagram_end = 0;
         for (index, line) in window
             .lines
             .iter()
@@ -12272,6 +12344,39 @@ impl Chat {
             .enumerate()
         {
             let row = banner_len + index;
+            if let Some((source, offset)) = &line.mermaid {
+                if frame
+                    .mermaid
+                    .last()
+                    .is_none_or(|last| !std::sync::Arc::ptr_eq(last, source))
+                {
+                    frame.mermaid.push(source.clone());
+                }
+                if row >= diagram_end
+                    && let Some(pic) = &source.image
+                    && *offset > 0
+                    && *offset <= pic.rows().len()
+                {
+                    let placement = pic.visible_rows(
+                        (*offset - 1) as u16,
+                        row as u16,
+                        (room - row) as u16,
+                        line.inset,
+                    );
+                    diagram_end = row + placement.rows().len();
+                    frame.previews.push(placement);
+                }
+                if *offset == 0
+                    && let Some(start) = line.text.rfind('[')
+                    && let Some(end) = line.text[start..].find(']')
+                {
+                    let col = line.inset + terminal_cells::cells(&line.text[..start]) as u16;
+                    frame.diagram_links.insert(
+                        row as u16,
+                        (col..col + end as u16 + 1, frame.mermaid.len() - 1),
+                    );
+                }
+            }
             if let Some(tool) = line.tool {
                 frame.tool_links.insert(row, tool);
                 if let Some(file) = line
@@ -13881,6 +13986,8 @@ struct Frame {
     transcript_back: usize,
     prompt_jump: Option<usize>,
     diff_links: HashMap<u16, (usize, usize)>,
+    mermaid: Vec<Arc<crate::mermaid::Block>>,
+    diagram_links: HashMap<u16, (std::ops::Range<u16>, usize)>,
     tool_links: HashMap<usize, usize>,
     slash_scroll_target: Option<SlashScrollTarget>,
     snowflakes: Vec<FlakePlacement>,
@@ -13951,6 +14058,15 @@ impl Frame {
             "footer": self.rows.iter().rposition(|row| row.as_ref().is_some_and(|row| row.composer)).map(|row| row + 1),
             "dismissible": self.overlay.is_some() || self.diff_full || self.dock_start.is_some(),
         })
+    }
+
+    fn diagram_at(&self, row: u16, column: u16) -> Option<(usize, crate::mermaid::View)> {
+        let (range, index) = self.diagram_links.get(&row)?;
+        if !range.contains(&column) {
+            return None;
+        }
+        let view = self.mermaid[*index].view_at(usize::from(column - range.start))?;
+        Some((*index, view))
     }
 
     fn markdown_link(&self, row: u16, column: u16) -> Option<&str> {
@@ -14083,6 +14199,8 @@ impl Frame {
             transcript_back: 0,
             prompt_jump: None,
             diff_links: HashMap::new(),
+            mermaid: Vec::new(),
+            diagram_links: HashMap::new(),
             tool_links: HashMap::new(),
             slash_scroll_target: None,
             snowflakes: Vec::new(),
