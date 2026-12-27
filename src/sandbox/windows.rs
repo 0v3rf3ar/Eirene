@@ -64,9 +64,27 @@ pub(crate) fn open(path: &Path, directory: bool, write: bool) -> io::Result<File
 }
 
 pub(crate) fn validate(name: &str) -> io::Result<()> {
+    // DOS devices remain reserved with an extension or spaces before the dot.
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    let device = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+        || stem.split_at_checked(3).is_some_and(|(prefix, suffix)| {
+            (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        });
     if name.is_empty()
+        || device
         || name.ends_with([' ', '.'])
-        || name.contains([':', '~', '\0'])
+        || name.contains([':', '~', '\\', '/', '<', '>', '"', '|', '?', '*'])
+        || name.chars().any(|ch| ch < ' ')
         || WORKSPACE_METADATA
             .iter()
             .chain(&[".ssh"])
@@ -237,6 +255,42 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn component_validation_rejects_devices_and_aliases() {
+        for name in [
+            "Con",
+            "PRN.txt",
+            "aux .rs",
+            "NuL",
+            "CONin$",
+            "CONOUT$.log",
+            "COM1",
+            "lpt9.rs",
+            "LPT²",
+            "com³.md",
+            "data:stream",
+            "short~1",
+            "x/y",
+            "x\\y",
+            "a\nb",
+            "trailing.",
+            "trailing ",
+            ".SeCreT\\..",
+        ] {
+            assert!(validate(name).is_err(), "{name:?}");
+        }
+        for name in [
+            "compile.rs",
+            "console",
+            "COM10",
+            "lpt1-test",
+            ".config",
+            "سلام.txt",
+        ] {
+            assert!(validate(name).is_ok(), "{name:?}");
+        }
+    }
 
     #[test]
     fn workspace_boundaries() -> io::Result<()> {

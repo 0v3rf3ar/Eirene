@@ -171,6 +171,15 @@ impl<'a> Tools<'a> {
                     "column":{"type":"integer"},"kind":{"type":"string","enum":["definition","references"]}
                 },"required":["path"]}
             },"required":["pattern"]}}));
+        #[cfg(windows)]
+        if self.task.access != "full-access" {
+            let context = specs.last_mut().unwrap();
+            context["description"] =
+                json!("Gather matching workspace source snippets with line numbers.");
+            let properties = context["parameters"]["properties"].as_object_mut().unwrap();
+            properties.remove("symbol");
+            properties.remove("include_diff");
+        }
         if self.allowed("edit") {
             specs.push(spec(
                 "apply_patch",
@@ -198,7 +207,7 @@ impl<'a> Tools<'a> {
             #[cfg(windows)]
             {
                 shell["description"] = json!(
-                    "Run PowerShell in a Windows AppContainer workspace snapshot unless full access is granted. Use PowerShell syntax."
+                    "Run PowerShell in an AppContainer snapshot unless full access is granted. Prefer read, glob, grep and enabled edit tools to avoid staging. Missing tools or staging limits alone do not justify host access."
                 );
             }
             #[cfg(unix)]
@@ -339,6 +348,17 @@ impl<'a> Tools<'a> {
                         &snippets
                     }
                 );
+                // Saved calls can still contain options omitted from the schema.
+                #[cfg(windows)]
+                if !full {
+                    if params["symbol"].is_object() {
+                        output.push_str("\n\nSymbol locations\nUnavailable: sandboxed Windows search cannot launch a language server.");
+                    }
+                    if params["include_diff"] == true {
+                        output.push_str("\n\nGit diff against HEAD\nUnavailable: sandboxed Windows search cannot launch host Git.");
+                    }
+                    return Ok(output);
+                }
                 if params["symbol"].is_object() {
                     let evidence = super::language_tools::call(
                         "symbol_info",

@@ -320,17 +320,19 @@ fn grep_scans_past_half_a_megabyte_and_groups_overlapping_context() {
     )
     .unwrap();
     let result = f.ok("search_text", json!({"include":"*.{rs,toml}","pattern":"A[b]","context":1,"caseSensitive":false,"literal":true}));
-    assert!(result.contains(
+    assert!(result.replace('\\', "/").contains(
         "src/sample.rs:100002\n 100001  before\n>100002  A[b]\n>100003  a[B]\n 100004  after"
     ));
     assert_eq!(result.matches("before").count(), 1);
     assert!(!result.contains("generated") && !result.contains("ignore.txt"));
     assert_eq!(
-        f.ok("glob", json!({"pattern":"**/s?mple.[r]s"})),
+        f.ok("glob", json!({"pattern":"**/s?mple.[r]s"}))
+            .replace('\\', "/"),
         "src/sample.rs"
     );
     assert!(
         f.ok("glob", json!({"pattern":"*.rs","includeIgnored":true}))
+            .replace('\\', "/")
             .contains("target/generated.rs")
     );
     f.fail("glob", json!({"pattern":"[abc"}));
@@ -405,7 +407,7 @@ fn malformed_timeouts_and_workdirs_never_launch_a_command() {
         json!({"sandbox_permissions":"unknown"}),
         json!({"sandbox_permissions":"require_escalated","justification":" "}),
     ] {
-        args["command"] = json!("touch must-not-exist");
+        args["command"] = json!("echo unexpected > must-not-exist");
         f.fail("run_command", args);
     }
     assert!(!f.work.join("must-not-exist").exists());
@@ -413,7 +415,8 @@ fn malformed_timeouts_and_workdirs_never_launch_a_command() {
         f.ok(
             "run_command",
             json!({
-                "command":"printf ok", "timeout":null, "workdir":null, "sandbox_permissions":null,
+                "command": if cfg!(windows) { "[Console]::Write('ok')" } else { "printf ok" },
+                "timeout":null, "workdir":null, "sandbox_permissions":null,
             })
         ),
         "ok"
@@ -436,19 +439,25 @@ fn cancellation_prevents_execution_and_timeouts_keep_partial_diagnostics() {
     stop.cancel();
     let result = f.tools().call_cancellable(
         "run_command",
-        &json!({"command":"touch changed"}),
+        &json!({"command":"echo unexpected > changed"}),
         Some(&stop),
         None,
     );
     assert!(result.error && !f.work.join("changed").exists());
     let backgrounded = f.ok(
         "run_command",
-        json!({"command":"printf partial; sleep 2","timeout_ms":150}),
+        if cfg!(windows) {
+            json!({"command":"[Console]::WriteLine('partial'); Start-Sleep -Seconds 5","timeout_ms":2500})
+        } else {
+            json!({"command":"printf partial; sleep 2","timeout_ms":150})
+        },
     );
     assert!(backgrounded.contains("background") && backgrounded.contains("partial"));
     let output = f.ok(
         "run_command",
-        json!({"command":"printf 'begin%60000send' x"}),
+        json!({"command": if cfg!(windows) {
+            "[Console]::Write('begin' + ('x' * 60000) + 'end')"
+        } else { "printf 'begin%60000send' x" }}),
     );
     assert!(
         output.starts_with("begin") && output.contains("bytes omitted") && output.ends_with("end")
@@ -460,10 +469,15 @@ fn cancellation_prevents_execution_and_timeouts_keep_partial_diagnostics() {
 fn long_commands_survive_their_timeout_and_wake_the_session_once() {
     let mut f = Fixture::new();
     f.task.access = "full-access".into();
-    let started = f.ok(
-        "run_command",
-        json!({"command":"printf early; sleep 0.5; printf late-marker","timeout_ms":100}),
-    );
+    let launch = |marker: &str| {
+        let command = if cfg!(windows) {
+            format!("'early'; Start-Sleep -Milliseconds 500; '{marker}'")
+        } else {
+            format!("printf early; sleep 0.5; printf {marker}")
+        };
+        f.ok("run_command", json!({"command":command,"timeout_ms":100}))
+    };
+    let started = launch("late-marker");
     assert!(started.contains("background"));
     let id = started
         .split_once("process ")
@@ -488,10 +502,7 @@ fn long_commands_survive_their_timeout_and_wake_the_session_once() {
     assert!(done[0].contains(&id));
     assert!(crate::process_menu::completions(&f.work).is_empty());
     // A completion the model already polled is acknowledged without a wake-up.
-    let started = f.ok(
-        "run_command",
-        json!({"command":"printf early; sleep 0.5; printf poll-marker","timeout_ms":100}),
-    );
+    let started = launch("poll-marker");
     let id = started
         .split_once("process ")
         .and_then(|(_, rest)| rest.split_whitespace().next())
@@ -502,7 +513,11 @@ fn long_commands_survive_their_timeout_and_wake_the_session_once() {
     let report = loop {
         let report = crate::process_menu::poll(&id, &f.work);
         if let Ok(report) = &report
-            && report.contains("exit status")
+            && report.contains(if cfg!(windows) {
+                "exit code: 0"
+            } else {
+                "exit status: 0"
+            })
         {
             break report.clone();
         }
@@ -528,7 +543,11 @@ fn managed_failures_are_reported_when_polled() {
     loop {
         let report = f.tools().call("poll_process", &json!({"process_id":id}));
         if report.error {
-            assert!(report.output.contains("exit status: 13"));
+            assert!(report.output.contains(if cfg!(windows) {
+                "exit code: 13"
+            } else {
+                "exit status: 13"
+            }));
             break;
         }
         assert!(Instant::now() < until);
@@ -552,6 +571,45 @@ fn gpt_native_prompt_size() {
     );
     assert!(specs.iter().any(|s| s["name"] == "apply_patch"));
     assert!(system.len() + schemas.len() < 5500);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_include_ignored_preserves_nested_protections() {
+    let f = Fixture::new();
+    for folder in ["target", "src/.GiT", "src/.ssh", "src/.aws", "src/.codex"] {
+        let dir = f.work.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        let value = if folder == "target" {
+            "match-public"
+        } else {
+            "match-protected"
+        };
+        fs::write(dir.join("sample.txt"), value).unwrap();
+    }
+    let results = f.ok(
+        "search_text",
+        json!({"includeIgnored":true, "pattern":"match-"}),
+    );
+    assert!(results.contains("match-public"));
+    assert!(!results.contains("match-protected"));
+    let files = f.ok("glob", json!({"includeIgnored":true, "pattern":"*.txt"}));
+    assert_eq!(files.matches("sample.txt").count(), 1);
+    assert!(files.contains("target"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_context_keeps_snippets_without_host_enrichment() {
+    let f = Fixture::new();
+    fs::write(f.work.join("sample.rs"), "fn sample() {}").unwrap();
+    let output = f.ok(
+        "workspace_context",
+        json!({"pattern":"sample", "include_diff":true, "symbol":{"path":"sample.rs"}}),
+    );
+    assert!(output.contains("fn sample()"));
+    assert!(output.contains("cannot launch host Git"));
+    assert!(output.contains("cannot launch a language server"));
 }
 
 #[cfg(windows)]

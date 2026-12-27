@@ -138,7 +138,8 @@ pub(super) fn shell_output(
         return Ok(ShellOutcome::Finished(text.trim_end().to_owned()));
     }
 
-    let hint = if !sandboxed {
+    // Windows child stderr is untrusted and cannot identify a broker failure.
+    let hint = if !sandboxed || cfg!(windows) {
         ""
     } else if stderr.contains("crosses writable symlink") {
         "\n[eirene sandbox] A credential or metadata path is an editable symlink. The command could not start safely. Use native workspace file tools or a read-only sandbox."

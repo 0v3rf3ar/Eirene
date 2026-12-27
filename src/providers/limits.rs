@@ -520,7 +520,9 @@ mod tests {
         save_recent(&path, "a", limits);
         assert_eq!(read_recent(&path, "a"), Some(limits));
         assert_eq!(read_recent(&path, "b"), None);
-        std::fs::File::open(&path)
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(std::time::UNIX_EPOCH)
             .unwrap();

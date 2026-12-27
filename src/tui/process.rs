@@ -172,10 +172,17 @@ mod tests {
     fn output_arrives_live_and_the_window_tracks_the_newest_line() {
         use std::process::Command;
         use std::time::{Duration, Instant};
+        #[cfg(unix)]
         let mut command = Command::new("sh");
+        #[cfg(unix)]
         command
             .arg("-c")
             .arg("echo first; sleep 0.2; echo second; sleep 0.2; echo third");
+        #[cfg(windows)]
+        let mut command = Command::new(crate::sandbox::powershell_path().unwrap());
+        #[cfg(windows)]
+        command.args(["-NoProfile", "-NonInteractive", "-Command",
+            "'first'; Start-Sleep -Milliseconds 200; 'second'; Start-Sleep -Milliseconds 200; 'third'"]);
         let id = process_menu::start(
             command,
             std::path::Path::new("/"),

@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn panel_text_uses_two_distinct_colors() {
-        let palette = Palette::named("dracula");
+        let palette = crate::tui_theme::test_palette("dracula");
         let (accent, second) = palette.panel_pair();
         let rows = sample().layout(80, 24);
         let (body, markup) = render(&rows, palette);

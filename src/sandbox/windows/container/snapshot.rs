@@ -6,6 +6,11 @@ use std::{
 // None records a directory, including empty directories.
 type Index = BTreeMap<PathBuf, Option<u64>>;
 const LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+fn staging_limit() -> io::Error {
+    io::Error::other(
+        "Windows sandbox snapshot exceeds 1 GiB. Use native read, glob, grep or enabled edit tools, or reduce the workspace size.",
+    )
+}
 type Grant = (PathBuf, PathBuf, Index, Vec<PathBuf>);
 pub(super) struct Snapshot {
     pub root: PathBuf,
@@ -73,12 +78,17 @@ impl Snapshot {
             }
         } else {
             let file = checked_open(src, false)?;
+            // Reject oversized artifacts before allocating or copying their contents.
+            // Retain the bounded read and actual byte count in case the file grows.
+            if file.metadata()?.len() > self.remaining {
+                return Err(staging_limit());
+            }
             let mut data = Vec::new();
             file.take(self.remaining + 1).read_to_end(&mut data)?;
             self.remaining = self
                 .remaining
                 .checked_sub(data.len() as u64)
-                .ok_or_else(|| io::Error::other("Windows sandbox snapshot exceeds 1 GiB"))?;
+                .ok_or_else(staging_limit)?;
             if let Some(to) = dest {
                 fs::write(to, &data)?;
             }

@@ -1155,6 +1155,12 @@ fn standout(light_background: bool) -> Color {
 }
 
 #[cfg(test)]
+pub(crate) fn test_palette(name: &str) -> Palette {
+    // Test the palette itself even when the test runner sets NO_COLOR.
+    THEMES.iter().find(|(key, _, _)| *key == name).unwrap().2
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1172,7 +1178,7 @@ mod tests {
             "hackerman",
             "matrix",
         ] {
-            let palette = Palette::named(theme);
+            let palette = test_palette(theme);
             assert_eq!(palette.inline_code(), palette.rule, "{theme}");
         }
     }
@@ -1180,11 +1186,11 @@ mod tests {
     #[test]
     fn inline_code_uses_soft_gold_for_single_color_themes() {
         for theme in ["solitude", "vantablack", "ethereal"] {
-            let palette = Palette::named(theme);
+            let palette = test_palette(theme);
             assert_eq!(palette.inline_code(), standout(false), "{theme}");
         }
         // Light themes dim the gold so it stays readable on the page.
-        assert_eq!(Palette::named("vantawhite").inline_code(), standout(true));
+        assert_eq!(test_palette("vantawhite").inline_code(), standout(true));
     }
 
     #[test]
@@ -1358,12 +1364,10 @@ color8 = "#6a6e95"
             "[Settings]\ngtk-theme-name=Dracula\ngtk-application-prefer-dark-theme=1\n",
         )
         .unwrap();
-        let dracula = THEMES
-            .iter()
-            .find(|(key, _, _)| *key == "dracula")
-            .unwrap()
-            .2;
-        assert_eq!(Palette::system_under(Some(&home)), dracula);
+        assert_eq!(
+            Palette::system_under(Some(&home)),
+            Palette::named("dracula")
+        );
         std::fs::remove_dir_all(&home).ok();
     }
 
@@ -1391,7 +1395,7 @@ color8 = "#6a6e95"
     #[test]
     fn single_hue_themes_take_the_complement() {
         // Hackerman labels in green; its values must leave the green behind.
-        let palette = Palette::named("hackerman");
+        let palette = test_palette("hackerman");
         let (label, value) = palette.panel_pair();
         assert_eq!(label, palette.reply_accent(), "labels keep the accent");
         let (ha, _, _) = to_hsv(approx_rgb(label).expect("accent rgb"));
