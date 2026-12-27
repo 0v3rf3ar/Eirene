@@ -29,6 +29,8 @@ pub struct Transcript {
     #[serde(skip)]
     pub provider: Option<String>,
     #[serde(skip)]
+    pub attachments: std::collections::HashMap<usize, Vec<Value>>,
+    #[serde(skip)]
     pub tool_rows: Vec<(usize, SavedTool)>,
     #[serde(skip)]
     pub turn_note: Option<String>,
@@ -657,6 +659,7 @@ pub fn resolve_id(directory: &Path, id: &str) -> io::Result<String> {
 fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
     let mut messages = Vec::new();
     let (mut runtime, mut model, mut provider) = (None, None, None);
+    let mut attachments = std::collections::HashMap::new();
     let mut tool_rows = Vec::new();
     let mut pending = std::collections::BTreeMap::new();
     let mut sandbox = String::new();
@@ -709,6 +712,12 @@ fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
         };
         let content = field(record, "content");
         if !content.trim().is_empty() {
+            if role == "user"
+                && let Some(files) = record["files"].as_array()
+                && !files.is_empty()
+            {
+                attachments.insert(messages.len(), files.clone());
+            }
             messages.push(TranscriptMessage {
                 role,
                 content: content.to_owned(),
@@ -726,6 +735,7 @@ fn read_transcript(id: &str, reader: impl BufRead) -> io::Result<Transcript> {
         model,
         provider,
         tool_rows,
+        attachments,
         turn_note,
         previous_turns: turn_counts.total(),
     })
@@ -2361,6 +2371,17 @@ bad-line
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].content, "summary");
         assert_eq!(history[1].content, "answer");
+    }
+
+    #[test]
+    fn remote_photos_stay_with_their_saved_user_message() {
+        let log = br#"{"t":"meta","name":"Photos"}
+{"t":"user","content":"first"}
+{"t":"assistant","content":"answer"}
+{"t":"user","content":"[a.png][b.png]","files":[{"name":"a.png"},{"name":"b.png"}]}"#;
+        let transcript = read_transcript("saved-id", &log[..]).unwrap();
+        assert_eq!(transcript.attachments.len(), 1);
+        assert_eq!(transcript.attachments[&2][1]["name"], "b.png");
     }
 
     #[test]

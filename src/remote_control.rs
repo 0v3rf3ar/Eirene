@@ -20,7 +20,12 @@ pub enum Action {
     Scroll { lines: i16 },
     Latest,
     Dismiss,
-    Send { text: String, file: Option<Upload> },
+    Send {
+        text: String,
+        file: Option<Upload>,
+        #[serde(default)]
+        files: Vec<Upload>,
+    },
     StopTurn,
     Choose { prompt: String, choice: String },
     Answer { prompt: String, text: String },
@@ -392,7 +397,7 @@ fn serve(
     let max_body = if method == "POST" && route == Some("action") {
         let state = shared.lock().unwrap();
         if !state.offline && cookie.is_some_and(|id| state.approved.contains_key(&id)) {
-            3 * 1024 * 1024
+            27_000_000
         } else {
             65536
         }
@@ -557,6 +562,30 @@ fn serve(
         ("POST", "action") if approved => {
             let action = serde_json::from_slice::<Action>(&body)?;
             drop(state);
+            if let Action::Send { file, files, .. } = &action {
+                let uploads = file.iter().chain(files);
+                if uploads.clone().count() > 12
+                    || uploads
+                        .map(|item| {
+                            let padding = if item.data.ends_with("==") {
+                                2
+                            } else {
+                                usize::from(item.data.ends_with('='))
+                            };
+                            (item.data.len() / 4 * 3).saturating_sub(padding)
+                        })
+                        .sum::<usize>()
+                        > 20_000_000
+                {
+                    return reply(
+                        stream,
+                        "413 Payload Too Large",
+                        "text/plain",
+                        "",
+                        b"Up to 12 files and 20 MB per message",
+                    );
+                }
+            }
             if actions.try_send(action).is_ok() {
                 reply(stream, "204 No Content", "text/plain", "", b"")
             } else {

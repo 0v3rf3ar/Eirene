@@ -57,8 +57,8 @@ pub fn remote_file(name: &str, encoded: &str) -> io::Result<Value> {
         .filter(|ch| !ch.is_control())
         .take(200)
         .collect();
-    if name.is_empty() || encoded.len() > 2_796_204 {
-        return Err(io::Error::other("Invalid attachment or file exceeds 2 MiB"));
+    if name.is_empty() || encoded.len() > 26_666_668 {
+        return Err(io::Error::other("Invalid attachment or file exceeds 20 MB"));
     }
     let bytes = STANDARD.decode(encoded).map_err(io::Error::other)?;
     store(
@@ -66,7 +66,7 @@ pub fn remote_file(name: &str, encoded: &str) -> io::Result<Value> {
         &bytes,
         crate::config::Config::load()?
             .attachment_limit()
-            .min(2 * 1024 * 1024),
+            .min(20_000_000),
     )
 }
 

@@ -1425,6 +1425,8 @@ struct RenderedMarkdown {
 
 struct TranscriptLine {
     mermaid: Option<(Arc<crate::mermaid::Block>, usize)>,
+    image_message: Option<usize>,
+    preview_start: bool,
     text: String,
     tool: Option<usize>,
     tool_detail: bool,
@@ -2193,6 +2195,7 @@ struct Chat {
     remote_input: Option<RemoteInput>,
     memory_edit: Option<u64>,
     remote_scroll: Option<TranscriptScroll>,
+    message_files: HashMap<usize, Vec<serde_json::Value>>,
     remote_overlay_offset: usize,
     remote_aside_offset: usize,
     remote_diff_offset: usize,
@@ -2497,9 +2500,11 @@ pub fn run(
         .as_ref()
         .map(|row| row.session.name.clone())
         .filter(|name| !name.trim().is_empty());
+    let mut message_files = HashMap::new();
     let mut history = transcript.map_or_else(Vec::new, |row| {
         transcript_history(
             row,
+            &mut message_files,
             &mut tool_output,
             &mut live_tool_cards,
             &mut live_tool_groups,
@@ -2659,6 +2664,7 @@ pub fn run(
         remote_input: None,
         memory_edit: None,
         remote_scroll: None,
+        message_files,
         remote_overlay_offset: 0,
         remote_aside_offset: 0,
         remote_diff_offset: 0,
@@ -4487,7 +4493,11 @@ pub fn run(
             repaint = true;
         }
         if chat.companion.supported() && !chat.accessible_icons {
-            repaint |= chat.attachment_images.sync(&chat.input.image_ids());
+            let mut ids = chat.input.image_ids();
+            if let Some(view) = &frame {
+                ids.extend(view.history_images.iter().cloned());
+            }
+            repaint |= chat.attachment_images.sync(&ids);
         }
         let tick = chat.answer_row.map(|_| chat.working_tick());
         repaint |= working_tick != tick;
@@ -5090,6 +5100,7 @@ impl Chat {
                         .is_some_and(|entry| entry.1 == draft.text)
                     {
                         self.history.remove(row);
+                        self.message_files.remove(&row);
                     }
                     for queued in self.follow_ups.drain(..).rev() {
                         self.input.restore_prompt(queued);
@@ -6461,6 +6472,7 @@ impl Chat {
                 self.diagrams = Default::default();
                 self.history = transcript_history(
                     transcript,
+                    &mut self.message_files,
                     &mut self.tool_output,
                     &mut self.live_tool_cards,
                     &mut self.live_tool_groups,
@@ -8237,6 +8249,7 @@ impl Chat {
         self.markdown.get_mut().clear();
         self.diagrams = Default::default();
         self.history.clear();
+        self.message_files.clear();
         self.session_opened = Instant::now();
         self.set_window_title("eirene");
         self.previous_turns = 0;
@@ -10473,7 +10486,7 @@ impl Chat {
                         self.close_diff();
                     }
                 }
-                Action::Send { text, file }
+                Action::Send { text, file, files }
                     if self.updates.is_none()
                         && self.picker.is_none()
                         && self.remote_input.is_none()
@@ -10481,7 +10494,7 @@ impl Chat {
                         && self.connection_prompt.is_none()
                         && self.mcp_input.is_none()
                         && self.freeform_answer.is_none()
-                        && (file.is_some() || !text.trim().is_empty())
+                        && (file.is_some() || !files.is_empty() || !text.trim().is_empty())
                         && text.len() <= 16000 =>
                 {
                     self.remote_scroll = None;
@@ -10492,14 +10505,19 @@ impl Chat {
                         self.remote_notice = Some("This command is available from the terminal.");
                     } else if !command.starts_with('/') && self.active_provider.is_none() {
                         self.remote_notice = Some("Select a model in the terminal first.");
-                    } else if let Some(file) = file {
+                    } else if file.is_some() || !files.is_empty() {
                         if command.starts_with('/') {
                             self.remote_notice =
                                 Some("Attach files to a message rather than a slash command.");
                         } else {
-                            match crate::attachments::remote_file(&file.name, &file.data) {
-                                Ok(file) => {
-                                    let draft = Draft::with_attachment(&text, file);
+                            match file
+                                .into_iter()
+                                .chain(files)
+                                .map(|file| crate::attachments::remote_file(&file.name, &file.data))
+                                .collect::<std::io::Result<Vec<_>>>()
+                            {
+                                Ok(files) => {
+                                    let draft = Draft::with_attachments(&text, files);
                                     self.input.remember(&draft.text);
                                     self.start_prompt(draft);
                                 }
@@ -10697,6 +10715,9 @@ impl Chat {
         let pending_id = self.pending_id.clone();
         let pending_shell = self.pending_shell.clone();
         let prompt_row = self.history.len();
+        if !files.is_empty() {
+            self.message_files.insert(prompt_row, files.clone());
+        }
         self.history.push(("❯ ".into(), input.clone()));
         self.active_usage = None;
         self.unmetered_output = 0;
@@ -11111,13 +11132,54 @@ impl Chat {
                 } else {
                     wrap(&format!("{prefix}{text}"), width)
                 };
-                let plain: Vec<_> = wrapped
+                let mut plain: Vec<_> = wrapped
                     .into_iter()
                     .map(|text| crate::aside_markup::Line {
                         text,
                         ..Default::default()
                     })
                     .collect();
+                let mut preview_rows = 0;
+                let mut has_images = false;
+                if user && let Some(files) = self.message_files.get(&index) {
+                    let images = files.iter().filter(|file| {
+                        file["mime_type"]
+                            .as_str()
+                            .is_some_and(|mime| mime.starts_with("image/"))
+                    });
+                    if seen < top {
+                        let source = format!("{prefix}{}", text.replace('\n', "\n  "));
+                        let spans = image_label_ranges(
+                            &source,
+                            plain.iter().map(|line| line.text.as_str()),
+                            images.clone().filter_map(|file| file["token"].as_str()),
+                        );
+                        for (row, range) in spans {
+                            plain[row].spans.push((
+                                range,
+                                crate::aside_markup::Style {
+                                    attributes: vec![Attribute::Italic],
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    if image_cell.is_some() {
+                        let mut ids = images.filter_map(|file| file["id"].as_str()).peekable();
+                        // Keep failed loads cached on the text row without reserving space.
+                        has_images = ids.peek().is_some();
+                        if ids.any(|id| !self.attachment_images.failed(id)) {
+                            preview_rows = usize::from(tui_image_preview::ROWS);
+                            plain.splice(
+                                0..0,
+                                (0..preview_rows).map(|_| crate::aside_markup::Line {
+                                    copy: CopyText::Decoration,
+                                    ..Default::default()
+                                }),
+                            );
+                        }
+                    }
+                }
                 for (line_index, line) in rendered
                     .as_deref()
                     .unwrap_or(&plain)
@@ -11136,7 +11198,7 @@ impl Chat {
                     )
                 {
                     seen += 1;
-                    let prompt_start = prefix == "❯ " && line_index == Some(0);
+                    let prompt_start = prefix == "❯ " && line_index == Some(preview_rows);
                     if seen == top {
                         top_is_prompt = prompt_start;
                     }
@@ -11155,6 +11217,8 @@ impl Chat {
                     .then_some(index);
                     lines.push_front(TranscriptLine {
                         mermaid: line.and_then(|l| l.mermaid.clone()),
+                        image_message: (has_images && line_index == Some(0)).then_some(index),
+                        preview_start: preview_rows > 0 && line_index == Some(0),
                         text: line.map_or_else(String::new, |line| line.text.clone()),
                         markdown: line.map_or_else(Vec::new, |line| line.spans.clone()),
                         copy: line.map_or(CopyText::All, |line| line.copy),
@@ -12377,6 +12441,29 @@ impl Chat {
                     );
                 }
             }
+            if let Some(message) = line.image_message
+                && let Some(cell) = image_cell
+            {
+                let start = frame.history_images.len();
+                frame
+                    .history_images
+                    .extend(self.message_files[&message].iter().filter_map(|file| {
+                        file["mime_type"]
+                            .as_str()?
+                            .starts_with("image/")
+                            .then(|| file["id"].as_str().map(str::to_owned))
+                            .flatten()
+                    }));
+                if line.preview_start && row + usize::from(tui_image_preview::ROWS) <= room {
+                    let mut placements =
+                        self.attachment_images
+                            .layout(&frame.history_images[start..], width, cell);
+                    for placement in &mut placements {
+                        placement.row = row as u16;
+                    }
+                    frame.previews.extend(placements);
+                }
+            }
             if let Some(tool) = line.tool {
                 frame.tool_links.insert(row, tool);
                 if let Some(file) = line
@@ -12398,6 +12485,9 @@ impl Chat {
             let rendered = frame.rows[row].as_mut().expect("transcript row");
             rendered.copy = line.copy;
             if line.user {
+                for (range, _) in &line.markdown {
+                    rendered.add_span(range.clone(), color, Attribute::Italic);
+                }
                 rendered.surface = Some(self.palette.surface);
             } else if line.dim {
                 rendered.color = self.palette.dim_text();
@@ -12775,6 +12865,20 @@ impl Chat {
                 display,
             );
         }
+        let image_ranges = if !placeholder
+            && preview.is_none()
+            && self.mcp_input.is_none()
+            && self.connection_prompt.is_none()
+            && display_input.image_labels().next().is_some()
+        {
+            image_label_ranges(
+                &input_rows.concat(),
+                input_rows.iter().map(String::as_str),
+                display_input.image_labels(),
+            )
+        } else {
+            Vec::new()
+        };
         for (index, row) in input_rows.iter().enumerate() {
             let prefix = if index == 0 { "❯ " } else { "  " };
             frame.line(
@@ -12787,6 +12891,13 @@ impl Chat {
                 .as_mut()
                 .expect("composer row was set");
             input.composer = true;
+            for (_, range) in image_ranges.iter().filter(|(row, _)| *row == index) {
+                input.add_span(
+                    range.start + prefix.len()..range.end + prefix.len(),
+                    input.color,
+                    Attribute::Italic,
+                );
+            }
             input.selection = selected_input
                 .get(index)
                 .and_then(|range| range.as_ref())
@@ -13515,12 +13626,14 @@ fn update_tool_card(
 }
 
 fn transcript_history(
-    transcript: sessions::Transcript,
+    mut transcript: sessions::Transcript,
+    message_files: &mut HashMap<usize, Vec<serde_json::Value>>,
     output: &mut HashMap<usize, String>,
     cards: &mut HashMap<usize, ToolCard>,
     groups: &mut HashMap<usize, ToolGroup>,
     accessible: bool,
 ) -> Vec<(String, String)> {
+    message_files.clear();
     let mut history = Vec::with_capacity(transcript.messages.len() + transcript.tool_rows.len());
     let mut tools = transcript.tool_rows.into_iter().peekable();
     let mut insert = |history: &mut Vec<(String, String)>, tool: sessions::SavedTool| {
@@ -13550,6 +13663,9 @@ fn transcript_history(
             continue;
         }
         let label = if message.role == "user" { "❯ " } else { "" };
+        if let Some(files) = transcript.attachments.remove(&index) {
+            message_files.insert(history.len(), files);
+        }
         history.push((label.into(), message.content));
     }
     for (_, tool) in tools {
@@ -13971,6 +14087,7 @@ struct Frame {
     composer_view: Option<ComposerView>,
     companion: Option<Placement>,
     previews: Vec<ImagePlacement>,
+    history_images: Vec<String>,
     art: Option<(u16, &'static str)>,
     picker_options: Option<(u16, usize, usize)>,
     transcript_scrollbar: Option<Scrollbar>,
@@ -14184,6 +14301,7 @@ impl Frame {
             composer_view: None,
             companion: None,
             previews: Vec::new(),
+            history_images: Vec::new(),
             art: None,
             picker_options: None,
             transcript_scrollbar: None,
@@ -14615,16 +14733,14 @@ impl Frame {
                     } else {
                         queue!(output, Print(detail))?;
                     }
-                } else if row.surface.is_some()
-                    && let Some(text) = row.text.strip_prefix("❯ ")
-                {
+                } else if row.surface.is_some() && row.text.starts_with("❯ ") {
                     queue!(
                         output,
                         SetAttribute(Attribute::Bold),
                         Print("❯ "),
-                        SetAttribute(Attribute::NormalIntensity),
-                        Print(text)
+                        SetAttribute(Attribute::NormalIntensity)
                     )?;
+                    row.paint_text("❯ ".len(), &mut output)?;
                 } else if !row.markdown.is_empty() {
                     let end = paint_markup(
                         &mut output,
@@ -15101,6 +15217,67 @@ fn shell_lines(
         push(note, true);
     }
     lines
+}
+
+// Map real attachment tokens onto wrapped rows, including long UTF-8 filenames.
+fn image_label_ranges<'a>(
+    source: &str,
+    lines: impl Iterator<Item = &'a str>,
+    labels: impl Iterator<Item = &'a str>,
+) -> Vec<(usize, std::ops::Range<usize>)> {
+    let mut tokens: Vec<_> = labels
+        .filter_map(|label| {
+            if !label.starts_with('[') || !label.ends_with(']') {
+                return None;
+            }
+            let start = source.find(label)?;
+            Some(start..start + label.len())
+        })
+        .collect();
+    tokens.sort_by_key(|token| token.start);
+    // Filenames can contain another bracketed filename. Paint each byte once.
+    let mut previous_end = 0;
+    tokens.retain(|token| {
+        if token.start < previous_end {
+            return false;
+        }
+        previous_end = token.end;
+        true
+    });
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for (row, line) in lines.enumerate() {
+        let Some(skip) = source[offset..].find(line) else {
+            continue;
+        };
+        offset += skip;
+        for token in &tokens {
+            let start = token.start.max(offset);
+            let end = token.end.min(offset + line.len());
+            if start < end {
+                spans.push((row, start - offset..end - offset));
+            }
+        }
+        offset += line.len();
+    }
+    spans
+}
+
+#[test]
+fn image_labels_only_style_attached_photos_across_wraps() {
+    let lines = ["❯ [a.pdf] [写", "真 1.jpg] ok", "[typed.jpg]"];
+    let spans = image_label_ranges(
+        "❯ [a.pdf] [写真 1.jpg] ok [typed.jpg]",
+        lines.into_iter(),
+        ["[写真 1.jpg]"].into_iter(),
+    );
+    assert_eq!(
+        spans
+            .into_iter()
+            .map(|(row, range)| &lines[row][range])
+            .collect::<String>(),
+        "[写真 1.jpg]"
+    );
 }
 
 fn wrap_notice(text: &str, width: usize) -> Vec<String> {

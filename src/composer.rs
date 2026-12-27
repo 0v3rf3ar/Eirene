@@ -8,7 +8,7 @@ pub struct Draft {
 }
 
 impl Draft {
-    pub fn with_attachment(caption: &str, file: Value) -> Self {
+    pub fn with_attachments(caption: &str, files: Vec<Value>) -> Self {
         let mut input = Composer::default();
         if !caption.trim().is_empty() {
             input.insert(caption.chars());
@@ -16,7 +16,9 @@ impl Draft {
                 input.insert([' ']);
             }
         }
-        input.attach(file);
+        for file in files {
+            input.attach(file);
+        }
         input.take_draft()
     }
 }
@@ -94,6 +96,18 @@ impl Composer {
             .iter()
             .filter(|(label, token)| matches!(token, Token::File(_)) && text.contains(label))
             .count()
+    }
+
+    pub fn image_labels(&self) -> impl Iterator<Item = &str> {
+        self.tokens.iter().filter_map(|(label, token)| {
+            let Token::File(file) = token else {
+                return None;
+            };
+            file["mime_type"]
+                .as_str()?
+                .starts_with("image/")
+                .then_some(label.as_str())
+        })
     }
 
     pub fn image_ids(&self) -> Vec<String> {
@@ -740,7 +754,7 @@ mod tests {
         ] {
             let file =
                 serde_json::json!({"id":"abc", "name":"filename.jpg", "mime_type":"image/jpeg"});
-            let draft = super::Draft::with_attachment(caption, file);
+            let draft = super::Draft::with_attachments(caption, vec![file]);
             assert_eq!(draft.text, expected);
             assert_eq!(draft.files.len(), 1);
             assert_eq!(draft.files[0]["id"], "abc");
