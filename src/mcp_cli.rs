@@ -430,12 +430,20 @@ fn next_value(args: &[String], index: &mut usize, name: &str) -> Cli<String> {
 }
 
 fn add(args: &[String]) -> Cli<u8> {
-    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+    if args
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "-h" || arg == "--help")
+    {
         print!("{ADD_HELP}");
         return Ok(0);
     }
     let mut scope_word = None;
     let mut transport_word = None;
+    let mut reads = Vec::new();
+    let mut writes = Vec::new();
+    let mut cwd = None;
+    let mut network = false;
     let mut env = Vec::new();
     let mut headers = Vec::new();
     let mut client_id = None;
@@ -453,39 +461,44 @@ fn add(args: &[String]) -> Cli<u8> {
             after_separator = true;
             continue;
         }
-        if let Some((flag, inline)) = arg.split_once('=')
-            && flag.starts_with("--")
-        {
-            match flag {
-                "--scope" => scope_word = Some(inline.to_owned()),
-                "--transport" => transport_word = Some(inline.to_owned()),
-                "--client-id" => client_id = Some(inline.to_owned()),
-                _ => return Err(format!("error: unknown option '{flag}'")),
-            }
-            continue;
-        }
         if arg.len() > 1 && arg.starts_with('-') {
-            match arg.as_str() {
-                "-s" | "--scope" => {
-                    scope_word = Some(next_value(args, &mut index, "--scope")?);
-                }
-                "-t" | "--transport" => {
-                    transport_word = Some(next_value(args, &mut index, "--transport")?);
-                }
-                "--client-id" => {
-                    client_id = Some(next_value(args, &mut index, "--client-id")?);
-                }
-                "-e" | "--env" => {
-                    // Variadic, like Claude's: the pairs run until the next
-                    // option, so a server name after --env is read as a pair.
-                    while index < args.len() && !args[index].starts_with('-') {
-                        env.push(args[index].clone());
-                        index += 1;
+            let (flag, inline) = arg
+                .split_once('=')
+                .map_or((arg.as_str(), None), |(k, v)| (k, Some(v)));
+            let mut value = || {
+                let v = match inline {
+                    Some(v) => v.to_owned(),
+                    None if args.get(index).is_some_and(|v| !v.starts_with('-')) => {
+                        next_value(args, &mut index, flag)?
                     }
+                    None => return Err(format!("error: option '{flag}' argument is missing")),
+                };
+                if v.trim().is_empty() {
+                    return Err(format!("error: empty value for '{flag}'"));
                 }
-                "-H" | "--header" => {
-                    while index < args.len() && !args[index].starts_with('-') {
-                        headers.push(args[index].clone());
+                Ok(v)
+            };
+            match flag {
+                "-s" | "--scope" => scope_word = Some(value()?),
+                "-t" | "--transport" => transport_word = Some(value()?),
+                "--client-id" => client_id = Some(value()?),
+                "--cwd" => cwd = Some(value()?),
+                "--read-path" => reads.push(value()?),
+                "--write-path" => writes.push(value()?),
+                "--network" if inline.is_none() => network = true,
+                "-e" | "--env" | "-H" | "--header" => {
+                    let (items, delimiter) = if matches!(flag, "-e" | "--env") {
+                        (&mut env, '=')
+                    } else {
+                        (&mut headers, ':')
+                    };
+                    items.push(value()?);
+                    while inline.is_none()
+                        && args.get(index).is_some_and(|v| {
+                            !v.starts_with('-') && v.contains(delimiter) && !looks_like_url(v)
+                        })
+                    {
+                        items.push(args[index].clone());
                         index += 1;
                     }
                 }
@@ -530,6 +543,17 @@ fn add(args: &[String]) -> Cli<u8> {
     let command_line = format!("{} {}", command[0], command[1..].join(" "));
     let definition = match transport {
         "http" | "sse" => {
+            if network
+                || cwd.is_some()
+                || !reads.is_empty()
+                || !writes.is_empty()
+                || !env.is_empty()
+            {
+                return Err("Environment, cwd, network and path options require stdio".into());
+            }
+            if positional.len() > 2 {
+                return Err("Unexpected arguments after MCP URL".into());
+            }
             let mut definition = json!({"type": transport, "url": target});
             if !headers.is_empty() {
                 let mut map = serde_json::Map::new();
@@ -559,19 +583,40 @@ fn add(args: &[String]) -> Cli<u8> {
                 let (key, value) = pair.split_once('=').ok_or_else(|| {
                     format!("Invalid environment variable: \"{pair}\". Expected KEY=value")
                 })?;
-                if key.is_empty() {
+                if key.is_empty()
+                    || key.starts_with("EIRENE_HELPER_")
+                    || !key.bytes().enumerate().all(|(i, b)| {
+                        b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit())
+                    })
+                {
                     return Err(format!(
                         "Invalid environment variable: \"{pair}\". Expected KEY=value"
                     ));
                 }
                 map.insert(key.to_owned(), json!(value));
             }
-            json!({
+            if !headers.is_empty() || client_id.is_some() {
+                return Err("Headers and client ID require HTTP or SSE".into());
+            }
+            let mut definition = json!({
                 "type": "stdio",
                 "command": command[0],
                 "args": &command[1..],
                 "env": Value::Object(map),
-            })
+            });
+            if network {
+                definition["network"] = json!(true);
+            }
+            if let Some(path) = cwd {
+                definition["cwd"] = json!(path);
+            }
+            if !reads.is_empty() {
+                definition["read_paths"] = json!(reads);
+            }
+            if !writes.is_empty() {
+                definition["write_paths"] = json!(writes);
+            }
+            definition
         }
     };
     let workspace = workspace();
@@ -807,6 +852,20 @@ fn get(args: &[String]) -> Cli<u8> {
         } else {
             println!("  Args: {args}");
         }
+        if let Some(dir) = definition["cwd"].as_str() {
+            println!("  Working directory: {dir}");
+        }
+        println!("  Network: {}", definition["network"] == true);
+        for (field, label) in [("read_paths", "Read path"), ("write_paths", "Write path")] {
+            for path in definition[field]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                println!("  {label}: {path}");
+            }
+        }
         println!("  Environment:");
         for (key, value) in definition["env"].as_object().into_iter().flatten() {
             println!("    {key}={}", value.as_str().unwrap_or_default());
@@ -1031,6 +1090,11 @@ Examples:
 
 Options:
   --client-id <clientId>       OAuth client ID for HTTP/SSE servers
+  --cwd <path>                 Working directory inside the workspace (stdio)
+  --network                    Allow network access (stdio)
+  --read-path <path>           Grant read access (repeatable, stdio)
+  --write-path <path>          Grant write access (repeatable, stdio)
+                               Relative grants resolve from each workspace.
   -e, --env <env...>           Set environment variables (e.g. -e KEY=value)
   -H, --header <header...>     Set headers for HTTP/SSE servers, repeat for more
                                (e.g. -H \"X-Api-Key: abc123\")

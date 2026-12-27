@@ -75,7 +75,8 @@ fn candidates(words: &[&str]) -> Vec<String> {
         "--scope" | "-s" => return list("local project user"),
         "--transport" | "-t" => return list("stdio http sse streamable-http"),
         "--prompt" | "-p" | "--timeout" | "--max-tokens" | "--max-steps" | "--choice"
-        | "--command-input" | "--env" | "-e" | "--header" | "-H" | "--client-id" => return vec![],
+        | "--command-input" | "--env" | "-e" | "--header" | "-H" | "--client-id" | "--cwd"
+        | "--read-path" | "--write-path" => return vec![],
         _ => {}
     }
     match words {
@@ -111,7 +112,9 @@ fn candidates(words: &[&str]) -> Vec<String> {
             }
             names
         }
-        ["mcp", "add", ..] => list("--scope -s --transport -t --env -e --header -H --client-id --"),
+        ["mcp", "add", ..] => list(
+            "--scope -s --transport -t --env -e --header -H --client-id --cwd --network --read-path --write-path --",
+        ),
         ["mcp", "add-json", ..] => list("--scope -s --client-secret"),
         ["mcp", "remove", ..] => list("--scope -s"),
         ["mcp", "login", ..] => list("--no-browser"),

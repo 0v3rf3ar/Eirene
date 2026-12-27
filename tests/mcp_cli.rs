@@ -1,0 +1,222 @@
+use serde_json::{Value, json};
+use std::{fs, path::PathBuf, process::Command};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(root.join("work/sub")).unwrap();
+        Self(root)
+    }
+    fn run(&self, args: &[&str], ok: bool) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_eirene"))
+            .current_dir(self.0.join("work"))
+            .env("EIRENE_HOME", self.0.join("data"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), ok, "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn add_preserves_options_and_server_arguments() {
+    let f = Fixture::new();
+    f.run(
+        &[
+            "mcp",
+            "add",
+            "--scope=project",
+            "--env",
+            "A=1",
+            "B=x=y",
+            "demo",
+            "--env=C=",
+            "--network",
+            "--cwd=sub",
+            "--read-path",
+            "one two",
+            "--read-path=three",
+            "--write-path",
+            "out",
+            "--",
+            "server",
+            "--help",
+            "--network",
+        ],
+        true,
+    );
+    f.run(
+        &[
+            "mcp",
+            "add",
+            "-s",
+            "project",
+            "-t",
+            "http",
+            "-H",
+            "X-Key: abc",
+            "remote",
+            "https://example.org/mcp",
+            "--header=X-Other: yes",
+        ],
+        true,
+    );
+    let data: Value =
+        serde_json::from_slice(&fs::read(f.0.join("work/.mcp.json")).unwrap()).unwrap();
+    assert_eq!(
+        data["mcpServers"]["demo"],
+        json!({"type":"stdio","command":"server","args":["--help","--network"],"env":{"A":"1","B":"x=y","C":""},"network":true,"cwd":"sub","read_paths":["one two","three"],"write_paths":["out"]})
+    );
+    assert_eq!(
+        data["mcpServers"]["remote"]["headers"],
+        json!({"X-Key":"abc","X-Other":"yes"})
+    );
+}
+#[test]
+fn add_rejects_missing_or_incompatible_options() {
+    let f = Fixture::new();
+    for options in [
+        vec!["--read-path", "--"],
+        vec!["--env", "bad-name=x"],
+        vec!["--header", "X: y"],
+        vec!["-t", "http", "--network"],
+        vec!["--cwd="],
+    ] {
+        let mut args = vec!["mcp", "add", "-s", "project", "demo", "server"];
+        args.extend(options);
+        f.run(&args, false);
+    }
+    assert!(!f.0.join("work/.mcp.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn stdio_grants_keep_symlinks_outside_workspace() {
+    let f = Fixture::new();
+    #[cfg(target_os = "linux")]
+    if !Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "--", "/bin/true"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let root = f.0.canonicalize().unwrap();
+    let link = root.join("current runtime");
+    let runtime = root.join("runtime 1.0");
+    let out = root.join("out");
+    let writable = root.join("writable");
+    fs::create_dir(&runtime).unwrap();
+    fs::create_dir(&out).unwrap();
+    std::os::unix::fs::symlink(&runtime, &link).unwrap();
+    std::os::unix::fs::symlink(&out, &writable).unwrap();
+    fs::write(
+        runtime.join("server.sh"),
+        r#"
+set -eu
+test "${PWD##*/}" = sub
+test "$CHECK" = ok
+test -n "$(readlink "$1")"
+if cat "$2"; then exit 1; fi
+if touch "$1/denied"; then exit 1; fi
+printf ok > "$3/proof"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
+read -r initialized
+read -r tools
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("private"), "hidden").unwrap();
+    f.run(
+        &[
+            "mcp",
+            "add",
+            "-s",
+            "user",
+            "--env",
+            "CHECK=ok",
+            "--network",
+            "demo",
+            "--cwd",
+            "sub",
+            "--read-path",
+            link.to_str().unwrap(),
+            "--write-path",
+            writable.to_str().unwrap(),
+            "--",
+            "/bin/sh",
+            link.join("server.sh").to_str().unwrap(),
+            link.to_str().unwrap(),
+            root.join("private").to_str().unwrap(),
+            writable.to_str().unwrap(),
+        ],
+        true,
+    );
+    for workspace in ["work", "Desktop with spaces"] {
+        if workspace != "work" {
+            fs::rename(root.join("work"), root.join(workspace)).unwrap();
+        }
+        let result = Command::new(env!("CARGO_BIN_EXE_eirene"))
+            .current_dir(root.join(workspace))
+            .env("EIRENE_HOME", f.0.join("data"))
+            .args(["mcp", "get", "demo"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&result.stdout).contains("✔ Connected"),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(out.join("proof")).unwrap(), b"ok");
+        fs::remove_file(out.join("proof")).unwrap();
+        assert!(!runtime.join("denied").exists());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_server_uses_custom_path_for_command_and_shebang() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let tools = f.0.canonicalize().unwrap().join("custom tools");
+    fs::create_dir(&tools).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", tools.join("demo-interpreter")).unwrap();
+    let script = tools.join("demo-server");
+    fs::write(
+        &script,
+        r#"#!/usr/bin/env demo-interpreter
+set -eu
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
+read -r initialized
+read -r tools
+echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    f.run(
+        &[
+            "mcp",
+            "add",
+            "demo",
+            "--read-path",
+            tools.to_str().unwrap(),
+            "--env",
+            &format!("PATH={}:/usr/bin:/bin", tools.display()),
+            "--",
+            "demo-server",
+        ],
+        true,
+    );
+    let output = f.run(&["mcp", "get", "demo"], true);
+    assert!(output.contains("✔ Connected"), "{output}");
+}
