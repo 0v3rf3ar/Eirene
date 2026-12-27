@@ -76,6 +76,26 @@ pub(super) fn profile(
             rule(&mut policy, "allow file-read-data", Path::new(root))?;
         }
         rule(&mut policy, "allow file-read-data", workspace)?;
+        // Seatbelt sees the resolved file for opens, but runtimes also
+        // inspect the links themselves with readlink. Allow only the link
+        // entries, never a subtree under a mutable alias.
+        let mut links = std::collections::BTreeSet::new();
+        for (alias, target) in grants.aliases {
+            if alias.canonicalize()? != *target {
+                return Err(io::Error::other("MCP path changed during sandbox setup"));
+            }
+            for part in alias.ancestors().filter(|part| part.is_symlink()) {
+                if let (Some(parent), Some(name)) = (part.parent(), part.file_name()) {
+                    links.insert(parent.canonicalize()?.join(name));
+                }
+            }
+        }
+        for link in links {
+            policy.push_str(&format!(
+                "(allow file-read-data (literal \"{}\"))\n",
+                seatbelt_escape(&link)?
+            ));
+        }
         for (path, write) in grants
             .reads
             .iter()
@@ -116,6 +136,45 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn granted_aliases_have_exact_read_rules() -> io::Result<()> {
+        let root = env::temp_dir()
+            .canonicalize()?
+            .join(uuid::Uuid::new_v4().to_string());
+        let target = root.join("runtime/bin");
+        let alias = root.join("current \"version\"");
+        fs::create_dir_all(&target)?;
+        symlink("runtime", &alias)?;
+        let build = || {
+            profile(
+                &root.join("work"),
+                &root.join("data"),
+                None,
+                false,
+                false,
+                Some(Grants {
+                    reads: std::slice::from_ref(&target),
+                    writes: &[],
+                    aliases: &[(alias.join("bin"), target.clone())],
+                }),
+            )
+        };
+        let policy = build()?;
+        let name = seatbelt_escape(&alias)?;
+        assert!(policy.contains(&format!("(allow file-read-data (literal \"{name}\"))")));
+        assert!(!policy.contains(&format!("(subpath \"{name}\")")));
+        assert!(policy.contains(&format!(
+            "(allow file-read-data (subpath \"{}\"))",
+            seatbelt_escape(&target)?
+        )));
+        assert!(!policy.contains("(allow file-write*"));
+        fs::remove_file(&alias)?;
+        fs::create_dir_all(root.join("other/bin"))?;
+        symlink("other", &alias)?;
+        assert!(build().is_err());
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
     fn boundaries() -> io::Result<()> {
         let root = env::temp_dir()
             .canonicalize()?
@@ -148,6 +207,7 @@ mod tests {
                 false,
                 false,
                 Some(Grants {
+                    aliases: &[],
                     reads: &[],
                     writes: paths,
                 }),

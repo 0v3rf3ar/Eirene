@@ -396,6 +396,43 @@ pub(crate) fn stdio_argv(definition: &Value) -> io::Result<Vec<&str>> {
     Ok(argv)
 }
 
+// GUI launches often have a minimal PATH. Keep the helper's search path
+// deterministic, including both Homebrew prefixes for env-based shebangs.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+const MAC_MCP_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn mac_mcp_command(name: &str, path: Option<&str>, working: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if path.is_none()
+        && let Some(found) = scheduler::find(name)
+    {
+        return std::path::absolute(found).ok();
+    }
+    std::env::split_paths(path.unwrap_or(MAC_MCP_PATH))
+        .map(|dir| working.join(dir).join(name))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn mac_mcp_lookup_respects_server_path() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(dir.join("tools bin"))?;
+    std::os::unix::fs::symlink("/bin/sh", dir.join("tools bin/sh"))?;
+    assert_eq!(
+        mac_mcp_command("sh", Some("missing:tools bin:/bin"), &dir),
+        Some(dir.join("tools bin/sh"))
+    );
+    assert_eq!(mac_mcp_command("sh", Some("missing"), &dir), None);
+    assert!(mac_mcp_command("sh", None, &dir).is_some());
+    std::fs::remove_dir_all(dir)
+}
+
 impl StdioServer {
     fn open(definition: &Value, cwd: &Path, task: &Task) -> io::Result<Self> {
         use std::io::Read;
@@ -420,13 +457,21 @@ impl StdioServer {
             command.envs(env);
             command
         } else {
-            let mut reads = configured_paths(definition, "read_paths", cwd)?;
-            let writes = configured_paths(definition, "write_paths", cwd)?;
+            let mut aliases = Vec::new();
+            let mut reads = configured_paths(definition, "read_paths", cwd, &mut aliases)?;
+            let writes = configured_paths(definition, "write_paths", cwd, &mut aliases)?;
             let executable_path = Path::new(argv[0]);
             let found = if executable_path.components().count() > 1 {
                 Some(working.join(crate::sessions::expand_home(executable_path.to_owned())?))
             } else {
-                scheduler::find(argv[0])
+                #[cfg(target_os = "macos")]
+                {
+                    mac_mcp_command(argv[0], definition["env"]["PATH"].as_str(), &working)
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    scheduler::find(argv[0])
+                }
             }
             .ok_or_else(|| error("MCP executable is not on PATH"))?;
             let target = found.canonicalize()?;
@@ -442,7 +487,11 @@ impl StdioServer {
                         .chain(&writes)
                         .any(|grant| path.starts_with(grant))
             };
-            let preserve_launcher = visible(&found);
+            #[cfg(target_os = "macos")]
+            if found != target {
+                aliases.push((found.clone(), target.clone()));
+            }
+            let preserve_launcher = cfg!(target_os = "macos") || visible(&found);
             if !visible(&target) {
                 reads.push(target.clone());
             }
@@ -460,6 +509,24 @@ impl StdioServer {
             {
                 env.push(("HOME", path));
             }
+            #[cfg(target_os = "macos")]
+            if !env.iter().any(|(name, _)| *name == "PATH") {
+                env.push(("PATH", MAC_MCP_PATH));
+            }
+            #[cfg(unix)]
+            let mut command = crate::sandbox::helper_with_grants(
+                cwd,
+                &working,
+                false,
+                crate::sandbox::Grants {
+                    reads: &reads,
+                    writes: &writes,
+                    aliases: &aliases,
+                },
+                &env,
+                definition["network"] == true,
+            )?;
+            #[cfg(windows)]
             let mut command = native_tools::isolated_at(
                 cwd,
                 &working,
@@ -941,7 +1008,12 @@ mod tests {
     }
 }
 
-fn configured_paths(definition: &Value, field: &str, cwd: &Path) -> io::Result<Vec<PathBuf>> {
+fn configured_paths(
+    definition: &Value,
+    field: &str,
+    cwd: &Path,
+    aliases: &mut Vec<(PathBuf, PathBuf)>,
+) -> io::Result<Vec<PathBuf>> {
     definition[field]
         .as_array()
         .into_iter()
@@ -953,7 +1025,18 @@ fn configured_paths(definition: &Value, field: &str, cwd: &Path) -> io::Result<V
                     .ok_or_else(|| error("invalid MCP path grant"))?
                     .into(),
             )?;
-            let path = cwd.join(path).canonicalize()?;
+            let requested = cwd.join(path);
+            let path = requested.canonicalize()?;
+            // Preserve the requested spelling even when an intermediate
+            // directory is a link. Never pass traversal components to bwrap.
+            if cfg!(unix)
+                && requested != path
+                && !requested
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)
+            {
+                aliases.push((requested, path.clone()));
+            }
             if path.parent().is_none() {
                 return Err(error(
                     "an MCP path grant must be more specific than the filesystem root",

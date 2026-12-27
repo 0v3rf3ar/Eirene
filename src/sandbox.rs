@@ -212,9 +212,10 @@ fn sandbox_available() -> bool {
 }
 
 #[cfg(unix)]
-struct Grants<'a> {
-    reads: &'a [PathBuf],
-    writes: &'a [PathBuf],
+pub(crate) struct Grants<'a> {
+    pub(crate) aliases: &'a [(PathBuf, PathBuf)],
+    pub(crate) reads: &'a [PathBuf],
+    pub(crate) writes: &'a [PathBuf],
 }
 
 /// Shared workspace and data-directory validation for every unix sandbox.
@@ -253,6 +254,7 @@ fn apply_worktree_grants<'a>(
     // data, including adjacent checkouts, remains outside that profile.
     if !writable && grants.is_none() && managed_worktree(workspace, data) {
         Some(Grants {
+            aliases: &[],
             reads: &[],
             writes: &[],
         })
@@ -572,6 +574,34 @@ fn sandbox_command(
             push_path(&mut args, path);
             push_path(&mut args, path);
         }
+        // A launcher may refer to a granted resource by its symlink name.
+        // Recreate that name only in the private filesystem, never inside
+        // a host bind. Point at the canonical mount so masks still apply.
+        let mut links = std::collections::BTreeMap::new();
+        for (alias, target) in grants.aliases {
+            if alias.starts_with(&workspace)
+                || SYSTEM_ROOTS.iter().any(|root| alias.starts_with(root))
+                || ["/dev", "/proc"].iter().any(|root| alias.starts_with(root))
+                || grants
+                    .reads
+                    .iter()
+                    .chain(grants.writes)
+                    .any(|root| alias.starts_with(root))
+            {
+                continue;
+            }
+            links.insert(alias, target);
+        }
+        let mut created = Vec::<&PathBuf>::new();
+        for (alias, target) in links {
+            if created.iter().any(|parent| alias.starts_with(parent)) {
+                continue;
+            }
+            push(&mut args, "--symlink");
+            push_path(&mut args, target);
+            push_path(&mut args, alias);
+            created.push(alias);
+        }
     }
     for target in &rest {
         push(&mut args, "--ro-bind");
@@ -724,7 +754,30 @@ pub fn helper(
     variables: &[(&str, &str)],
     network: bool,
 ) -> io::Result<Command> {
-    let mut cmd = sandbox_command(workspace, writable, network, Some(Grants { reads, writes }))?;
+    helper_with_grants(
+        workspace,
+        working,
+        writable,
+        Grants {
+            reads,
+            writes,
+            aliases: &[],
+        },
+        variables,
+        network,
+    )
+}
+
+#[cfg(unix)]
+pub(crate) fn helper_with_grants(
+    workspace: &Path,
+    working: &Path,
+    writable: bool,
+    grants: Grants<'_>,
+    variables: &[(&str, &str)],
+    network: bool,
+) -> io::Result<Command> {
+    let mut cmd = sandbox_command(workspace, writable, network, Some(grants))?;
     // Restore helper environment variables after the sandbox has started.
     cmd.args([
         "/bin/sh",

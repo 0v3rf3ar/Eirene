@@ -13,7 +13,8 @@ jobs:
           test "$(uname -m)" = arm64
           echo "OPENSSL_DIR=$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
           echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
-      - run: cargo test --locked --bin eirene sandbox::seatbelt::tests
+      - run: cargo test --locked --bin eirene -- sandbox::seatbelt::tests mac_mcp_lookup
+      - run: cargo test --locked --test mcp_cli --test completions
       - name: Show sandbox denials and loader failures
         if: failure()
         run: |
