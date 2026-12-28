@@ -35,7 +35,9 @@ fn bash_completes_commands_flags_and_local_values() {
         touch sessions/9581c355-a44e-4d5a-bf81-48c05c530e23.jsonl
         echo '{"connection":{"providers":{"test":{"model":"demo-model"}}}}' >config.json
         echo '{"mcpServers":{"alpha":{},"bad;command":{}}}' >.mcp.json
-        source <(eirene completions bash)
+        # macOS Bash 3.2 can read an empty script when sourcing /dev/fd.
+        eirene completions bash > eirene.bash
+        source ./eirene.bash
         check() {
             local expected=$1
             shift
