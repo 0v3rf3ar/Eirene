@@ -51,12 +51,16 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Voice dictation embeds the English Whisper Base weights (OpenAI, MIT,
-see assets/voice/LICENSE), quantized to Q5_1 by whisper.cpp and compressed
-with zstd. Source: https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-base.en-q5_1.bin
-Original SHA-256: 4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f
-The binary links whisper.cpp 1.9.5 (MIT, see assets/voice/whisper.cpp.LICENSE)
-and miniaudio 0.11.23 by David Reid (public domain).
+Voice dictation uses TinyASR (Apache-2.0, see vendor/tinyasr/LICENSE).
+Source: https://github.com/dkaraush/tinyasr at ded454fb883c967cbb970a866170ada4b7f85fc9
+The vendored Rust crate is configured for rlib output only and uses a
+fixed worker wait policy without CPU topology or clock probes.
+English recognition uses TelegramMessenger's en-es-it-pt INT4 weights
+from https://huggingface.co/TelegramMessenger/TinyASR (Apache-2.0).
+Silero VAD (MIT, see assets/voice/silero.LICENSE) detects speech.
+Microphone capture uses miniaudio 0.11.23 by David Reid (public domain).
+The speech test uses the JFK recording from whisper.cpp 1.9.5
+(see assets/voice/whisper.cpp.LICENSE).
 
 Mermaid rendering includes beautiful-mermaid 0.1.3 by Luki Labs, Dagre and
 Graphlib under the MIT license. The licenses are in vendor/beautiful-mermaid

@@ -1,6 +1,6 @@
 [package]
 name = "eirene"
-version = "0.5.0"
+version = "0.5.1"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -12,6 +12,7 @@ path = "src/main.rs"
 external-copilot = ["dep:tar"]
 
 [dependencies]
+tinyasr = { path = "vendor/tinyasr" }
 tar = { version = "0.4", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -49,6 +50,7 @@ openssl = { version = "0.10.82", features = ["vendored"] }
 windows-sys = { version = "0.61", features = ["Win32_Security_Isolation", "Win32_Security_Authorization", "Win32_Security_Credentials", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Pipes", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
+cc = "1"
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
 ring = "0.17"
@@ -58,3 +60,10 @@ zstd = { version = "0.13", default-features = false }
 opt-level = "s"
 lto = "thin"
 strip = "symbols"
+
+# Keep speech inference fast even when the main binary is optimized for size.
+[profile.release.package.tinyasr]
+opt-level = 3
+
+[profile.dev.package.tinyasr]
+opt-level = 3

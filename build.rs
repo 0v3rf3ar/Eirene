@@ -244,115 +244,50 @@ fn build_voice() -> io::Result<()> {
     use std::fs;
     println!("cargo:rerun-if-changed=native/voice");
     println!("cargo:rerun-if-env-changed=EIRENE_VOICE_SOURCES");
-    println!("cargo:rerun-if-env-changed=VULKAN_SDK");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let sources = env::var_os("EIRENE_VOICE_SOURCES")
         .map(PathBuf::from)
         .unwrap_or_else(|| out.clone());
-    for (name, url, hash) in [
-        (
-            "whisper-1.9.5.tar.gz",
-            "https://codeload.github.com/ggml-org/whisper.cpp/tar.gz/refs/tags/v1.9.5",
-            "ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720",
-        ),
-        (
-            "miniaudio-0.11.23.h",
-            "https://raw.githubusercontent.com/mackron/miniaudio/0.11.23/miniaudio.h",
-            "7e4f3f13c8fe66df2080ac3dd12a89193e3c2463cb7f067c798abd7331cd8ee6",
-        ),
-    ] {
-        let path = sources.join(name);
-        if !path.exists() {
-            let tmp = out.join("voice.part");
-            assert!(
-                Command::new("curl")
-                    .args(["-fsSL", "--retry", "3", "-o"])
-                    .arg(&tmp)
-                    .arg(url)
-                    .status()?
-                    .success(),
-                "failed to download {name}"
-            );
-            fs::rename(tmp, &path)?;
-        }
-        let bytes = fs::read(&path)?;
-        let actual: String = digest(&SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(actual, hash, "invalid {name}");
-        if name.ends_with(".gz") {
-            tar::Archive::new(flate2::read::GzDecoder::new(bytes.as_slice())).unpack(&out)?;
-        } else {
-            // Miniaudio 0.11.23's ARM macro returns a value from a void
-            // function (MSVC C2562). Use the full-barrier exchange instead.
-            let header = String::from_utf8(bytes).expect("verified miniaudio header is UTF-8");
-            let header = header.replace(
-                "MA_ATOMIC_MSVC_ARM_INTRINSIC(dst, 0, order, _InterlockedExchange, ma_atomic_flag, long);",
-                "(void)order; (void)_InterlockedExchange((volatile long*)dst, (long)0);",
-            );
-            fs::write(out.join("miniaudio.h"), header)?;
-        }
-    }
-    let build = out.join("voice-build");
-    let mut cmake = Command::new("cmake");
-    cmake
-        .args(["-S", "native/voice", "-B"])
-        .arg(&build)
-        .arg("-DCMAKE_BUILD_TYPE=Release")
-        .arg(format!("-DSOURCE_DIR={}", out.display()));
-    cmake.arg(
-        if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("musl") {
-            "-DEIRENE_MUSL=ON"
-        } else {
-            "-DEIRENE_MUSL=OFF"
-        },
+    let (name, url, hash) = (
+        "miniaudio-0.11.23.h",
+        "https://raw.githubusercontent.com/mackron/miniaudio/0.11.23/miniaudio.h",
+        "7e4f3f13c8fe66df2080ac3dd12a89193e3c2463cb7f067c798abd7331cd8ee6",
     );
-    if env::var("TARGET").unwrap() == "aarch64-pc-windows-msvc" {
-        cmake.args(["-A", "ARM64"]);
+    let path = sources.join(name);
+    if !path.exists() {
+        let tmp = out.join("voice.part");
+        assert!(
+            Command::new("curl")
+                .args(["-fsSL", "--retry", "3", "-o"])
+                .arg(&tmp)
+                .arg(url)
+                .status()?
+                .success(),
+            "failed to download {name}"
+        );
+        fs::rename(tmp, &path)?;
     }
-    assert!(cmake.status()?.success(), "voice configuration failed");
-    assert!(
-        Command::new("cmake")
-            .arg("--build")
-            .arg(&build)
-            .args([
-                "--config",
-                "Release",
-                "--target",
-                "eirene_voice",
-                "--parallel",
-                "4"
-            ])
-            .status()?
-            .success(),
-        "voice compilation failed"
+    let bytes = fs::read(&path)?;
+    let actual: String = digest(&SHA256, &bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(actual, hash, "invalid {name}");
+    // Miniaudio 0.11.23's ARM macro returns a value from a void
+    // function (MSVC C2562). Use the full-barrier exchange instead.
+    let header = String::from_utf8(bytes).expect("verified miniaudio header is UTF-8");
+    let header = header.replace(
+        "MA_ATOMIC_MSVC_ARM_INTRINSIC(dst, 0, order, _InterlockedExchange, ma_atomic_flag, long);",
+        "(void)order; (void)_InterlockedExchange((volatile long*)dst, (long)0);",
     );
-    println!(
-        "cargo:rustc-link-search=native={}",
-        build.join("lib").display()
-    );
-    let backend = fs::read_to_string(build.join("backend"))?;
-    for lib in ["eirene_voice", "whisper", "ggml"] {
-        println!("cargo:rustc-link-lib=static={lib}");
-    }
-    if backend != "cpu" {
-        println!("cargo:rustc-link-lib=static=ggml-{backend}");
-    }
-    if backend == "metal" {
-        for framework in ["Foundation", "Metal", "MetalKit"] {
-            println!("cargo:rustc-link-lib=framework={framework}");
-        }
-        println!("cargo:rustc-link-lib=objc");
-    }
-    for lib in ["ggml-cpu", "ggml-base"] {
-        println!("cargo:rustc-link-lib=static={lib}");
-    }
-    match env::var("CARGO_CFG_TARGET_OS").unwrap().as_str() {
-        "macos" => println!("cargo:rustc-link-lib=c++"),
-        "linux" => println!("cargo:rustc-link-lib=stdc++"),
-        _ => {}
-    }
+    fs::write(out.join("miniaudio.h"), header)?;
+    cc::Build::new()
+        .cpp(true)
+        .std("c++17")
+        .include(&out)
+        .file("native/voice/voice.cpp")
+        .warnings(false)
+        .compile("eirene_voice");
     Ok(())
 }

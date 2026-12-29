@@ -69,11 +69,11 @@ jobs:
           targets: ${{ matrix.target }}
 
       # Native Linux builds use shared OpenSSL 3 as required by Copilot.
-      - name: Install OpenSSL and Vulkan build dependencies
+      - name: Install OpenSSL build dependencies
         if: endsWith(matrix.target, '-gnu')
         run: |
           sudo apt-get update
-          sudo apt-get install -y libssl-dev libvulkan-dev glslc spirv-headers
+          sudo apt-get install -y libssl-dev
 
       - name: Link Homebrew OpenSSL statically
         if: runner.os == 'macOS'
@@ -104,9 +104,6 @@ jobs:
               "target/$TARGET/release/eirene" --version
             '
 
-      - name: Enable Vulkan voice acceleration on Windows x64
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        run: ./scripts/windows-vulkan.ps1
 
       - name: Build
         if: ${{ !endsWith(matrix.target, '-musl') }}
