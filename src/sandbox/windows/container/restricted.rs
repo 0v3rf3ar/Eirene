@@ -157,28 +157,16 @@ impl Drop for RegistryFixture {
 fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     let mut source = null_mut();
     let mut result = null_mut();
-    let mut code = [0u32; 18];
-    let mut length = size_of_val(&code) as u32;
-    // Check system resources explicitly shared with application packages.
-    // Do not add Everyone or Users to the restricting set.
-    unsafe {
-        check(CreateWellKnownSid(
-            WinBuiltinAnyPackageSid,
-            null_mut(),
-            code.as_mut_ptr().cast(),
-            &mut length,
-        ))?;
-    }
-    let scope = [profile.0, code.as_mut_ptr().cast()].map(|sid| SID_AND_ATTRIBUTES {
-        Sid: sid,
+    let scope = [SID_AND_ATTRIBUTES {
+        Sid: profile.0,
         Attributes: 0,
-    });
+    }];
     // SAFETY: both output handles are initialized only on success. The
     // profile owns the SID until CreateRestrictedToken has copied it.
     unsafe {
         check(OpenProcessToken(
             GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT,
             &mut source,
         ))?;
         let source = OwnedHandle::from_raw_handle(source);
@@ -199,6 +187,7 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
             0,
             "missing restricting SIDs"
         );
+        scoped_defaults(&result, profile)?;
         Ok(result)
     }
 }
@@ -393,4 +382,50 @@ fn restricted_process_child() -> io::Result<()> {
         fs::write("grandchild-proof", b"ok")?;
     }
     Ok(())
+}
+// New process and thread objects need to be accessible to the restricted
+// descendants that own them. Only extend this private token's default ACL.
+fn scoped_defaults(token: &OwnedHandle, scope: &Scope) -> io::Result<()> {
+    let mut bytes = 0;
+    unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            null_mut(),
+            0,
+            &mut bytes,
+        );
+        if bytes < size_of::<TOKEN_DEFAULT_DACL>() as u32 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buf = vec![0usize; (bytes as usize).div_ceil(size_of::<usize>())];
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            buf.as_mut_ptr().cast(),
+            bytes,
+            &mut bytes,
+        ))?;
+        let old = &*buf.as_ptr().cast::<TOKEN_DEFAULT_DACL>();
+        assert!(!old.DefaultDacl.is_null());
+        let mut entry = EXPLICIT_ACCESS_W::default();
+        entry.grfAccessPermissions = GENERIC_ALL;
+        entry.grfAccessMode = GRANT_ACCESS;
+        entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+        entry.Trustee.ptstrName = scope.0.cast();
+        let mut new = TOKEN_DEFAULT_DACL::default();
+        assert_eq!(
+            SetEntriesInAclW(1, &entry, old.DefaultDacl, &mut new.DefaultDacl),
+            ERROR_SUCCESS
+        );
+        assert!(!new.DefaultDacl.is_null());
+        let result = check(SetTokenInformation(
+            token.as_raw_handle(),
+            TokenDefaultDacl,
+            (&raw const new).cast(),
+            size_of_val(&new) as u32,
+        ));
+        LocalFree(new.DefaultDacl.cast());
+        result
+    }
 }
