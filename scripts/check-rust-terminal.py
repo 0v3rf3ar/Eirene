@@ -411,6 +411,7 @@ if last_message["role"] == "tool" and any(
 ):
     results = [row["content"] for row in request["messages"] if row["role"] == "tool"]
     assert len(results) == 2 and "fixture file contents" in results[0]
+    assert "Invalid artifact ID" in results[1]
     print(json.dumps({"message": {"content": "Answer ready. The file was read.\n\n"
         "[Fixture web link](https://fixture.invalid/docs)\n\n"
         "[Fixture file link](progress-fixture.txt:1)"}, "done": True}))
@@ -523,7 +524,7 @@ def press_escape(terminal):
     time.sleep(0.03)
 
 
-def wait_for(terminal, *markers):
+def wait_for(terminal, *markers, sequence=None):
     data = bytearray()
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
@@ -535,6 +536,8 @@ def wait_for(terminal, *markers):
                     break
                 raise
             visible = re.sub(rb"\x1b\[[0-9;]*m", b"", data)
+            if sequence is not None and not re.search(sequence, data, re.S):
+                continue
             if all(marker in data if b"\x1b" in marker else marker in visible for marker in markers):
                 return bytes(data)
     raise AssertionError(f"terminal did not print {markers!r}: {data[-1200:]!r}")
@@ -556,7 +559,8 @@ def check_progress(binary: Path, recall=False, shell_only=False, catalog=False, 
             "mcp_servers": {name: {"url": f"https://fixture.invalid/{name}"}
                             for name in ("progress-a", "progress-b")},
             "mcp_enabled": {"progress-a": True, "progress-b": True},
-            "interface": {"notifications": False, "theme": "dracula"},
+            "interface": {"artifacts": not (background or shell_only or catalog or recall),
+                          "notifications": False, "theme": "dracula"},
         }))
         curl = home / "curl"
         curl.write_text(f"#!{sys.executable}\n" + PROVIDER)
@@ -1306,6 +1310,8 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             ):
                 os.write(terminal, b"/connect\r")
                 menu = wait_for(terminal, b"connect to which provider?", b"ChatGPT", b"Z.ai (GLM)")
+                # A redraw can include earlier OpenAI (API) authentication errors.
+                menu = menu.rsplit(b"connect to which provider?", 1)[1]
                 assert b"GLM Coding Plan" not in menu and b"OpenAI (API)" not in menu
                 os.write(terminal, group + b"\r")
                 wait_for(terminal, *options)
@@ -2103,8 +2109,13 @@ print("HTTP_STATUS=200", end="")
                 frame = wait_for(terminal, b"Start a new project", b"Review existing code", b"chat about this")
                 assert b"(Recommended)" not in frame
                 os.write(terminal, b"\x1b[B\r")
-                question_frame = wait_for(terminal, b"The tests", b"The CLI", b"a=d,d=I")
+                question_frame = wait_for(
+                    terminal, b"The tests", b"The CLI",
+                    sequence=rb"a=t,f=100,.*?a=p,i=.*?a=d,d=I",
+                )
                 assert b"(Recommended)" not in question_frame
+                # A PTY read can also contain the start of the next repaint.
+                question_frame = question_frame[:question_frame.rindex(b"a=d,d=I") + len(b"a=d,d=I")]
                 upload = question_frame.rsplit(b"a=t,f=100,", 1)[0]
                 assert b"a=p,i=" in question_frame[len(upload):]
                 assert question_frame.rfind(b"a=p,i=") < question_frame.rfind(b"a=d,d=I")
