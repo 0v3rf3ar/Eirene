@@ -427,7 +427,7 @@ fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -
             null(),
             null(),
             0,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             &startup,
