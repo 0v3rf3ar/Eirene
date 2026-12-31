@@ -416,7 +416,8 @@ fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -
             size_of_val(&limits) as u32,
         ))?;
         let mut startup = STARTUPINFOW::default();
-        let mut desktop = private_desktop(scope)?;
+        let (attributes, _descriptor) = private_attributes(scope)?;
+        let mut desktop = private_desktop(&attributes)?;
         startup.lpDesktop = desktop.name.as_mut_ptr();
         startup.cb = size_of_val(&startup) as u32;
         let mut pi = PROCESS_INFORMATION::default();
@@ -424,8 +425,8 @@ fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -
             restricted.as_raw_handle(),
             app.as_ptr(),
             command.as_mut_ptr(),
-            null(),
-            null(),
+            &attributes,
+            &attributes,
             0,
             CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
@@ -597,7 +598,7 @@ fn sid_string(sid: PSID) -> io::Result<String> {
     }
 }
 
-fn private_desktop(scope: &Scope) -> io::Result<PrivateDesktop> {
+fn private_attributes(scope: &Scope) -> io::Result<(SECURITY_ATTRIBUTES, Scope)> {
     let session = identity(TokenLogonSid)?;
     // Create only new noninteractive objects. Never grant access to WinSta0.
     unsafe {
@@ -614,11 +615,17 @@ fn private_desktop(scope: &Scope) -> io::Result<PrivateDesktop> {
             &mut sa.lpSecurityDescriptor,
             null_mut(),
         ))?;
-        let _storage = Scope(sa.lpSecurityDescriptor);
+        let storage = Scope(sa.lpSecurityDescriptor);
+        Ok((sa, storage))
+    }
+}
+
+fn private_desktop(sa: &SECURITY_ATTRIBUTES) -> io::Result<PrivateDesktop> {
+    unsafe {
         let original = GetProcessWindowStation();
         assert!(!original.is_null());
         let name = format!("Eirene{}", uuid::Uuid::new_v4().simple());
-        let station = CreateWindowStationW(wide(&name).as_ptr(), 0, GENERIC_ALL, &sa);
+        let station = CreateWindowStationW(wide(&name).as_ptr(), 0, GENERIC_ALL, sa);
         if station.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -629,7 +636,7 @@ fn private_desktop(scope: &Scope) -> io::Result<PrivateDesktop> {
         };
         let desktop_name = wide("Sandbox");
         check(SetProcessWindowStation(station))?;
-        result.desktop = CreateDesktopW(desktop_name.as_ptr(), null(), null(), 0, GENERIC_ALL, &sa);
+        result.desktop = CreateDesktopW(desktop_name.as_ptr(), null(), null(), 0, GENERIC_ALL, sa);
         let err = io::Error::last_os_error();
         if SetProcessWindowStation(original) == 0 {
             std::process::abort();
