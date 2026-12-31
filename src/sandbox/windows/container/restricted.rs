@@ -408,7 +408,10 @@ fn run_fixture(
         root = std::env::var("SystemRoot").unwrap(),
         drive = std::env::var("SystemDrive").unwrap(),
     ));
-    // SAFETY: all arguments outlive creation, no handles are inherited, and
+    let output = dir.join(exe.file_name().unwrap()).with_extension("log");
+    let mut log = File::create_new(&output)?;
+    let input = File::open("NUL")?;
+    // SAFETY: only fixture stdio handles are inherited, and
     // the child's initial thread remains suspended until assignment succeeds.
     unsafe {
         let raw = CreateJobObjectW(null(), null());
@@ -424,11 +427,48 @@ fn run_fixture(
             (&raw const limits).cast(),
             size_of_val(&limits) as u32,
         ))?;
-        let mut startup = STARTUPINFOW::default();
+        let handles = [input.as_raw_handle(), log.as_raw_handle()];
+        for handle in handles {
+            check(SetHandleInformation(
+                handle,
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            ))?;
+        }
+        struct Attributes(Vec<usize>);
+        impl Drop for Attributes {
+            fn drop(&mut self) {
+                unsafe {
+                    DeleteProcThreadAttributeList(self.0.as_mut_ptr().cast());
+                }
+            }
+        }
+        let mut size = 0;
+        InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        assert!(size > 0);
+        let mut storage = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let list = storage.as_mut_ptr().cast();
+        check(InitializeProcThreadAttributeList(list, 1, 0, &mut size))?;
+        let _list = Attributes(storage);
+        check(UpdateProcThreadAttribute(
+            list,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast(),
+            size_of_val(&handles),
+            null_mut(),
+            null_mut(),
+        ))?;
+        let mut startup = STARTUPINFOEXW::default();
         let (attributes, _descriptor) = private_attributes(scope)?;
         let mut desktop = private_desktop(&attributes)?;
-        startup.lpDesktop = desktop.name.as_mut_ptr();
-        startup.cb = size_of_val(&startup) as u32;
+        startup.lpAttributeList = list;
+        startup.StartupInfo.lpDesktop = desktop.name.as_mut_ptr();
+        startup.StartupInfo.cb = size_of_val(&startup) as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = handles[0];
+        startup.StartupInfo.hStdOutput = handles[1];
+        startup.StartupInfo.hStdError = handles[1];
         let mut pi = PROCESS_INFORMATION::default();
         check(CreateProcessAsUserW(
             restricted.as_raw_handle(),
@@ -436,11 +476,14 @@ fn run_fixture(
             command.as_mut_ptr(),
             &attributes,
             &attributes,
-            0,
-            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            1,
+            EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_SUSPENDED
+                | CREATE_NO_WINDOW
+                | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
-            &startup,
+            &startup.StartupInfo,
             &mut pi,
         ))?;
         let process = OwnedHandle::from_raw_handle(pi.hProcess);
@@ -461,7 +504,15 @@ fn run_fixture(
         );
         let mut code = 0;
         check(GetExitCodeProcess(process.as_raw_handle(), &mut code))?;
-        eprintln!("restricted {} status {code:#x}", exe.display());
+        use std::io::{Read, Seek};
+        let mut bytes = Vec::new();
+        log.rewind()?;
+        log.take(2048).read_to_end(&mut bytes)?;
+        eprintln!(
+            "restricted {} status {code:#x} output {:?}",
+            exe.display(),
+            String::from_utf8_lossy(&bytes)
+        );
         Ok(code)
     }
 }
