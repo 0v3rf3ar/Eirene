@@ -157,10 +157,22 @@ impl Drop for RegistryFixture {
 fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     let mut source = null_mut();
     let mut result = null_mut();
-    let scope = SID_AND_ATTRIBUTES {
-        Sid: profile.0,
+    let mut code = [0u32; 18];
+    let mut length = size_of_val(&code) as u32;
+    // Include the OS restricted-code identity for system runtime resources.
+    // Do not add Everyone or Users to the restricting set.
+    unsafe {
+        check(CreateWellKnownSid(
+            WinRestrictedCodeSid,
+            null_mut(),
+            code.as_mut_ptr().cast(),
+            &mut length,
+        ))?;
+    }
+    let scope = [profile.0, code.as_mut_ptr().cast()].map(|sid| SID_AND_ATTRIBUTES {
+        Sid: sid,
         Attributes: 0,
-    };
+    });
     // SAFETY: both output handles are initialized only on success. The
     // profile owns the SID until CreateRestrictedToken has copied it.
     unsafe {
@@ -177,8 +189,8 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
             null(),
             0,
             null(),
-            1,
-            &scope,
+            scope.len() as u32,
+            scope.as_ptr(),
             &mut result,
         ))?;
         let result = OwnedHandle::from_raw_handle(result);
