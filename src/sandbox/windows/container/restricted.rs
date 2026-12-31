@@ -166,7 +166,7 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     unsafe {
         check(OpenProcessToken(
             GetCurrentProcess(),
-            TOKEN_DUPLICATE | TOKEN_QUERY,
+            TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
             &mut source,
         ))?;
         let source = OwnedHandle::from_raw_handle(source);
