@@ -513,9 +513,15 @@ fn scoped_defaults(token: &OwnedHandle, scope: &Scope) -> io::Result<()> {
         entry.grfAccessMode = GRANT_ACCESS;
         entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
         entry.Trustee.ptstrName = scope.0.cast();
+        let session = identity(TokenLogonSid)?;
+        let groups = &*session.as_ptr().cast::<TOKEN_GROUPS>();
+        assert_eq!(groups.GroupCount, 1);
+        let mut primary = entry;
+        primary.Trustee.ptstrName = groups.Groups[0].Sid.cast();
+        let entries = [entry, primary];
         let mut new = TOKEN_DEFAULT_DACL::default();
         assert_eq!(
-            SetEntriesInAclW(1, &entry, old.DefaultDacl, &mut new.DefaultDacl),
+            SetEntriesInAclW(2, entries.as_ptr(), old.DefaultDacl, &mut new.DefaultDacl),
             ERROR_SUCCESS
         );
         assert!(!new.DefaultDacl.is_null());
