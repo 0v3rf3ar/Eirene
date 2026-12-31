@@ -18,10 +18,8 @@ should be reported to those projects.
 
 eirene isolates model commands itself with the platform's kernel sandbox:
 Linux uses Bubblewrap with user namespaces, macOS uses Seatbelt
-(`sandbox-exec`) with a generated profile, and Windows has no isolated
-PowerShell backend. On Windows, model commands require one-time host
-approval or explicit full access. A Windows Job Object manages process
-lifetime and leaves filesystem and network permissions unchanged.
+(`sandbox-exec`) with a generated profile, and Windows uses an AppContainer snapshot and
+a Job Object for process lifetime. The snapshot has a 1 GiB staging limit.
 A failed launch is a failed command. There is no automatic retry on the
 host.
 
@@ -30,9 +28,9 @@ host.
   with multiple hard links and protected metadata. Use a trusted local
   project directory. Keep unrelated secrets and credentials outside it.
   File replacements are in-place and can be partial after an I/O failure.
-- On Unix, workspace-write permits writes in the workspace. Linux also
-  provides temporary paths. The macOS profile grants no general write
-  access to shared temporary directories. Read-only removes shell write access. Shell reads can reach
+- On Unix, workspace-write permits writes in the workspace. Developer shells
+  get dedicated temporary storage and caches. The macOS profile grants no
+  general write access to shared temporary directories. Read-only removes shell write access. Shell reads can reach
   other files the backend permits, including toolchains and user configuration.
   Choose a narrow workspace and keep unrelated secrets out of it.
 - eirene masks its data directory and selected credential paths in the shell
@@ -42,11 +40,31 @@ host.
   direct workspace paths.
 - The sandboxed command gets a filtered environment, including tool search
   paths, home, locale and relevant OS directories. The command can still read
-  files available under its profile. Shell networking is isolated by default.
-- Hooks and MCP subprocesses use a separate helper profile on Unix. Explicit
-  MCP grants can include paths, environment values and network access. Browser,
-  web and provider requests have separate application policies. Enabling a
-  connector or trusting a plugin can disclose data to its configured service.
+  files available under its profile. Developer shells share
+  normal networking. Use Strict or set `isolate_network` to true to block
+  shell networking. Provider, browser and web tools have separate policies.
+- Recognizable destructive or publishing commands receive permission checks.
+  Shell analysis cannot identify every effect of arbitrary programs. An
+  application with networking can transmit any data it can read. Keep
+  sensitive data outside visible locations. GitHub read operations use a
+  constrained host CLI invocation. Its output can include private data.
+
+## Native MCP trust
+
+An enabled, trusted local MCP server has your account's filesystem, network
+and environment access across all profiles. Eirene cannot constrain what it
+does internally. Trust is stored in user configuration and tied to the
+workspace, source, name, definition and local launch files. These checks
+cannot secure transitive dependencies, runtime downloads or files replaced
+during startup. Avoid servers that load unreviewed workspace code.
+Treat trust prompts for a changed server as a fresh security decision.
+
+Existing configurations require explicit review. Plugin trust alone does
+not authorize a server. Hooks retain their helper profile. Diagnostics and
+tool discovery require native trust and enablement. Revocation blocks new
+requests and terminates supervised stdio and SSE processes. It cannot undo
+requests already sent or stop independently detached services. Plan and
+read-only sessions block model MCP invocation.
 
 ## Host access
 

@@ -30,6 +30,7 @@ impl Host<'_> {
         selected: &str,
     ) -> io::Result<String> {
         (self.ask)(Event::Choice {
+            review: None,
             title: title.into(),
             options: items,
             selected: selected.into(),
@@ -906,8 +907,8 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
                     "/sandbox shows status; platform isolation is automatic and has no container or image options",
                 ));
             }
-            let network_enabled =
-                host.full_access || !crate::config::Config::load()?.isolate_network();
+            let config = crate::config::Config::load()?;
+            let network_enabled = host.full_access || !config.isolate_network();
             let (runtime, status, notes) = if host.full_access {
                 ("Host (no isolation)", "Full access", "Host access; approvals follow the mode. OS privileges still apply.\nPlan mode remains read-only.".into())
             } else {
@@ -927,7 +928,13 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
             let external = if host.full_access {
                 "Allowed"
             } else {
-                "Limited reads, protected paths masked"
+                if config.strict() {
+                    "Restricted"
+                } else if cfg!(unix) {
+                    "Broad reads except protected paths · external writes need approval"
+                } else {
+                    "AppContainer snapshot"
+                }
             };
             let network = if !host.full_access && network_enabled {
                 "Enabled in configuration"
@@ -943,6 +950,16 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
             } else {
                 "workspace-write"
             };
+            let profile = if host.full_access {
+                "Full access"
+            } else if config.strict() {
+                "Strict"
+            } else {
+                "Developer"
+            };
+            let notes = format!(
+                "Profile         {profile}\nTrusted MCP     Native, independent of shell access\n{notes}"
+            );
             let notes_lines = notes.lines().map(str::to_owned).collect::<Vec<_>>();
             (host.emit)(Event::Popup {
                 title: "Sandbox".into(),

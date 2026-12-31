@@ -9,6 +9,18 @@ use std::{
 
 struct Fixture(PathBuf);
 impl Fixture {
+    fn trust(&self, dir: &str, name: &str, answer: &str) {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_eirene"))
+            .current_dir(self.0.join(dir))
+            .env("EIRENE_HOME", self.0.join("data"))
+            .args(["mcp", "trust", name])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!("eirene-doctor-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(path.join("data")).unwrap();
@@ -111,15 +123,12 @@ fn reports_extensions_without_executing_them_or_printing_secrets() {
     )
     .unwrap();
     let report = fixture.report(&["doctor", "--json"]);
-    assert_eq!(report["ok"], false);
+    assert_eq!(report["ok"], true);
     assert_eq!(report["plugins"][0]["state"], "trusted");
     assert_eq!(report["plugins"][1]["valid"], false);
     assert_eq!(report["mcp_servers"][0]["status"], "command missing");
-    assert_eq!(
-        report["mcp_servers"][1]["status"],
-        "configured, not contacted"
-    );
-    assert_eq!(report["mcp_servers"][2]["status"], "disabled");
+    assert_eq!(report["mcp_servers"][1]["status"], "needs native trust");
+    assert_eq!(report["mcp_servers"][2]["status"], "needs native trust");
     assert!(!fixture.0.join("executed").exists());
     assert!(!report.to_string().contains("SECRET_VALUE"));
     let text = String::from_utf8(fixture.run(&["doctor"]).stdout).unwrap();
@@ -135,6 +144,7 @@ fn live_mcp_uses_discovery_only_for_enabled_servers() {
         "mcp_servers":{"enabled":{"url":"https://enabled.invalid"},"disabled":{"url":"https://disabled.invalid"}},
         "mcp_enabled":{"enabled":true}
     }).to_string()).unwrap();
+    fixture.trust(".", "enabled", "1");
     // Substitute HTTP transport only. Exercise the real MCP initialization and listing.
     let curl = fixture.0.join("curl");
     fs::write(
@@ -170,7 +180,7 @@ esac
         .output()
         .unwrap();
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["mcp_servers"][0]["status"], "disabled");
+    assert_eq!(report["mcp_servers"][0]["status"], "needs native trust");
     assert_eq!(report["mcp_servers"][1]["status"], "connected");
     assert_eq!(report["mcp_servers"][1]["tools"], 1);
     assert_eq!(
@@ -260,8 +270,10 @@ fn windows_stdio_mcp() {
     fs::create_dir(f.0.join("allowed")).unwrap();
     let script = r#"
 const fs = require('fs');
+if (process.env.EIRENE_HOME) { fs.writeFileSync('native','ok'); } else {
 if (process.env.EIRENE_HOME || process.env.DEMO !== 'yes' || fs.existsSync('data/config.json')) process.exit(1);
 try { fs.writeFileSync('blocked', 'bad'); process.exit(2); } catch (e) { if (e.code !== 'EACCES' && e.code !== 'EPERM') throw e; }
+}
 require('readline').createInterface({input:process.stdin}).on('line', line => {
   const {id,method}=JSON.parse(line);
   if (id == null) return;
@@ -297,7 +309,9 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
         .wait_with_output()
         .unwrap();
     assert!(direct.status.success(), "{direct:?}");
+    f.trust(".", "demo", "1");
     let report = f.report(&["doctor", "--live-mcp", "--json"]);
+    assert!(f.0.join("native").exists());
     assert_eq!(report["mcp_servers"][0]["status"], "connected", "{report}");
     assert_eq!(report["mcp_servers"][0]["tools"], 1);
     assert!(!f.0.join("blocked").exists());

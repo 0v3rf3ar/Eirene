@@ -84,6 +84,7 @@ pub type Approve<'a> = &'a dyn Fn(Approval) -> io::Result<Option<String>>;
 
 #[derive(Default)]
 pub struct RunOptions {
+    pub sandbox_profile: Option<&'static str>,
     pub sandbox_read_only: bool,
     pub groups: Option<Vec<String>>,
     pub mcp: Option<Vec<String>>,

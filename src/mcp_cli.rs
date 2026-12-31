@@ -127,6 +127,29 @@ fn run(args: &[std::ffi::OsString]) -> Cli<u8> {
         }
         "add" => add(rest),
         "add-json" => add_json(rest),
+        "trust" | "revoke" if rest.len() == 1 => {
+            let name = &rest[0];
+            if action == "revoke" {
+                extensions::trust::save(name, None, false).map_err(|e| e.to_string())?;
+                println!("Native trust revoked");
+                return Ok(0);
+            }
+            let cwd = workspace();
+            let servers = extensions::available_servers(Some(&cwd)).map_err(|e| e.to_string())?;
+            let (d, _) = servers.get(name).ok_or("Unknown MCP server")?;
+            let (review, id) = extensions::trust::review(d, &cwd).map_err(|e| e.to_string())?;
+            println!("{review}\n1 Trust and Enable | 2 Trust Only | Enter Cancel");
+            let mut answer = String::new();
+            io::stdin()
+                .read_line(&mut answer)
+                .map_err(|e| e.to_string())?;
+            if matches!(answer.trim(), "1" | "2") {
+                extensions::trust::save(name, Some(id), answer.trim() == "1")
+                    .map_err(|e| e.to_string())?;
+                println!("Native trust saved");
+            }
+            Ok(0)
+        }
         "list" => list(),
         "get" => get(rest),
         "remove" => remove(rest),
@@ -272,9 +295,10 @@ fn save(scope: Scope, workspace: &Path, name: &str, definition: &Value) -> Cli<(
         }),
     };
     result.map_err(|error| format!("MCP server {name} was not saved: {error}"))?;
-    // An added server is ready to use, the way Claude Code's adds are.
+    // Adding configuration never grants native execution.
     Config::edit_extensions(|extensions| {
-        extension_map(extensions, "mcp_enabled")?.insert(name.to_owned(), json!(true));
+        extension_map(extensions, "native_mcp_trust")?.remove(name);
+        extension_map(extensions, "mcp_enabled")?.insert(name.to_owned(), json!(false));
         Ok(())
     })
     .map_err(|error| error.to_string())
@@ -304,6 +328,42 @@ fn delete(scope: Scope, workspace: &Path, name: &str) -> Cli<()> {
         }),
     };
     result.map_err(|error| error.to_string())
+}
+
+/// Bind a menu confirmation to the exact configuration the user saw.
+pub(crate) struct Removal {
+    name: String,
+    entry: Found,
+}
+
+impl Removal {
+    pub(crate) fn prepare(workspace: &Path, name: String) -> Cli<Self> {
+        let entry = find(&name, workspace)?
+            .into_iter()
+            .next()
+            .ok_or("Manage plugin-provided servers in /plugins.")?;
+        Ok(Self { name, entry })
+    }
+
+    pub(crate) fn title(&self) -> String {
+        format!(
+            "Remove {} from {}?",
+            crate::plain(&self.name),
+            self.entry.scope.place()
+        )
+    }
+
+    pub(crate) fn confirm(self, workspace: &Path) -> Cli<()> {
+        let name = &self.name;
+        if !find(name, workspace)?.first().is_some_and(|row| {
+            row.scope == self.entry.scope && row.definition == self.entry.definition
+        }) {
+            return Err("Server configuration changed. Reopen /mcp to review it.".into());
+        }
+        delete(self.entry.scope, workspace, name)?;
+        extensions::trust::save(name, None, false).map_err(|e| e.to_string())?;
+        crate::mcp_oauth::forget(name).map_err(|e| e.to_string())
+    }
 }
 
 fn valid_cli_name(name: &str) -> bool {
@@ -398,6 +458,9 @@ fn state_text(
     enabled: bool,
     probed: Option<&io::Result<Vec<(String, String)>>>,
 ) -> (String, Option<String>) {
+    if definition["_native_trusted"] != true {
+        return ("! Needs native trust".into(), None);
+    }
     if !enabled {
         return ("⊘ Disabled (re-enable via /mcp)".to_owned(), None);
     }
@@ -815,11 +878,9 @@ fn get(args: &[String]) -> Cli<u8> {
         };
         return Err(format!("No MCP server named \"{name}\".{detail}"));
     };
-    let definition = &found.definition;
-    let enabled = Config::load()
-        .map_err(|error| error.to_string())?
-        .extension("mcp_enabled")[name]
-        == true;
+    let rows = extensions::available_servers(Some(&workspace)).map_err(|e| e.to_string())?;
+    let (definition, enabled) = rows.get(name).ok_or("Server not configured")?;
+    let enabled = *enabled;
     let probed = if enabled && definition["_plugin_untrusted"] != true {
         Some(extensions::probe_server(definition, &workspace, false))
     } else {
@@ -829,6 +890,7 @@ fn get(args: &[String]) -> Cli<u8> {
     println!("{name}:");
     println!("  Scope: {}", found.scope.label());
     println!("  Status: {status}");
+    println!("  Execution: native host permissions after trust and enablement");
     if let Some(issue) = &issue {
         println!("  Issue: {issue}");
     }
@@ -855,20 +917,12 @@ fn get(args: &[String]) -> Cli<u8> {
         if let Some(dir) = definition["cwd"].as_str() {
             println!("  Working directory: {dir}");
         }
-        println!("  Network: {}", definition["network"] == true);
-        for (field, label) in [("read_paths", "Read path"), ("write_paths", "Write path")] {
-            for path in definition[field]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                println!("  {label}: {path}");
-            }
-        }
-        println!("  Environment:");
-        for (key, value) in definition["env"].as_object().into_iter().flatten() {
-            println!("    {key}={}", value.as_str().unwrap_or_default());
+        for key in definition["env"]
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.keys())
+        {
+            println!("  Environment: {key:?} (value concealed)");
         }
     } else {
         println!("  Type: {}", definition["type"].as_str().unwrap_or("stdio"));
@@ -953,6 +1007,7 @@ fn remove(args: &[String]) -> Cli<u8> {
     // Drop the enabled flag too, unless another scope still names the server.
     if find(&name, &workspace)?.is_empty() {
         Config::edit_extensions(|extensions| {
+            extension_map(extensions, "native_mcp_trust")?.remove(&name);
             extension_map(extensions, "mcp_enabled")?.remove(&name);
             Ok(())
         })
@@ -997,12 +1052,10 @@ fn login(args: &[String]) -> Cli<u8> {
     }
     let name = name.ok_or("error: missing required argument 'name'")?;
     let workspace = workspace();
-    let Some(found) = find(&name, &workspace)?.into_iter().next() else {
-        return Err(format!(
-            "No MCP server named \"{name}\". Run `eirene mcp add` to add one."
-        ));
-    };
-    let definition = &found.definition;
+    let rows = extensions::servers(Some(&workspace)).map_err(|e| e.to_string())?;
+    let definition = rows
+        .get(&name)
+        .ok_or("Trust and enable this MCP server first")?;
     if definition["url"].as_str().is_none() {
         return Err(format!(
             "\"{name}\" doesn't support OAuth login — it's only available for HTTP and SSE servers."
@@ -1056,6 +1109,8 @@ Options:
 Commands:
   add [options] <name> <commandOrUrl> [args...]
       Add an MCP server
+  trust <name>              Review native MCP permissions
+  revoke <name>             Revoke trust and disable server
   add-json [options] <name> <json>
       Add an MCP server (stdio, SSE, HTTP, or WebSocket) with a JSON string,
       or - to read it from stdin
@@ -1090,10 +1145,10 @@ Examples:
 
 Options:
   --client-id <clientId>       OAuth client ID for HTTP/SSE servers
-  --cwd <path>                 Working directory inside the workspace (stdio)
-  --network                    Allow network access (stdio)
-  --read-path <path>           Grant read access (repeatable, stdio)
-  --write-path <path>          Grant write access (repeatable, stdio)
+  --cwd <path>                 Native working directory (stdio)
+  --network                    Legacy setting, ignored by native MCP
+  --read-path <path>           Legacy setting, ignored by native MCP
+  --write-path <path>          Legacy setting, ignored by native MCP
                                Relative grants resolve from each workspace.
   -e, --env <env...>           Set environment variables (e.g. -e KEY=value)
   -H, --header <header...>     Set headers for HTTP/SSE servers, repeat for more

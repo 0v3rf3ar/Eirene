@@ -3,6 +3,18 @@ use std::{fs, path::PathBuf, process::Command};
 
 struct Fixture(PathBuf);
 impl Fixture {
+    fn trust(&self, dir: &str, name: &str, answer: &str) {
+        use std::io::Write;
+        let mut child = Command::new(env!("CARGO_BIN_EXE_eirene"))
+            .current_dir(self.0.join(dir))
+            .env("EIRENE_HOME", self.0.join("data"))
+            .args(["mcp", "trust", name])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{answer}").unwrap();
+        assert!(child.wait().unwrap().success());
+    }
     fn new() -> Self {
         let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
         fs::create_dir_all(root.join("work/sub")).unwrap();
@@ -98,16 +110,8 @@ fn add_rejects_missing_or_incompatible_options() {
 
 #[cfg(unix)]
 #[test]
-fn stdio_grants_keep_symlinks_outside_workspace() {
+fn native_trust_requires_review_and_binds_workspace_and_script() {
     let f = Fixture::new();
-    #[cfg(target_os = "linux")]
-    if !Command::new("bwrap")
-        .args(["--ro-bind", "/", "/", "--", "/bin/true"])
-        .output()
-        .is_ok_and(|o| o.status.success())
-    {
-        return;
-    }
     let root = f.0.canonicalize().unwrap();
     let link = root.join("current runtime");
     let runtime = root.join("runtime 1.0");
@@ -124,8 +128,8 @@ set -eu
 test "${PWD##*/}" = sub
 test "$CHECK" = ok
 test -n "$(readlink "$1")"
-if cat "$2"; then exit 1; fi
-if touch "$1/denied"; then exit 1; fi
+test "$(cat "$2")" = hidden
+touch "$1/native"
 printf ok > "$3/proof"
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"tools":{}}}}'
@@ -165,6 +169,25 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
         if workspace != "work" {
             fs::rename(root.join("work"), root.join(workspace)).unwrap();
         }
+        if workspace == "work" {
+            assert!(
+                f.run(&["mcp", "get", "demo"], true)
+                    .contains("Needs native trust")
+            );
+            f.trust(workspace, "demo", "2");
+            assert!(f.run(&["mcp", "get", "demo"], true).contains("Disabled"));
+        }
+        let probe = || {
+            Command::new(env!("CARGO_BIN_EXE_eirene"))
+                .current_dir(root.join(workspace))
+                .env("EIRENE_HOME", f.0.join("data"))
+                .args(["mcp", "get", "demo"])
+                .output()
+                .unwrap()
+        };
+        assert!(!String::from_utf8_lossy(&probe().stdout).contains("Connected"));
+        assert!(!out.join("proof").exists());
+        f.trust(workspace, "demo", "1");
         let result = Command::new(env!("CARGO_BIN_EXE_eirene"))
             .current_dir(root.join(workspace))
             .env("EIRENE_HOME", f.0.join("data"))
@@ -177,7 +200,11 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
         );
         assert_eq!(fs::read(out.join("proof")).unwrap(), b"ok");
         fs::remove_file(out.join("proof")).unwrap();
-        assert!(!runtime.join("denied").exists());
+        assert!(runtime.join("native").exists());
+        if workspace != "work" {
+            fs::write(runtime.join("server.sh"), "exit 1").unwrap();
+            assert!(String::from_utf8_lossy(&probe().stdout).contains("Needs native trust"));
+        }
     }
 }
 
@@ -217,6 +244,54 @@ echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}'
         ],
         true,
     );
+    f.trust("work", "demo", "1");
     let output = f.run(&["mcp", "get", "demo"], true);
     assert!(output.contains("✔ Connected"), "{output}");
+}
+
+#[test]
+#[cfg(unix)]
+fn revoke_terminates_pending_native_probe() {
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let work = f.0.join("work");
+    fs::write(
+        work.join("stall.sh"),
+        "echo started > proof\nexec sleep 30\n",
+    )
+    .unwrap();
+    fs::write(
+        work.join(".mcp.json"),
+        json!({"mcpServers":{"pending":{
+            "command":"/bin/sh","args":["stall.sh"],"_native_trusted":true,"enabled":true
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(
+        f.run(&["mcp", "get", "pending"], true)
+            .contains("Needs native trust")
+    );
+    assert!(!work.join("proof").exists());
+    f.trust("work", "pending", "1");
+    let mut probe = Command::new(env!("CARGO_BIN_EXE_eirene"))
+        .current_dir(&work)
+        .env("EIRENE_HOME", f.0.join("data"))
+        .args(["mcp", "get", "pending"])
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while !work.join("proof").exists() {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    f.run(&["mcp", "revoke", "pending"], true);
+    while probe.try_wait().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(7));
+        std::thread::sleep(Duration::from_millis(20))
+    }
+    assert!(
+        f.run(&["mcp", "get", "pending"], true)
+            .contains("Needs native trust")
+    );
 }

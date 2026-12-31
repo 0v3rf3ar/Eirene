@@ -571,6 +571,9 @@ with (Path(os.environ["EIRENE_HOME"]) / "opened-links").open("a") as log:
 """)
             launcher.chmod(0o755)
         env = dict(os.environ, EIRENE_HOME=temp, PATH=temp, TERM="xterm-256color")
+        for server in ("progress-a", "progress-b"):
+            subprocess.run([binary, "mcp", "trust", server], cwd=workspace, env=env,
+                           input="1\n", text=True, check=True, capture_output=True)
         env.pop("NO_COLOR", None)
         pid, terminal = pty.fork()
         if pid == 0:
@@ -2123,6 +2126,65 @@ print("HTTP_STATUS=200", end="")
             os.close(terminal)
 
 
+def check_mcp_menu(binary: Path):
+    with tempfile.TemporaryDirectory(prefix="eirene-mcp-menu-") as temp:
+        workspace = Path(temp, "work")
+        workspace.mkdir()
+        config = Path(temp, "config.json")
+        config.write_text(json.dumps({
+            "version": 6,
+            "agent": {"trusted_workspaces": [str(workspace.resolve())]},
+            "mcp_servers": {"Alpha": {"command": "/bin/echo"}},
+        }))
+        project = workspace / ".mcp.json"
+        project.write_text(json.dumps({"mcpServers": {"Unity": {
+            "command": "/bin/echo", "env": {"KEY": "hidden-sentinel"}
+        }}}))
+        pid, terminal = pty.fork()
+        if pid == 0:
+            try:
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 36, 100, 0, 0))
+                os.chdir(workspace)
+                os.execve(binary, [str(binary), "--reduce-motion"],
+                          dict(os.environ, EIRENE_HOME=temp, TERM="xterm-256color"))
+            finally:
+                os._exit(127)
+        try:
+            def press(keys, *markers):
+                os.write(terminal, keys)
+                screen = wait_for(terminal, *markers)
+                assert b"hidden-sentinel" not in screen and b"Native trust saved" not in screen
+
+            wait_for(terminal, b"/help")
+            down = b"\x1b[B"
+            press(b"/mcp\r", b"Ctrl+U untrust", b"Del remove", b"Enter toggle")
+            press(down + b"\r", b"outside the sandbox", b"Trust Only")
+            press(down + down + b"\r", b"Ctrl+U untrust", b"Disabled")
+            # The fixture exits immediately, so an enabled probe reports Failed.
+            press(b"\r", b"Failed")
+            assert json.loads(config.read_text())["extensions"]["mcp_enabled"]["Unity"]
+            press(b"\r", b"Disabled")
+            press(b"u", b"Filter: u")
+            assert "Unity" in json.loads(config.read_text())["extensions"]["native_mcp_trust"]
+            press(b"\x15", b"Needs native trust")
+            press(b"\x7f", b"Alpha")
+            press(down + b"\r", b"Trust and Enable")
+            press(down + b"\r", b"Ctrl+U untrust", b"Failed")
+            press(b"U", b"Filter: U")
+            assert "Unity" in json.loads(config.read_text())["extensions"]["native_mcp_trust"]
+            press(b"\x15", b"Needs native trust")
+            settings = json.loads(config.read_text())["extensions"]
+            assert "Unity" not in settings["native_mcp_trust"]
+            assert not settings["mcp_enabled"]["Unity"]
+            press(b"\x1b[3~", b"Remove Unity from .mcp.json?")
+            press(down + b"\r", b"Ctrl+U untrust", b"Alpha")
+            assert "Unity" not in json.loads(project.read_text()).get("mcpServers", {})
+        finally:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(terminal)
+
+
 def check_agent_modes(binary):
     with tempfile.TemporaryDirectory(prefix="eirene-modes-pty-") as temp:
         config = Path(temp, "config.json")
@@ -2527,6 +2589,7 @@ if __name__ == "__main__":
     check_follow_up_choices(args.binary.resolve())
     check_follow_up_choices(args.binary.resolve(), planning=True)
     check_follow_up_choices(args.binary.resolve(), planning=True, adjustable=False)
+    check_mcp_menu(args.binary.resolve())
     check_agent_modes(args.binary.resolve())
     check_companion(args.binary.resolve())
     check(args.binary.resolve(), decline=True)

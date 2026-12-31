@@ -23,6 +23,12 @@ pub fn resolve_read(workspace: &Path, input: &str, full: bool) -> io::Result<Pat
         .canonicalize()
         .map_err(|err| io::Error::new(err.kind(), format!("{input}: {err}")))?;
     if !full {
+        if !resolved.starts_with(workspace) && crate::config::Config::load()?.strict() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Strict profile limits file reads to the workspace",
+            ));
+        }
         let policy = crate::sandbox::ReadPolicy::new(workspace);
         policy.check(&candidate)?;
         policy.check(&resolved)?;

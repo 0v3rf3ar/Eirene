@@ -1,4 +1,6 @@
 pub(crate) mod output;
+#[cfg(unix)]
+pub(crate) mod runtime;
 
 use std::{
     env, fs, io,
@@ -10,6 +12,15 @@ use std::{
 // workspace. Deny both the named entry and a resolved symlink target.
 const SENSITIVE_HOME: &[&str] = &[
     ".ssh",
+    ".config/gh",
+    ".git-credentials",
+    ".netrc",
+    ".npmrc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+    ".docker/config.json",
+    ".kube/config",
+    ".gnupg",
     ".aws",
     ".codex/auth.json",
     ".codex/config.toml",
@@ -84,11 +95,7 @@ fn user_home() -> Option<PathBuf> {
 
 #[cfg(unix)]
 pub fn scope_guidance() -> &'static str {
-    if cfg!(target_os = "linux") {
-        " Shell commands can have a private process namespace. Host apps may be running even when process lists are empty. Desktop variables are filtered and runtime paths may be read-only. For a required live check, use one narrowly scoped approved command when available."
-    } else {
-        " Shell commands have a filtered environment. Desktop and runtime access can be restricted. A failed probe cannot establish that a host app is absent."
-    }
+    " External reads allowed except protected data. Process visibility may be limited."
 }
 
 pub fn escalation(args: &serde_json::Value) -> io::Result<Option<&str>> {
@@ -280,6 +287,26 @@ fn filtered_environment(cmd: &mut Command) {
         "LOCALAPPDATA",
         "APPDATA",
         "XDG_RUNTIME_DIR",
+        "JAVA_HOME",
+        "GOROOT",
+        "RUSTUP_HOME",
+        "RUSTUP_TOOLCHAIN",
+        "DOTNET_ROOT",
+        "ANDROID_HOME",
+        "ANDROID_SDK_ROOT",
+        "SDKROOT",
+        "DEVELOPER_DIR",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "NVM_DIR",
+        "PYENV_ROOT",
+        "GOPATH",
+        "CC",
+        "CXX",
+        "CFLAGS",
+        "CXXFLAGS",
+        "LDFLAGS",
+        "PKG_CONFIG_PATH",
         "LANG",
         "LC_ALL",
     ] {
@@ -367,18 +394,7 @@ fn resolve_protected(
         return Ok(Some(path.to_path_buf()));
     }
     if path.is_file() {
-        // Bubblewrap cannot mask a regular file directly; hide its parent
-        // directory instead. Refuse when that parent is a root we must keep.
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("invalid credential path"))?;
-        if parent == workspace || user_home().is_some_and(|home| home == *parent) {
-            return Err(io::Error::other(format!(
-                "protected credential path {} cannot be masked safely",
-                path.display()
-            )));
-        }
-        return Ok(Some(parent.to_path_buf()));
+        return Ok(Some(path.to_path_buf()));
     }
     // Absent entry. Only the writable workspace can create it; read-only
     // ancestors already deny creation. Mask the topmost missing component so
@@ -391,7 +407,16 @@ fn resolve_protected(
             .parent()
             .ok_or_else(|| io::Error::other("invalid credential path"))?;
     }
+    if WORKSPACE_METADATA
+        .iter()
+        .any(|name| ancestor.starts_with(workspace.join(name)))
+    {
+        return Ok(None);
+    }
     if writable && ancestor.starts_with(workspace) {
+        if path.starts_with(workspace.join(".config")) {
+            return Ok(Some(path.to_owned()));
+        }
         let relative = path
             .strip_prefix(ancestor)
             .map_err(|_| io::Error::other("invalid credential path"))?;
@@ -431,6 +456,7 @@ fn sandbox_command(
     writable: bool,
     network: bool,
     grants: Option<Grants<'_>>,
+    runtime: Option<&Path>,
 ) -> io::Result<Command> {
     let (workspace, data) = prepare(workspace)?;
     let grants = apply_worktree_grants(&workspace, &data, writable, grants);
@@ -444,11 +470,26 @@ fn sandbox_command(
         targets: Vec::new(),
         created: Vec::new(),
     };
+    let shell = grants.is_none();
+    if shell {
+        for socket in [
+            "/run/user",
+            "/run/docker.sock",
+            "/run/podman/podman.sock",
+            "/run/containerd/containerd.sock",
+        ] {
+            if Path::new(socket).exists() {
+                add_mask(&mut plan, PathBuf::from(socket));
+            }
+        }
+    }
     if let Some(home) = user_home() {
         for &name in SENSITIVE_HOME {
             if let Some(target) =
                 resolve_protected(&home.join(name), &workspace, writable, grants.as_ref())?
-                && !target.starts_with("/tmp")
+                && (!target.starts_with("/tmp")
+                    || target.starts_with(&workspace)
+                    || workspace.starts_with(&target))
             {
                 // The private /tmp mask already isolates temporary paths.
                 add_mask(&mut plan, target);
@@ -526,14 +567,14 @@ fn sandbox_command(
     let push_path = |args: &mut Vec<std::ffi::OsString>, path: &Path| {
         args.push(path.as_os_str().to_os_string());
     };
-    if grants.is_none() {
+    if shell {
         // Full shell profile: the whole root read-only, then targeted masks.
         push(&mut args, "--ro-bind");
         push(&mut args, "/");
         push(&mut args, "/");
     } else {
         for dir in SYSTEM_ROOTS {
-            if Path::new(dir).is_dir() {
+            if *dir != "/run" && Path::new(dir).is_dir() {
                 push(&mut args, "--ro-bind");
                 push(&mut args, dir);
                 push(&mut args, dir);
@@ -544,6 +585,14 @@ fn sandbox_command(
     // bound, so a workspace below /tmp stays visible.
     push(&mut args, "--tmpfs");
     push(&mut args, "/tmp");
+    if let Some(root) = runtime {
+        push(&mut args, "--bind");
+        push_path(&mut args, &root.join("files"));
+        push_path(
+            &mut args,
+            &Path::new("/tmp").join(root.file_name().unwrap()),
+        );
+    }
     for target in &ancestors {
         push(&mut args, "--tmpfs");
         push_path(&mut args, target);
@@ -605,7 +654,14 @@ fn sandbox_command(
     }
     for target in &rest {
         push(&mut args, "--ro-bind");
-        push_path(&mut args, &source);
+        push_path(
+            &mut args,
+            if target.exists() && !target.is_dir() {
+                Path::new("/dev/null")
+            } else {
+                &source
+            },
+        );
         push_path(&mut args, target);
     }
     for target in &ancestors {
@@ -635,7 +691,7 @@ fn sandbox_command(
             wrapper.push(' ');
             wrapper.push_str(&shell_quote(target));
         }
-        wrapper.push_str("; do rmdir \"$d\" 2>/dev/null || true; done\n");
+        wrapper.push_str("; do /bin/rmdir \"$d\" 2>/dev/null || true; done\n");
     }
     wrapper.push_str("exit $rc\n");
 
@@ -664,10 +720,11 @@ fn sandbox_command(
     writable: bool,
     network: bool,
     grants: Option<Grants<'_>>,
+    runtime: Option<&Path>,
 ) -> io::Result<Command> {
     let (workspace, data) = prepare(workspace)?;
     let exe = sandbox_launcher(&workspace)?;
-    let profile = seatbelt::profile(
+    let mut profile = seatbelt::profile(
         &workspace,
         &data,
         user_home().as_deref(),
@@ -675,6 +732,9 @@ fn sandbox_command(
         network,
         grants,
     )?;
+    if let Some(root) = runtime {
+        seatbelt::runtime(&mut profile, &root.join("files"))?;
+    }
     let mut cmd = Command::new(&exe);
     cmd.arg("-p").arg(profile);
     cmd.env_clear();
@@ -696,6 +756,19 @@ pub fn unix_shell(
     network: bool,
     full: bool,
 ) -> io::Result<Command> {
+    session_shell(workspace, working, script, writable, network, full, None)
+}
+
+#[cfg(unix)]
+pub fn session_shell(
+    workspace: &Path,
+    working: &Path,
+    script: &str,
+    writable: bool,
+    network: bool,
+    full: bool,
+    session: Option<&str>,
+) -> io::Result<Command> {
     let executable = if Path::new("/bin/bash").is_file() {
         "/bin/bash"
     } else {
@@ -706,7 +779,38 @@ pub fn unix_shell(
         cmd.current_dir(working);
         cmd
     } else {
-        let mut cmd = sandbox_command(workspace, writable, network, None)?;
+        let config = crate::config::Config::load()?;
+        let strict = config.strict();
+        let storage = if writable && !strict {
+            session
+                .map(|id| runtime::acquire(workspace, id))
+                .transpose()?
+        } else {
+            None
+        };
+        let minimal = strict.then_some(Grants {
+            reads: &[],
+            writes: &[],
+            aliases: &[],
+        });
+        let mut cmd = sandbox_command(
+            workspace,
+            writable,
+            network && !strict,
+            minimal,
+            storage.as_deref(),
+        )?;
+        if let Some(root) = storage {
+            let path = if cfg!(target_os = "linux") {
+                Path::new("/tmp").join(root.file_name().unwrap())
+            } else {
+                root.join("files")
+            };
+            runtime::configure(&mut cmd, &path);
+            if let Some(id) = session {
+                runtime::overrides(&mut cmd, &config.setting("session_environment")[id])?;
+            }
+        }
         cmd.arg(executable);
         cmd
     };
@@ -777,7 +881,7 @@ pub(crate) fn helper_with_grants(
     variables: &[(&str, &str)],
     network: bool,
 ) -> io::Result<Command> {
-    let mut cmd = sandbox_command(workspace, writable, network, Some(grants))?;
+    let mut cmd = sandbox_command(workspace, writable, network, Some(grants), None)?;
     // Restore helper environment variables after the sandbox has started.
     cmd.args([
         "/bin/sh",
@@ -926,7 +1030,20 @@ pub fn probe(workspace: &Path, writable: bool, full: bool) -> io::Result<String>
     };
     #[cfg(not(test))]
     windows::container::probe()?;
-    Ok(format!("Windows AppContainer · {mode}"))
+    let config = crate::config::Config::load()?;
+    let profile = if config.strict() {
+        "Strict"
+    } else {
+        "Developer (AppContainer fallback)"
+    };
+    let network = if config.isolate_network() {
+        "offline"
+    } else {
+        "enabled"
+    };
+    Ok(format!(
+        "Windows AppContainer · {mode} · {profile} · network {network}"
+    ))
 }
 
 #[cfg(windows)]
@@ -1078,7 +1195,41 @@ pub fn unix_shell(
     let mut command = if full {
         Command::new(powershell_path()?)
     } else {
-        let mut cmd = helper(workspace, working, writable, &[], &[], &[], network)?;
+        // AppContainer still controls access to these locations. Do not change host ACLs.
+        let config = crate::config::Config::load()?;
+        let mut values = Vec::new();
+        if !config.strict() {
+            for key in [
+                "PATH",
+                "JAVA_HOME",
+                "DOTNET_ROOT",
+                "RUSTUP_HOME",
+                "GOROOT",
+                "ANDROID_HOME",
+                "VCToolsInstallDir",
+                "WindowsSdkDir",
+                "INCLUDE",
+                "LIB",
+                "LIBPATH",
+            ] {
+                if let Ok(value) = env::var(key) {
+                    values.push((key, value));
+                }
+            }
+        }
+        let vars = values
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect::<Vec<_>>();
+        let mut cmd = helper(
+            workspace,
+            working,
+            writable,
+            &[],
+            &[],
+            &vars,
+            network && !config.isolate_network(),
+        )?;
         cmd.arg(powershell_path()?);
         cmd
     };

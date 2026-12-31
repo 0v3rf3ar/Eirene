@@ -330,7 +330,7 @@ enum Update {
     ChatGptSignedIn(io::Result<()>),
     ChatGptSignedOut(io::Result<bool>),
     Mcp(crate::mcp::Event),
-    McpFinished(io::Result<()>),
+    McpFinished(io::Result<()>, Option<(String, String)>),
     FastChecked {
         action: String,
         provider: providers::Protocol,
@@ -564,6 +564,7 @@ enum PickKind {
         footer: String,
     },
     Mcp {
+        review: Option<McpReview>,
         hints: HashMap<String, String>,
         details: HashMap<String, String>,
         footer: String,
@@ -694,6 +695,42 @@ impl Picker {
                 || label.to_lowercase().contains(&needle)
                 || id.to_lowercase().contains(&needle)
         })
+    }
+}
+
+struct McpReview {
+    text: String,
+    page: std::cell::Cell<usize>,
+    fits: std::cell::Cell<bool>,
+}
+
+impl McpReview {
+    fn new(text: String) -> Self {
+        Self {
+            text: crate::terminal_text(&text),
+            page: Default::default(),
+            fits: Default::default(),
+        }
+    }
+
+    fn rows(&self, width: usize, height: usize) -> Vec<String> {
+        let lines = wrap_notice(&self.text, width.max(1));
+        if lines.len() <= height {
+            self.page.set(0);
+            return lines;
+        }
+        let size = height.saturating_sub(1).max(1);
+        let pages = lines.len().div_ceil(size);
+        let page = self.page.get().min(pages - 1);
+        self.page.set(page);
+        let mut rows = lines
+            .into_iter()
+            .skip(page * size)
+            .take(size)
+            .collect::<Vec<_>>();
+        rows.resize(size, String::new());
+        rows.push(format!("PgUp/PgDn  {}/{pages}", page + 1));
+        rows
     }
 }
 
@@ -2162,7 +2199,7 @@ struct Chat {
     mcp_control: Option<mpsc::Sender<serde_json::Value>>,
     /// The /mcp server row a Delete press is confirming, with the server list
     /// picker it replaced, so "keep" can restore the menu in place.
-    mcp_delete: Option<(String, Picker)>,
+    mcp_delete: Option<(crate::mcp_cli::Removal, Picker)>,
     cancelled_prompt_rows: usize,
     updates: Option<ActiveTurn>,
     answer_row: Option<usize>,
@@ -5170,7 +5207,12 @@ impl Chat {
                 }
                 Update::Approval(approval, answer) => {
                     let key = approval_key(&approval.tool);
-                    if self.approved_tools.contains(key) {
+                    if self.approved_tools.contains(key)
+                        && approval
+                            .choices
+                            .iter()
+                            .any(|(choice, _)| choice == "always")
+                    {
                         let _ = answer.send(Some("always".into()));
                         continue;
                     }
@@ -5318,7 +5360,7 @@ impl Chat {
                     self.receive_mcp(event);
                     return true;
                 }
-                Update::McpFinished(result) => {
+                Update::McpFinished(result, return_to) => {
                     self.updates = None;
                     self.mcp_control = None;
                     self.mcp_input = None;
@@ -5331,6 +5373,11 @@ impl Chat {
                     }
                     if let Err(error) = result {
                         self.history.push(("! ".into(), error.to_string()));
+                    }
+                    if let Some((name, filter)) = return_to
+                        && self.reference.is_none()
+                    {
+                        self.restore_mcp_menu(&name, filter);
                     }
                     if let Some((text, instruction)) = self.skill_prompt.take() {
                         self.start_prompt_with_instruction(
@@ -5928,6 +5975,20 @@ impl Chat {
         let Some(picker) = &mut self.picker else {
             return;
         };
+        if let PickKind::Mcp {
+            review: Some(review),
+            ..
+        } = &picker.kind
+        {
+            match key {
+                KeyCode::PageDown => review.page.set(review.page.get().saturating_add(1)),
+                KeyCode::PageUp => review.page.set(review.page.get().saturating_sub(1)),
+                KeyCode::Esc | KeyCode::Char('c')
+                    if key == KeyCode::Esc || modifiers == KeyModifiers::CONTROL => {}
+                KeyCode::Up | KeyCode::Down | KeyCode::Enter if review.fits.get() => {}
+                _ => return,
+            }
+        }
         if let PickKind::Approval { tool, answer, .. } = &picker.kind {
             let count = picker.results.len();
             let choice = match key {
@@ -6025,6 +6086,35 @@ impl Chat {
                 picker.filter.pop();
                 picker.selected = 0;
             }
+            KeyCode::Char('u' | 'U')
+                if matches!(picker.kind, PickKind::Mcp { servers: true, .. })
+                    && modifiers == KeyModifiers::CONTROL =>
+            {
+                let name = picker
+                    .visible()
+                    .nth(picker.selected)
+                    .map(|(_, id)| id.clone());
+                if let Some(name) = name {
+                    let filter = picker.filter.clone();
+                    if !crate::routines::extensions::available_servers(Some(&self.workspace))
+                        .is_ok_and(|servers| {
+                            servers
+                                .get(&name)
+                                .is_some_and(|(d, _)| d["_native_trusted"] == true)
+                        })
+                    {
+                        return;
+                    }
+                    match crate::routines::extensions::trust::save(&name, None, false) {
+                        Ok(()) => self.restore_mcp_menu(&name, filter),
+                        Err(error) => self.receive_mcp(crate::mcp::Event::Popup {
+                            title: "Could not revoke MCP trust".into(),
+                            text: error.to_string(),
+                            detail: None,
+                        }),
+                    }
+                }
+            }
             KeyCode::Delete => {
                 // On the /mcp server list, Delete asks before removing the
                 // selected server; the confirmation replaces the menu in
@@ -6040,15 +6130,28 @@ impl Chat {
                 if let Some(name) = server
                     && let Some(original) = self.picker.take()
                 {
-                    self.mcp_delete = Some((name.clone(), original));
+                    let removal = match crate::mcp_cli::Removal::prepare(&self.workspace, name) {
+                        Ok(removal) => removal,
+                        Err(message) => {
+                            self.receive_mcp(crate::mcp::Event::Popup {
+                                title: "Remove MCP server".into(),
+                                text: message,
+                                detail: None,
+                            });
+                            return;
+                        }
+                    };
+                    let title = removal.title();
+                    self.mcp_delete = Some((removal, original));
                     self.picker = Some(Picker {
                         kind: PickKind::Mcp {
                             hints: HashMap::new(),
                             details: HashMap::new(),
                             footer: "enter remove · esc keep".to_owned(),
+                            review: None,
                             servers: false,
                         },
-                        title: format!("Remove {name}?"),
+                        title,
                         results: vec![
                             ("Keep server".to_owned(), ":keep".to_owned()),
                             ("Remove".to_owned(), ":remove".to_owned()),
@@ -6069,14 +6172,14 @@ impl Chat {
                 // A /mcp delete confirmation: step back to the server menu,
                 // then remove the server (its row leaves the menu, or the
                 // menu closes when nothing is left) — or just keep it.
-                if let Some((name, original)) = self.mcp_delete.take() {
+                if let Some((removal, original)) = self.mcp_delete.take() {
                     let remove = picker
                         .visible()
                         .nth(picker.selected)
                         .is_some_and(|(_, id)| id == ":remove");
                     self.picker = Some(original);
                     if remove {
-                        self.remove_mcp_server(name);
+                        self.remove_mcp_server(removal);
                     }
                     return;
                 }
@@ -6931,12 +7034,24 @@ impl Chat {
         };
         let (send, receiver) = mpsc::channel();
         let finished = send.clone();
+        // Restore only after the bridge has persisted the choice. A fresh
+        // listing also starts health checks for newly enabled servers.
+        let return_to = match (command, args.split_once(char::is_whitespace)) {
+            ("mcp", Some(("trust" | "enable", name))) => {
+                let filter = self
+                    .picker
+                    .take()
+                    .map_or_else(String::new, |picker| picker.filter);
+                Some((name.trim().to_owned(), filter))
+            }
+            _ => None,
+        };
         let control = bridge.interactive(
             move |event| {
                 let _ = send.send(Update::Mcp(event));
             },
             move |result| {
-                let _ = finished.send(Update::McpFinished(result));
+                let _ = finished.send(Update::McpFinished(result, return_to));
             },
         );
         self.mcp_control = Some(control);
@@ -6978,7 +7093,7 @@ impl Chat {
                 },
             };
             let result = crate::routines::dispatch(&mut host, command, &args);
-            let _ = send.send(Update::McpFinished(result));
+            let _ = send.send(Update::McpFinished(result, None));
         });
         self.mcp_control = Some(control);
         self.updates = Some(ActiveTurn {
@@ -7004,6 +7119,7 @@ impl Chat {
             }
             Event::Choice {
                 title,
+                review,
                 options,
                 selected,
                 footer,
@@ -7033,6 +7149,7 @@ impl Chat {
                         hints,
                         details,
                         footer: crate::plain(&footer),
+                        review: review.map(McpReview::new),
                         servers: false,
                     },
                     title: crate::plain(&title),
@@ -7645,7 +7762,7 @@ impl Chat {
         if let Ok(rows) = crate::routines::extensions::available_servers(Some(&self.workspace)) {
             for (name, (definition, enabled)) in rows {
                 let name = crate::plain(&name);
-                let untrusted = definition["_plugin_untrusted"] == true;
+                let untrusted = definition["_native_trusted"] != true;
                 let spec = mcp_spec(&definition);
                 let remote = definition["url"].is_string();
                 if enabled && !untrusted {
@@ -7695,7 +7812,10 @@ impl Chat {
     fn start_sign_in(&mut self, name: String) {
         let definition = match crate::routines::extensions::available_servers(Some(&self.workspace))
         {
-            Ok(rows) => rows.get(&name).map(|(definition, _)| definition.clone()),
+            Ok(rows) => rows
+                .get(&name)
+                .filter(|(_, enabled)| *enabled)
+                .map(|(definition, _)| definition.clone()),
             Err(_) => None,
         };
         let Some(definition) = definition else {
@@ -7764,8 +7884,17 @@ impl Chat {
                 }
                 Ok(())
             })();
-            let _ = send.send(Update::McpFinished(result));
+            let _ = send.send(Update::McpFinished(result, None));
         });
+    }
+
+    fn restore_mcp_menu(&mut self, name: &str, filter: String) {
+        self.open_mcp_menu();
+        if let Some(picker) = self.picker.as_mut() {
+            picker.filter = filter;
+            let selected = picker.visible().position(|(_, id)| id == name);
+            picker.selected = selected.unwrap_or(0);
+        }
     }
 
     /// Open the /mcp menu: the configured servers with their live states,
@@ -7779,15 +7908,15 @@ impl Chat {
         if let Ok(rows) = crate::routines::extensions::available_servers(Some(&self.workspace)) {
             for (key, (definition, enabled)) in rows {
                 let name = crate::plain(&key);
-                let untrusted = definition["_plugin_untrusted"] == true;
+                let untrusted = definition["_native_trusted"] != true;
                 results.push((
                     format!("{} {name}", if enabled { "●" } else { "○" }),
                     key.clone(),
                 ));
                 let hint = if untrusted {
-                    "Needs trust"
+                    "Needs native trust"
                 } else if !enabled {
-                    "Disabled"
+                    "Trusted · Disabled"
                 } else {
                     eligible.push((key.clone(), definition));
                     "Testing…"
@@ -7811,10 +7940,11 @@ impl Chat {
             kind: PickKind::Mcp {
                 hints,
                 details: HashMap::new(),
-                footer: "enter toggle · del remove · esc close".to_owned(),
+                footer: "Enter toggle · Del remove · Ctrl+U untrust · Esc close".to_owned(),
+                review: None,
                 servers: true,
             },
-            title: "MCP servers — select to enable or disable".into(),
+            title: "Native MCP servers — select to enable or disable".into(),
             results,
             selected: 0,
             filter: String::new(),
@@ -7830,6 +7960,14 @@ impl Chat {
             .as_ref()
             .and_then(|rows| rows.get(&name))
             .is_some_and(|(_, enabled)| *enabled);
+        if configured
+            .as_ref()
+            .and_then(|rows| rows.get(&name))
+            .is_none_or(|(d, _)| d["_native_trusted"] != true)
+        {
+            self.open_bridge_command("mcp", &format!("trust {name}"));
+            return;
+        }
         if let Err(error) = crate::mcp::set_enabled(&name, !currently) {
             self.history.push(("! ".into(), error.to_string()));
             return;
@@ -7844,7 +7982,7 @@ impl Chat {
         {
             if currently {
                 row.0 = format!("○ {}", crate::plain(&name));
-                hints.insert(name.clone(), "Disabled".to_owned());
+                hints.insert(name.clone(), "Trusted · Disabled".to_owned());
             } else {
                 row.0 = format!("● {}", crate::plain(&name));
                 hints.insert(name.clone(), "Testing…".to_owned());
@@ -7863,43 +8001,22 @@ impl Chat {
         self.status_probe = spawn_status_probes(vec![(name, definition)], &workspace, full);
     }
 
-    /// Remove one MCP server after the Delete confirmation: drop it from the
-    /// config and any stored OAuth credentials, and take its row out of the
-    /// open menu — closing the menu when nothing is left.
-    fn remove_mcp_server(&mut self, name: String) {
-        let result = (|| -> io::Result<()> {
-            config::Config::edit_extensions(|extensions| {
-                crate::mcp::extension_map(extensions, "mcp_servers")?.remove(&name);
-                crate::mcp::extension_map(extensions, "mcp_enabled")?.remove(&name);
-                Ok(())
-            })?;
-            crate::mcp_oauth::forget(&name)
-        })();
-        match result {
+    fn remove_mcp_server(&mut self, removal: crate::mcp_cli::Removal) {
+        match removal.confirm(&self.workspace) {
             Ok(()) => {
-                self.history.push(("ⓘ ".into(), format!("{name}: removed")));
-                let mut empty = false;
-                if let Some(picker) = self.picker.as_mut()
-                    && let PickKind::Mcp {
-                        hints,
-                        servers: true,
-                        ..
-                    } = &mut picker.kind
-                {
-                    picker.results.retain(|(_, id)| *id != name);
-                    hints.remove(&name);
-                    // The removed row may have been the selected one; clamp
-                    // the selection back onto the list.
-                    let room = picker.visible().count();
-                    picker.selected = picker.selected.min(room.saturating_sub(1));
-                    empty = picker.results.is_empty();
-                }
-                if empty {
-                    self.picker = None;
+                let selected = self.picker.take().map_or(0, |p| p.selected);
+                self.open_mcp_menu();
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.selected = selected.min(picker.results.len().saturating_sub(1));
                 }
             }
-            Err(error) => {
-                self.history.push(("! ".into(), error.to_string()));
+            Err(message) => {
+                self.picker = None;
+                self.receive_mcp(crate::mcp::Event::Popup {
+                    title: "Could not remove MCP server".into(),
+                    text: message,
+                    detail: None,
+                });
             }
         }
     }
@@ -8300,6 +8417,8 @@ impl Chat {
             return;
         }
         if let Some(id) = self.resume.take() {
+            #[cfg(unix)]
+            crate::sandbox::runtime::release(&self.workspace, &id);
             self.pending_id = Some(id);
         }
         self.reset_after_turn();
@@ -12106,6 +12225,32 @@ impl Chat {
                     },
                 ));
             }
+        } else if let Some(picker) = inline_picker
+            && let PickKind::Mcp {
+                review: Some(review),
+                ..
+            } = &picker.kind
+        {
+            let capacity = usize::from(composer.saturating_sub(4));
+            let room = capacity.saturating_sub(1 + picker.results.len());
+            review.fits.set(room >= 2 && inner >= 22);
+            if review.fits.get() {
+                picker_rows.push((picker.title.clone(), false, Attribute::Bold));
+                for line in review.rows(inner.saturating_sub(2), room) {
+                    picker_rows.push((format!(" {line}"), false, Attribute::Reset));
+                }
+                for (index, (label, _)) in picker.results.iter().enumerate() {
+                    let selected = index == picker.selected;
+                    let marker = if selected { "→" } else { " " };
+                    picker_rows.push((format!(" {marker} {label}"), selected, Attribute::Bold));
+                }
+            } else if capacity > 0 {
+                picker_rows.push((
+                    "Enlarge terminal · Esc to cancel".into(),
+                    false,
+                    Attribute::Bold,
+                ));
+            }
         } else if let Some(picker) = theme_picker {
             picker_rows.push((format!("ⓘ {}", picker.title), false, Attribute::Bold));
             let count = picker.visible().count();
@@ -13000,10 +13145,19 @@ impl Chat {
             if let Some(picker) = inline_picker
                 && matches!(
                     picker.kind,
-                    PickKind::Approval { .. } | PickKind::RemoteQr(_)
+                    PickKind::Approval { .. }
+                        | PickKind::RemoteQr(_)
+                        | PickKind::Mcp {
+                            review: Some(_),
+                            ..
+                        }
                 )
             {
-                let rows = picker.results.len();
+                let rows = if picker_rows.len() < picker.results.len() {
+                    0
+                } else {
+                    picker.results.len()
+                };
                 let header_rows = picker_rows.len().saturating_sub(rows);
                 frame.picker_options = Some((top + 1 + header_rows as u16, 0, rows));
             } else if let Some(picker) = inline_picker {
@@ -15838,6 +15992,22 @@ fn wrap_line(line: &str, width: usize, result: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mcp_review_keeps_every_line_accessible_when_resized() {
+        let review = super::McpReview::new("warning\ncommand\npermissions\nrevoke".into());
+        assert_eq!(review.rows(30, 3), ["warning", "command", "PgUp/PgDn  1/2"]);
+        review.page.set(2);
+        assert_eq!(
+            review.rows(30, 3),
+            ["permissions", "revoke", "PgUp/PgDn  2/2"]
+        );
+        assert_eq!(
+            review.rows(30, 5),
+            ["warning", "command", "permissions", "revoke"]
+        );
+        assert_eq!(review.page.get(), 0);
+    }
+
     #[cfg(unix)]
     #[test]
     fn voice_requests_space_release_and_restores_normal_input() {

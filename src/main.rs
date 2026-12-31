@@ -115,7 +115,7 @@ Usage:
 --timeout SECONDS    Optional total prompt timeout
 --task ID            Run a saved scheduled routine
 --mode MODE          Set the headless approval mode
---sandbox PROFILE    Use read-only, workspace-write, or danger-full-access
+--sandbox PROFILE    Use strict, developer, read-only, workspace-write or danger-full-access
 --access LEVEL       Legacy alias for sandboxed or full-access
 --tools LIST         Limit the tool groups for this run
 --mcp SERVERS        Grant access to named enabled MCP servers
@@ -511,11 +511,12 @@ fn parse_model_command(args: impl Iterator<Item = OsString>) -> Result<Command, 
     }
     let sandbox_read_only = sandbox.as_deref() == Some("read-only");
     let command_full_access = match (sandbox.as_deref(), access.as_deref()) {
-        (None, None | Some("sandboxed")) | (Some("read-only" | "workspace-write"), None) => false,
+        (None, None | Some("sandboxed"))
+        | (Some("strict" | "developer" | "read-only" | "workspace-write"), None) => false,
         (None, Some("full-access")) | (Some("danger-full-access"), None) => true,
         (Some(_), _) => {
             return Err(
-                "--sandbox must be read-only, workspace-write or danger-full-access".into(),
+                "--sandbox must be strict, developer, read-only, workspace-write or danger-full-access".into(),
             );
         }
         _ => return Err("--access must be sandboxed or full-access".into()),
@@ -535,6 +536,11 @@ fn parse_model_command(args: impl Iterator<Item = OsString>) -> Result<Command, 
         .transpose()
         .map_err(|err| err.to_string())?;
     let run_options = turn::RunOptions {
+        sandbox_profile: match sandbox.as_deref() {
+            Some("strict") => Some("strict"),
+            Some("developer") => Some("developer"),
+            _ => None,
+        },
         sandbox_read_only,
         groups,
         mcp: runtime_options.remove("--mcp").map(names),
@@ -799,6 +805,11 @@ fn run(command: Command, mut output: impl Write) -> Result<(), Box<dyn std::erro
             timeout,
             max_tokens,
         } => {
+            if let Some(profile) = run_options.sandbox_profile {
+                config::COMMAND_PROFILE
+                    .set(profile)
+                    .map_err(|_| "Command profile already selected")?;
+            }
             let mut report = HeadlessReport::new(text);
             let result = (|| -> Result<(), Box<dyn std::error::Error>> {
                 report.input = prompt_input::read(report.input.clone())?;
@@ -1479,6 +1490,16 @@ fn plain(text: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    struct Cleanup;
+    #[cfg(unix)]
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            sandbox::runtime::cleanup()
+        }
+    }
+    #[cfg(unix)]
+    let _cleanup = Cleanup;
     #[cfg(windows)]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-appcontainer")) {
         match sandbox::windows::container::run() {

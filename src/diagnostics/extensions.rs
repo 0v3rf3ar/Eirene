@@ -151,12 +151,7 @@ fn check_mcp(
             let cwd = workspace.join(def["cwd"].as_str().unwrap_or(""));
             match extensions::stdio_argv(&def) {
                 Err(_) => Some("invalid command"),
-                Ok(_)
-                    if !cwd.is_dir()
-                        || !cwd.canonicalize().is_ok_and(|p| p.starts_with(workspace)) =>
-                {
-                    Some("invalid working directory")
-                }
+                Ok(_) if !cwd.is_dir() => Some("invalid working directory"),
                 Ok(argv) if argv[0].contains('/') => {
                     let path = cwd.join(argv[0]);
                     if !path.is_file() {
@@ -178,6 +173,8 @@ fn check_mcp(
             problem
         } else if def["_plugin_untrusted"] == true {
             "untrusted plugin"
+        } else if def["_native_trusted"] != true {
+            "needs native trust"
         } else if !enabled {
             "disabled"
         } else if !live {
@@ -198,7 +195,7 @@ fn check_mcp(
                 }
             }
         };
-        rows.push(json!({"name":name,"transport":transport,"enabled":enabled,"status":status,"tools":tools}));
+        rows.push(json!({"name":name,"transport":transport,"native":true,"trusted":def["_native_trusted"],"enabled":enabled,"status":status,"tools":tools}));
     }
     let enabled = rows.iter().filter(|r| r["enabled"] == true).count();
     checks.add(

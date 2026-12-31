@@ -10,6 +10,11 @@ fn seatbelt_escape(path: &Path) -> io::Result<String> {
     Ok(text.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn runtime(out: &mut String, path: &Path) -> io::Result<()> {
+    rule(out, "allow file-read* file-write*", path)
+}
+
 fn rule(out: &mut String, operation: &str, path: &Path) -> io::Result<()> {
     out.push_str(&format!(
         "({operation} (subpath \"{}\"))\n",

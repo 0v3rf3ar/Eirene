@@ -199,6 +199,8 @@ def main(binary):
             "mcp_enabled":{"fixture":True,"resources":True}}))
         env=dict(os.environ,EIRENE_HOME=str(home),TAVILY_API_KEY="tvly-fixture-value",EXA_API_KEY="exa-fixture-value",
                  PATH=f"{root}:{workspace}:{os.environ['PATH']}")
+        for name in ("fixture","resources"):
+            subprocess.run([binary,"mcp","trust",name],cwd=workspace,env=env,input="1\n",text=True,check=True,capture_output=True)
         result=subprocess.run([binary,"--tools","read,edit,commands,web,mcp,agents","--resume","audit","--mode","auto","--access","full-access","--mcp","fixture,resources","--max-steps","64","--timeout","75","-p","audit fixture","--json"],
                               cwd=workspace,env=env,capture_output=True,text=True,timeout=85)
         if result.returncode:

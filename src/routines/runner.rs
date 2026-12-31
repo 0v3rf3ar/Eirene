@@ -323,6 +323,15 @@ fn execute_attempt(task: &Task, cwd: &Path) -> Value {
             &task.prompt,
             &specs,
             &|name, params| {
+                use super::permissions::{Decision, check};
+                if !matches!(
+                    check(&cwd, task, &session, name, params)?,
+                    Decision::Default | Decision::Allow
+                ) {
+                    return Err(error(
+                        "User permission required or denied for unattended tool",
+                    ));
+                }
                 if name == "load_skill" {
                     return Ok(skills.load(params));
                 }

@@ -65,6 +65,8 @@ impl ServerSetup {
     }
 }
 
+pub(crate) static COMMAND_PROFILE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+
 impl Config {
     pub fn artifact_server(&self) -> &Value {
         &self.data["artifact_server"]
@@ -495,11 +497,31 @@ impl Config {
         self.data.get(key).unwrap_or(&self.data["connection"][key])
     }
 
-    pub fn isolate_network(&self) -> bool {
+    pub fn strict(&self) -> bool {
+        let configured = self.setting("sandbox_profile");
+        if !configured.is_null() && configured != "developer" {
+            return true;
+        }
+        match COMMAND_PROFILE
+            .get()
+            .copied()
+            .or_else(|| configured.as_str())
+        {
+            Some("developer") => false,
+            Some(_) => true,
+            None => !cfg!(target_os = "linux") && self.offline_setting() != false,
+        }
+    }
+
+    fn offline_setting(&self) -> &Value {
         self.data
             .get("isolate_network")
             .unwrap_or(&self.data["agent"]["isolate_network"])
-            != false
+    }
+
+    pub fn isolate_network(&self) -> bool {
+        let offline = self.offline_setting();
+        self.strict() || (!offline.is_null() && offline != false)
     }
 
     pub(crate) fn extension(&self, name: &str) -> &Value {
@@ -975,6 +997,29 @@ fn text(value: &Value) -> Option<&str> {
 mod tests {
     use super::{Config, ConnectionDraft, CustomProfile, Protocol};
     use serde_json::json;
+
+    #[test]
+    fn network_respects_profile_and_legacy_offline_preferences() {
+        for (data, offline) in [
+            (json!({}), !cfg!(target_os = "linux")),
+            (json!({"sandbox_profile":"developer"}), false),
+            (
+                json!({"sandbox_profile":"strict","isolate_network":false}),
+                true,
+            ),
+            (
+                json!({"sandbox_profile":"developer","agent":{"isolate_network":true}}),
+                true,
+            ),
+            (
+                json!({"sandbox_profile":"developer","isolate_network":true}),
+                true,
+            ),
+            (json!({"sandbox_profile":"unknown"}), true),
+        ] {
+            assert_eq!(Config { data }.isolate_network(), offline);
+        }
+    }
 
     #[test]
     fn custom_profiles_keep_credentials_and_model_settings_together() {

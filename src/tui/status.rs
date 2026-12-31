@@ -103,7 +103,7 @@ impl Server {
     fn detail_lines(&self, expanded: bool, width: usize) -> Vec<String> {
         if self.untrusted {
             return wrap_notice(
-                "Trust the plugin that provides this server in /plugins before it can run.",
+                "Review native host access in /mcp. Plugin servers also require plugin trust in /plugins.",
                 width,
             );
         }
@@ -165,10 +165,10 @@ impl Server {
         let mut prompt = format!("The MCP server \"{}\" needs your help.\n\n", self.name);
         prompt.push_str(&format!("It is configured to run:\n  {}\n\n", self.spec));
         if self.untrusted {
-            prompt.push_str("Its plugin is not trusted yet, so it cannot run.\n\n");
+            prompt.push_str("It has no native trust approval and cannot run.\n\n");
             prompt.push_str(
-                "Please explain what trusting this plugin involves and the exact steps to \
-                 evaluate and trust it safely.",
+                "Explain native host permissions and the steps I can take to \
+                 review this server safely. Do not grant trust for me.",
             );
         } else if !self.enabled {
             prompt.push_str("It is currently disabled in configuration.\n\n");

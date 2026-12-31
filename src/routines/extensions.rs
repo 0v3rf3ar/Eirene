@@ -1,5 +1,5 @@
 use super::*;
-#[cfg(unix)]
+pub mod trust;
 use std::process::ChildStdin;
 use std::process::{Child, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -57,6 +57,13 @@ pub fn needs_sign_in(error: &str) -> bool {
 /// before it, like Claude Code's scopes. Plugin-provided servers fill the
 /// gaps below all three.
 pub fn available_servers(workspace: Option<&Path>) -> io::Result<BTreeMap<String, (Value, bool)>> {
+    selected_servers(workspace, None)
+}
+
+fn selected_servers(
+    workspace: Option<&Path>,
+    only: Option<&str>,
+) -> io::Result<BTreeMap<String, (Value, bool)>> {
     let config = crate::config::Config::load()?;
     let enabled = config.extension("mcp_enabled");
     let mut rows = BTreeMap::new();
@@ -67,10 +74,13 @@ pub fn available_servers(workspace: Option<&Path>) -> io::Result<BTreeMap<String
         .flatten()
         .filter(|(_, value)| value.is_object())
     {
-        rows.insert(name.clone(), (definition.clone(), enabled[name] == true));
+        let mut definition = definition.clone();
+        definition["_origin"] = json!("user");
+        rows.insert(name.clone(), (definition, enabled[name] == true));
     }
     if let Some(workspace) = workspace {
-        for (name, definition) in project_servers(workspace) {
+        for (name, mut definition) in project_servers(workspace) {
+            definition["_origin"] = json!("project");
             let on = enabled[name.as_str()] == true;
             rows.insert(name, (definition, on));
         }
@@ -81,7 +91,9 @@ pub fn available_servers(workspace: Option<&Path>) -> io::Result<BTreeMap<String
             .flatten()
             .filter(|(_, value)| value.is_object())
         {
-            rows.insert(name.clone(), (definition.clone(), enabled[name] == true));
+            let mut definition = definition.clone();
+            definition["_origin"] = json!("local");
+            rows.insert(name.clone(), (definition, enabled[name] == true));
         }
     }
     for (owner, plugin) in crate::mcp::plugins()? {
@@ -126,14 +138,23 @@ pub fn available_servers(workspace: Option<&Path>) -> io::Result<BTreeMap<String
             if let Some(paths) = definition["read_paths"].as_array_mut() {
                 paths.push(json!(plugin.root));
             }
+            definition["_origin"] = json!(format!("plugin {owner} at {root}"));
             definition["_plugin"] = json!(owner);
             definition["_plugin_untrusted"] = json!(!trusted);
             rows.entry(key.clone())
                 .or_insert((definition, trusted && enabled[&key] != false));
         }
     }
-    for (name, (definition, _)) in &mut rows {
+    if let Some(name) = only {
+        rows.retain(|key, _| key == name);
+    }
+    for (name, (definition, on)) in &mut rows {
         definition["_name"] = json!(name);
+        if let Some(cwd) = workspace {
+            trust::annotate(&config, definition, cwd, on);
+        } else {
+            *on = false;
+        }
     }
     Ok(rows)
 }
@@ -365,8 +386,7 @@ mod skill_tests {
 }
 
 struct StdioServer {
-    child: Child,
-    #[cfg(unix)]
+    _child: trust::Monitored,
     input: ChildStdin,
     replies: Receiver<Value>,
     next: u64,
@@ -398,10 +418,10 @@ pub(crate) fn stdio_argv(definition: &Value) -> io::Result<Vec<&str>> {
 
 // GUI launches often have a minimal PATH. Keep the helper's search path
 // deterministic, including both Homebrew prefixes for env-based shebangs.
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(unix)]
 const MAC_MCP_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
-#[cfg(any(target_os = "macos", all(test, unix)))]
+#[cfg(unix)]
 fn mac_mcp_command(name: &str, path: Option<&str>, working: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     if path.is_none()
@@ -434,111 +454,18 @@ fn mac_mcp_lookup_respects_server_path() -> io::Result<()> {
 }
 
 impl StdioServer {
-    fn open(definition: &Value, cwd: &Path, task: &Task) -> io::Result<Self> {
+    fn open(definition: &Value, cwd: &Path, _task: &Task) -> io::Result<Self> {
         use std::io::Read;
         let argv = stdio_argv(definition)?;
-        let working = if let Some(raw) = definition["cwd"].as_str().filter(|raw| !raw.is_empty()) {
-            let path = cwd.join(raw).canonicalize()?;
-            if !path.starts_with(cwd) || !path.is_dir() {
-                return Err(error("MCP working directory must be inside the workspace"));
-            }
-            path
-        } else {
-            cwd.to_path_buf()
-        };
+        let (working, executable) = trust::launch(definition, cwd)?;
         let mut env = Vec::new();
         for (name, value) in definition["env"].as_object().into_iter().flatten() {
             if let Some(value) = value.as_str() {
                 env.push((name.as_str(), value));
             }
         }
-        let mut command = if task.access == "full-access" {
-            let mut command = Command::new(argv[0]);
-            command.envs(env);
-            command
-        } else {
-            let mut aliases = Vec::new();
-            let mut reads = configured_paths(definition, "read_paths", cwd, &mut aliases)?;
-            let writes = configured_paths(definition, "write_paths", cwd, &mut aliases)?;
-            let executable_path = Path::new(argv[0]);
-            let found = if executable_path.components().count() > 1 {
-                Some(working.join(crate::sessions::expand_home(executable_path.to_owned())?))
-            } else {
-                #[cfg(target_os = "macos")]
-                {
-                    mac_mcp_command(argv[0], definition["env"]["PATH"].as_str(), &working)
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    scheduler::find(argv[0])
-                }
-            }
-            .ok_or_else(|| error("MCP executable is not on PATH"))?;
-            let target = found.canonicalize()?;
-            if !target.is_file() {
-                return Err(error("MCP executable is not a regular file"));
-            }
-            let visible = |path: &Path| {
-                path.starts_with("/usr")
-                    || path.starts_with("/bin")
-                    || path.starts_with(cwd)
-                    || reads
-                        .iter()
-                        .chain(&writes)
-                        .any(|grant| path.starts_with(grant))
-            };
-            #[cfg(target_os = "macos")]
-            if found != target {
-                aliases.push((found.clone(), target.clone()));
-            }
-            let preserve_launcher = cfg!(target_os = "macos") || visible(&found);
-            if !visible(&target) {
-                reads.push(target.clone());
-            }
-            // Keep the original launcher when visible. Interpreter symlinks inside
-            // a virtualenv use the launcher path to find their configuration.
-            let executable = if preserve_launcher { found } else { target };
-            let runtime_home = definition["_runtime_home"]
-                .as_str()
-                .and_then(|value| Path::new(value).canonicalize().ok());
-            if let Some(path) = runtime_home.as_deref()
-                && path.starts_with(home()?.join("mcp-runtime"))
-                && writes.iter().any(|grant| path.starts_with(grant))
-                && !env.iter().any(|(name, _)| *name == "HOME")
-                && let Some(path) = path.to_str()
-            {
-                env.push(("HOME", path));
-            }
-            #[cfg(target_os = "macos")]
-            if !env.iter().any(|(name, _)| *name == "PATH") {
-                env.push(("PATH", MAC_MCP_PATH));
-            }
-            #[cfg(unix)]
-            let mut command = crate::sandbox::helper_with_grants(
-                cwd,
-                &working,
-                false,
-                crate::sandbox::Grants {
-                    reads: &reads,
-                    writes: &writes,
-                    aliases: &aliases,
-                },
-                &env,
-                definition["network"] == true,
-            )?;
-            #[cfg(windows)]
-            let mut command = native_tools::isolated_at(
-                cwd,
-                &working,
-                false,
-                &reads,
-                &writes,
-                &env,
-                definition["network"] == true,
-            )?;
-            command.arg(executable);
-            command
-        };
+        let mut command = Command::new(executable);
+        command.envs(env);
         command
             .args(&argv[1..])
             .current_dir(working)
@@ -546,7 +473,6 @@ impl StdioServer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = command.spawn()?;
-        #[cfg(unix)]
         let input = child.stdin.take().unwrap();
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
         let (send, replies) = mpsc::sync_channel(32);
@@ -565,8 +491,7 @@ impl StdioServer {
             }
         });
         Ok(Self {
-            child,
-            #[cfg(unix)]
+            _child: trust::Monitored::new(child, definition)?,
             input,
             replies,
             next: 0,
@@ -574,14 +499,7 @@ impl StdioServer {
     }
 
     fn send(&mut self, message: Value) -> io::Result<()> {
-        #[cfg(unix)]
         let input = &mut self.input;
-        #[cfg(windows)]
-        let input = self
-            .child
-            .stdin
-            .as_mut()
-            .ok_or_else(|| error("MCP stdin closed"))?;
         serde_json::to_writer(&mut *input, &message)?;
         input.write_all(b"\n")
     }
@@ -614,32 +532,17 @@ impl StdioServer {
     }
 }
 
-impl Drop for StdioServer {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        {
-            // Give stdio servers EOF so the broker can commit writable grants
-            // and release the AppContainer profile before forcing termination.
-            drop(self.child.stdin.take());
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < deadline {
-                if let Ok(Some(_)) = self.child.try_wait() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-enum Server {
+enum Transport {
     Stdio(StdioServer),
     Http(HttpServer),
     Sse(SseServer),
 }
 
+struct Server {
+    transport: Option<Transport>,
+    definition: Value,
+    cwd: PathBuf,
+}
 impl Server {
     fn open(
         definition: &Value,
@@ -647,14 +550,20 @@ impl Server {
         task: &Task,
         deadline: Instant,
     ) -> io::Result<(Self, Value)> {
-        let mut server = if definition["url"].is_string() {
+        trust::check(definition, cwd)?;
+        let transport = if definition["url"].is_string() {
             if definition["transport"] == "sse" || definition["type"] == "sse" {
-                Self::Sse(SseServer::open(definition, deadline)?)
+                Transport::Sse(SseServer::open(definition, deadline)?)
             } else {
-                Self::Http(HttpServer::new(definition)?)
+                Transport::Http(HttpServer::new(definition)?)
             }
         } else {
-            Self::Stdio(StdioServer::open(definition, cwd, task)?)
+            Transport::Stdio(StdioServer::open(definition, cwd, task)?)
+        };
+        let mut server = Self {
+            transport: Some(transport),
+            definition: definition.clone(),
+            cwd: cwd.into(),
         };
         let init = server.request(
             "initialize",
@@ -663,10 +572,10 @@ impl Server {
             deadline,
         )?;
         let message = json!({"jsonrpc":"2.0","method":"notifications/initialized"});
-        match &mut server {
-            Self::Stdio(server) => server.send(message)?,
-            Self::Sse(server) => server.post(message, deadline)?,
-            Self::Http(server) => {
+        match server.transport.as_mut().unwrap() {
+            Transport::Stdio(server) => server.send(message)?,
+            Transport::Sse(server) => server.post(message, deadline)?,
+            Transport::Http(server) => {
                 if let Some(protocol) = init["protocolVersion"].as_str() {
                     server.protocol = Some(protocol.into());
                 }
@@ -677,10 +586,18 @@ impl Server {
     }
 
     fn request(&mut self, method: &str, params: Value, deadline: Instant) -> io::Result<Value> {
-        match self {
-            Self::Stdio(server) => server.request(method, params, deadline),
-            Self::Sse(server) => server.request(method, params, deadline),
-            Self::Http(server) => {
+        if let Err(e) = trust::check(&self.definition, &self.cwd) {
+            self.transport.take();
+            return Err(e);
+        }
+        match self
+            .transport
+            .as_mut()
+            .ok_or_else(|| error("MCP disconnected"))?
+        {
+            Transport::Stdio(server) => server.request(method, params, deadline),
+            Transport::Sse(server) => server.request(method, params, deadline),
+            Transport::Http(server) => {
                 server.next += 1;
                 let id = server.next;
                 let row = server.exchange(
@@ -836,7 +753,7 @@ impl HttpServer {
 }
 
 struct SseServer {
-    child: Child,
+    _child: trust::Monitored,
     replies: Receiver<(String, String)>,
     http: HttpServer,
 }
@@ -869,7 +786,7 @@ impl SseServer {
             }
         });
         let mut server = Self {
-            child,
+            _child: trust::Monitored::new(child, definition)?,
             replies,
             http,
         };
@@ -915,13 +832,6 @@ impl SseServer {
                 self.post(json!({"jsonrpc":"2.0","id":row["id"],"error":{"code":-32601,"message":"Request unavailable"}}), deadline)?;
             }
         }
-    }
-}
-
-impl Drop for SseServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }
 
@@ -1006,45 +916,6 @@ mod tests {
             sse_endpoint("https://fixture.invalid/events", "//other.invalid/messages").is_err()
         );
     }
-}
-
-fn configured_paths(
-    definition: &Value,
-    field: &str,
-    cwd: &Path,
-    aliases: &mut Vec<(PathBuf, PathBuf)>,
-) -> io::Result<Vec<PathBuf>> {
-    definition[field]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|value| {
-            let path = crate::sessions::expand_home(
-                value
-                    .as_str()
-                    .ok_or_else(|| error("invalid MCP path grant"))?
-                    .into(),
-            )?;
-            let requested = cwd.join(path);
-            let path = requested.canonicalize()?;
-            // Preserve the requested spelling even when an intermediate
-            // directory is a link. Never pass traversal components to bwrap.
-            if cfg!(unix)
-                && requested != path
-                && !requested
-                    .components()
-                    .any(|c| c == std::path::Component::ParentDir)
-            {
-                aliases.push((requested, path.clone()));
-            }
-            if path.parent().is_none() {
-                return Err(error(
-                    "an MCP path grant must be more specific than the filesystem root",
-                ));
-            }
-            Ok(path)
-        })
-        .collect()
 }
 
 pub(crate) fn private_input(payload: &[u8]) -> io::Result<Stdio> {
@@ -1207,6 +1078,9 @@ pub struct Mcp {
 }
 
 impl Mcp {
+    pub(super) fn connected(&self) -> usize {
+        self.servers.len()
+    }
     pub fn open(task: &Task, cwd: &Path, deadline: Instant) -> io::Result<Self> {
         Self::open_servers(task, cwd, deadline, None)
     }

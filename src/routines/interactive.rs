@@ -106,7 +106,7 @@ impl<'a> InteractiveTools<'a> {
             groups.retain(|group| matches!(group.as_str(), "read" | "web"));
         }
         if ui.options.sandbox_read_only {
-            groups.retain(|group| group != "edit");
+            groups.retain(|group| group != "edit" && group != "mcp");
         }
         if !groups.iter().any(|group| group == "read") {
             groups.push("read".into());
@@ -164,40 +164,60 @@ impl<'a> InteractiveTools<'a> {
         };
         let config = crate::config::Config::load()?;
         let network = !config.isolate_network();
-        let mut shell = String::new();
-        #[cfg(windows)] shell.push_str(" Use Windows PowerShell for commands and Windows paths. Sandboxed file tools are limited to the workspace.");
+        let full = task.access == "full-access";
+        let profile = if full {
+            "Full access"
+        } else if config.strict() {
+            "Strict"
+        } else {
+            "Developer"
+        };
+        let mut system = format!(
+            "Platform: {}\nWorkspace: {}\nMode: {}\nAccess: {profile}\nTrusted MCP connected: {}",
+            std::env::consts::OS,
+            workspace.display(),
+            ui.mode,
+            mcp.connected()
+        );
         if task.tools.iter().any(|group| group == "commands") {
-            if task.access != "full-access" {
-                shell.push_str(crate::sandbox::scope_guidance());
-                if !network {
-                    shell.push_str(" Shell networking is disabled in this sandbox.");
-                }
-                #[cfg(unix)]
-                if task.tools.iter().any(|group| group == "edit") {
-                    shell.push_str(" Ordinary workspace reads and writes are allowed. Reads may also reach outside the workspace, except protected credentials and agent data. Use default sandbox permissions for them. Protected metadata is restricted.");
+            system.push_str(&format!(
+                "\nShell: {}\nNetwork: {}",
+                if cfg!(windows) {
+                    "PowerShell"
                 } else {
-                    shell.push_str(" Shell writes are disabled. Reads may also reach outside the workspace, except protected credentials and agent data.");
+                    "Unix shell"
+                },
+                if full || network {
+                    "Enabled"
+                } else {
+                    "Offline"
+                }
+            ));
+            if !full {
+                if config.strict() {
+                    system.push_str(" Restricted filesystem.");
+                } else {
+                    system.push_str(crate::sandbox::scope_guidance());
+                }
+                if !config.strict() && cfg!(unix) && task.tools.iter().any(|g| g == "edit") {
+                    system.push_str(" Use installed toolchains, workspace and persistent $TMPDIR for builds and tests.");
+                } else if !task.tools.iter().any(|g| g == "edit") {
+                    system.push_str(" Workspace read-only.");
+                }
+                if network && github::executable().is_some() {
+                    system.push_str(" GitHub read broker: gh repo view OWNER/REPO or gh pr|issue|run view ID -R OWNER/REPO.");
                 }
                 if ui.approve.is_some() {
-                    shell.push_str(" For required access outside these limits, request require_escalated with a justification on the foreground shell call.");
-                } else {
-                    shell.push_str(" Interactive escalation is unavailable.");
+                    system.push_str(" External writes require foreground approval.");
                 }
             }
             if ui.approve.is_some() {
-                shell.push(' ');
-                shell.push_str(crate::user_shell::GUIDANCE);
+                system.push(' ');
+                system.push_str(crate::user_shell::GUIDANCE);
             }
         }
-        let system = format!(
-            "Workspace: {}. Mode: {}. Access: {}.{}{}{}",
-            workspace.display(),
-            ui.mode,
-            task.access,
-            shell,
-            context,
-            skills.prompt
-        );
+        system.push_str(&context);
+        system.push_str(&skills.prompt);
         let recovery = RefCell::new(crate::recovery::Turn::new(&workspace, session)?);
         Ok(Self {
             workspace,
@@ -306,7 +326,10 @@ impl<'a> InteractiveTools<'a> {
         cancel: Option<&Cancellation>,
         announce: impl FnOnce(),
     ) -> io::Result<Option<Vec<ToolResult>>> {
-        if calls.len() < 2
+        if !crate::config::Config::load()?
+            .setting("permissions")
+            .is_null()
+            || calls.len() < 2
             || ui.mode == "manual"
             || !self.hooks.is_empty()
             || !self.task.tools.iter().any(|g| g == "read")
@@ -418,6 +441,26 @@ impl<'a> InteractiveTools<'a> {
         } else {
             None
         };
+        let requested = if requested.is_none()
+            && name == "run_command"
+            && ui.approve.is_some()
+            && !ui.options.sandbox_read_only
+            && self.task.access != "full-access"
+            && args["execution"] != "background"
+            && self.task.tools.iter().any(|t| t == "edit")
+            && permissions::external_write(
+                &self.workspace,
+                args["command"].as_str().unwrap_or_default(),
+            )? {
+            Some(
+                "This command targets a path outside the workspace and will run with host permissions.",
+            )
+        } else {
+            requested
+        };
+        if requested.is_some() && ui.options.sandbox_read_only {
+            return Ok(failure("Host escalation is unavailable in read-only mode."));
+        }
         if requested.is_some() && (name != "run_command" || args["execution"] == "background") {
             return Ok(failure(
                 "Escalation is available for foreground commands only.",
@@ -428,8 +471,40 @@ impl<'a> InteractiveTools<'a> {
         }
         let escalate = requested.is_some() && self.task.access != "full-access";
         let display_name = self.display_tool(name, args);
+        use permissions::Decision;
+        if ui.options.sandbox_read_only
+            && (name.starts_with("mcp_")
+                || name.ends_with("mcp_resource")
+                || name.starts_with("list_mcp_"))
+        {
+            return Ok(failure(
+                "Native MCP invocation is disabled in read-only mode.",
+            ));
+        }
+        let decision = permissions::check(
+            &self.workspace,
+            &self.task,
+            &self.session,
+            &display_name,
+            args,
+        )?;
+        if decision == Decision::Deny {
+            return Ok(failure("Denied by user permission policy."));
+        }
         // A session approval for one catalog tool must never authorize the dispatcher.
-        let key = if edit {
+        let command_key = if decision == Decision::ConfirmCommand && !escalate {
+            Some(permissions::command_key(
+                &self.workspace,
+                &self.task,
+                name,
+                args,
+            )?)
+        } else {
+            None
+        };
+        let key = if let Some(key) = command_key.as_deref() {
+            key
+        } else if edit {
             "session_edits"
         } else if name == "mcp_invoke" {
             &display_name
@@ -437,6 +512,8 @@ impl<'a> InteractiveTools<'a> {
             name
         };
         let needs_approval = escalate
+            || decision == Decision::Ask
+            || (command_key.is_some() && !self.approvals.borrow().contains(key))
             || (!self.approvals.borrow().contains(key)
                 && match ui.mode {
                     "manual" => ui.approve.is_some() || mutation,
@@ -503,25 +580,41 @@ impl<'a> InteractiveTools<'a> {
                 reason: crate::terminal_text(requested.unwrap_or_default()),
                 tool: if escalate {
                     "request_full_access"
-                } else if name == "mcp_invoke" {
+                } else if name == "mcp_invoke" || command_key.is_some() {
                     key
                 } else {
                     name
                 }
                 .into(),
-                choices: if escalate {
+                choices: if escalate || decision == Decision::Ask {
                     vec![
                         ("yes".into(), "Run once".into()),
                         ("no".into(), "Cancel".into()),
                     ]
                 } else {
-                    approval_choices(edit)
+                    if command_key.is_some() {
+                        vec![
+                            ("yes".into(), "Run once".into()),
+                            (
+                                "always".into(),
+                                "Allow this exact command for this session".into(),
+                            ),
+                            (
+                                "remember".into(),
+                                "Always allow this exact command in this workspace".into(),
+                            ),
+                            ("no".into(), "Cancel".into()),
+                        ]
+                    } else {
+                        approval_choices(edit)
+                    }
                 },
             })?
             .as_deref()
             {
                 Some("once" | "allow" | "yes") => {}
-                Some("always") if !escalate => {
+                Some("remember") if command_key.is_some() => permissions::remember(key)?,
+                Some("always") if !escalate && decision != Decision::Ask => {
                     self.approvals.borrow_mut().insert(key.into());
                 }
                 _ => {
@@ -534,6 +627,12 @@ impl<'a> InteractiveTools<'a> {
         }
         if let Some(cancel) = cancel {
             cancel.check()?;
+        }
+        if escalate && args["sandbox_permissions"] != "require_escalated" {
+            let mut approved = args.clone();
+            approved["sandbox_permissions"] = json!("require_escalated");
+            approved["justification"] = json!(requested);
+            reviewed = Some(approved);
         }
         let args = reviewed.as_ref().unwrap_or(args);
         if matches!(name, "plan" | "remember") {
@@ -659,6 +758,7 @@ impl<'a> InteractiveTools<'a> {
                 &self.task
             };
             native_tools::Tools::with_deadline(task, &self.workspace, self.deadline(), self.network)
+                .reviewed(&self.session)
                 .call_cancellable(name, args, cancel, Some(stream))
         };
         if let Some(pending) = pending

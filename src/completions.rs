@@ -68,7 +68,9 @@ fn candidates(words: &[&str]) -> Vec<String> {
         }
         "--mcp" => return local("servers"),
         "--skills" => return local("skills"),
-        "--sandbox" => return list("read-only workspace-write danger-full-access"),
+        "--sandbox" => {
+            return list("strict developer read-only workspace-write danger-full-access");
+        }
         "--mode" => return list("auto manual accept plan"),
         "--access" => return list("sandboxed full-access"),
         "--tools" => return list("all none read edit commands web mcp agents"),

@@ -32,6 +32,7 @@ pub enum Event {
     },
     Choice {
         title: String,
+        review: Option<String>,
         options: Vec<Vec<String>>,
         selected: String,
         footer: String,
@@ -136,7 +137,7 @@ impl Bridge {
     ) -> mpsc::Sender<Value> {
         let (send, receive) = mpsc::channel::<Value>();
         std::thread::spawn(move || {
-            finished(self.dispatch(&mut |response| {
+            let result = self.dispatch(&mut |response| {
                 if matches!(response, Event::CheckCancel) {
                     return match receive.try_recv() {
                         Ok(_) | Err(mpsc::TryRecvError::Disconnected) => Err(io::Error::new(
@@ -156,7 +157,23 @@ impl Bridge {
                 } else {
                     Ok(None)
                 }
-            }));
+            });
+            if self.command == "mcp"
+                && matches!(
+                    self.args.split_whitespace().next(),
+                    Some("enable" | "trust")
+                )
+                && let Err(err) = &result
+            {
+                event(Event::Popup {
+                    title: "MCP trust review".into(),
+                    text: err.to_string(),
+                    detail: None,
+                });
+                finished(Ok(()));
+            } else {
+                finished(result);
+            }
         });
         send
     }
@@ -172,7 +189,14 @@ impl Bridge {
         let mut inputs = inputs.into_iter();
         self.dispatch(&mut |response| {
             match response {
-                Event::Choice { title, options, .. } => {
+                Event::Choice {
+                    title,
+                    options,
+                    review,
+                    ..
+                } => {
+                    let title =
+                        review.map_or_else(|| title.clone(), |text| format!("{title}\n{text}"));
                     if let Some(key) = choices.next() {
                         if options.iter().any(|row| row[0] == key) {
                             return Ok(Some(key));
@@ -334,11 +358,36 @@ impl Bridge {
                         })?;
                         notice(io, "Saved MCP servers. Enable them in /mcp.")?;
                     }
-                    "enable" | "disable" | "test" | "login" | "token" | "logout" | "remove" => {
+                    "trust" | "revoke" | "enable" | "disable" | "test" | "login" | "token"
+                    | "logout" | "remove" => {
                         let (definition, _) = servers
                             .get(&name)
                             .ok_or_else(|| err("MCP server not found"))?;
                         match action.as_str() {
+                            "revoke" => {
+                                extensions::trust::save(&name, None, false)?;
+                                notice(io, "Native trust revoked")?;
+                            }
+                            "trust" | "enable"
+                                if action == "trust" || definition["_native_trusted"] != true =>
+                            {
+                                let (review, id) =
+                                    extensions::trust::review(definition, &self.workspace)?;
+                                let choice = io(Event::Choice {
+                                    title: "Trust this MCP server?".into(),
+                                    review: Some(review),
+                                    selected: "cancel".into(),
+                                    footer: String::new(),
+                                    options: vec![
+                                        row("cancel", "Cancel", ""),
+                                        row("enable", "Trust and Enable", ""),
+                                        row("trust", "Trust Only", ""),
+                                    ],
+                                })?;
+                                if let Some(choice @ ("enable" | "trust")) = choice.as_deref() {
+                                    extensions::trust::save(&name, Some(id), choice == "enable")?;
+                                }
+                            }
                             "test" => {
                                 let count = extensions::test_server(
                                     definition,
@@ -354,9 +403,12 @@ impl Bridge {
                                     ));
                                 }
                                 toggle("mcp_enabled", &name, action == "enable")?;
-                                notice(io, format!("{name}: {}d", action))?;
+                                if action == "disable" {
+                                    notice(io, format!("{name}: disabled"))?;
+                                }
                             }
                             "login" => {
+                                extensions::trust::check(definition, &self.workspace)?;
                                 if definition["_plugin_untrusted"] == true {
                                     return Err(err("trust the plugin before signing in"));
                                 }
@@ -428,7 +480,9 @@ impl Bridge {
                                     == Some("yes")
                                 {
                                     Config::edit_extensions(|extensions| {
-                                        for key in ["mcp_servers", "mcp_enabled"] {
+                                        for key in
+                                            ["mcp_servers", "mcp_enabled", "native_mcp_trust"]
+                                        {
                                             extension_map(extensions, key)?.remove(&name);
                                         }
                                         Ok(())
@@ -441,7 +495,7 @@ impl Bridge {
                     }
                     _ => {
                         return Err(err(
-                            "use /mcp [add | import | test | login | token | logout | enable | disable | remove]",
+                            "use /mcp [add | import | trust | revoke | test | login | token | logout | enable | disable | remove]",
                         ));
                     }
                 }
@@ -606,6 +660,7 @@ fn choose(
     }
     io(Event::Choice {
         title: title.into(),
+        review: None,
         options,
         selected: String::new(),
         footer: String::new(),

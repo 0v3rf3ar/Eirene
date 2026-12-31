@@ -89,6 +89,7 @@ pub fn sandbox_status(
 }
 
 pub struct Tools<'a> {
+    reviewed_session: Option<&'a str>,
     workspace: &'a Path,
     task: &'a Task,
     deadline: Instant,
@@ -96,11 +97,16 @@ pub struct Tools<'a> {
 }
 
 impl<'a> Tools<'a> {
+    pub(super) fn reviewed(mut self, session: &'a str) -> Self {
+        self.reviewed_session = Some(session);
+        self
+    }
     pub fn new(task: &'a Task, workspace: &'a Path) -> Self {
         Self {
             workspace,
             task,
             deadline: Instant::now() + Duration::from_secs(task.timeout.into()),
+            reviewed_session: None,
             network: false,
         }
     }
@@ -115,6 +121,7 @@ impl<'a> Tools<'a> {
             task,
             workspace,
             deadline,
+            reviewed_session: None,
             network,
         }
     }
@@ -207,13 +214,13 @@ impl<'a> Tools<'a> {
             #[cfg(windows)]
             {
                 shell["description"] = json!(
-                    "Run PowerShell in an AppContainer snapshot unless full access is granted. Prefer read, glob, grep and enabled edit tools to avoid staging. Missing tools or staging limits alone do not justify host access."
+                    "Run PowerShell in the active profile. AppContainer stages workspace changes until exit."
                 );
             }
             #[cfg(unix)]
             {
                 shell["description"] = json!(
-                    "Run in workspace or workdir with Bash pipefail. Guard expected failures with if or ||. Use require_escalated with justification only for interactive approval. Timed-out commands continue in background."
+                    "Run in workspace or workdir with Bash pipefail. Guard expected failures with if or ||. Timed-out commands continue in background."
                 );
             }
             shell["parameters"]["properties"]["timeout"] = json!({"type":"integer","minimum":1,"maximum":3600000,"description":"Timeout in milliseconds"});
@@ -249,6 +256,23 @@ impl<'a> Tools<'a> {
         cancel: Option<&crate::cancellation::Cancellation>,
         stream: Option<&dyn Fn(&str)>,
     ) -> crate::providers::ToolResult {
+        if self.reviewed_session.is_none() {
+            use super::permissions::{Decision, check};
+            let result = check(self.workspace, self.task, &self.task.id, name, params);
+            if !matches!(result, Ok(Decision::Default | Decision::Allow)) {
+                return crate::providers::ToolResult {
+                    error: true,
+                    image: None,
+                    output: match result {
+                        Ok(Decision::Ask | Decision::ConfirmCommand) => {
+                            "Interactive permission required.".into()
+                        }
+                        Err(e) => e.to_string(),
+                        _ => "Denied by user permission policy.".into(),
+                    },
+                };
+            }
+        }
         if name == "read_image" {
             return match self.image(params["path"].as_str().unwrap_or_default(), cancel) {
                 Ok(image) => crate::providers::ToolResult {
@@ -403,6 +427,7 @@ impl<'a> Tools<'a> {
                     workspace: self.workspace,
                     task: &child,
                     deadline: self.deadline,
+                    reviewed_session: None,
                     network: false,
                 };
                 let mut output = String::new();
@@ -455,6 +480,19 @@ impl<'a> Tools<'a> {
                 if !working.is_dir() {
                     return Err(error(format!("{} is not a directory", working.display())));
                 }
+                if self.network
+                    && !full
+                    && name == "run_command"
+                    && params["execution"] != "background"
+                    && let Some(mut cmd) = github::read(script, self.workspace)
+                {
+                    return scheduler::checked_streaming(
+                        &mut cmd,
+                        timeout.min(self.deadline.saturating_duration_since(Instant::now())),
+                        cancel,
+                        stream,
+                    );
+                }
                 #[cfg(windows)]
                 if full && crate::sandbox::escalation(params)?.is_some() {
                     let mut cmd = Command::new(crate::sandbox::powershell_path()?);
@@ -476,6 +514,17 @@ impl<'a> Tools<'a> {
                         Err(error(format!("{status}\n{output}")))
                     };
                 }
+                #[cfg(unix)]
+                let mut command = crate::sandbox::session_shell(
+                    self.workspace,
+                    &working,
+                    script,
+                    self.allowed("edit"),
+                    self.network,
+                    full,
+                    self.reviewed_session.or(Some(&self.task.id)),
+                )?;
+                #[cfg(windows)]
                 let mut command = crate::sandbox::unix_shell(
                     self.workspace,
                     &working,

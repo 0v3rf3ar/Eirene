@@ -321,6 +321,12 @@ def run(binary: Path, base: Path, trace=False, large=False) -> None:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 (home / "config.json").write_text(json.dumps({
+                    "isolate_network": True,
+                    # Exercise kernel confinement after permission preflight.
+                    "permissions": [
+                        {"action": "allow", "tool": "run_command", "pattern": '*rm "$scratch"*'},
+                        {"action": "allow", "tool": "run_command", "pattern": "*deny rm .git/protected*"},
+                    ],
                     "connection": {"provider": "ollama-local", "model": "fixture", "providers": {
                         "ollama-local": {"request_compression": "off", "window_limits": {"fixture":65536},
                                          "base_url": f"http://127.0.0.1:{server.server_port}"},

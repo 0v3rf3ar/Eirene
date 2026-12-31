@@ -168,16 +168,25 @@ def check(binary: Path) -> None:
         config.write_text(json.dumps(settings))
         (home / "skills").mkdir()
         (home / "skills" / "fixture.md").write_text("Test skill instructions")
-        task.update(workspace="worktree", access="full-access", tools=["read", "edit", "mcp"],
+        # Native approval belongs to this workspace. A disposable checkout gets no inherited trust.
+        subprocess.run([binary, "mcp", "trust", "fixture"], cwd=workspace, env=env,
+                       input="1\n", text=True, check=True, capture_output=True)
+        task.update(workspace="project", access="full-access", tools=["read", "edit", "mcp"],
                     mcp_servers=["fixture"], skills=["fixture"], env={}, retries=0)
+        registry.write_text(json.dumps([task]))
+        native = json.loads(cli("--task", task_id, "--json"))
+        assert native["ok"], native
+        assert (workspace / "created.txt").read_text() == "native write"
+        (workspace / "created.txt").unlink()
+        task.update(workspace="worktree", tools=["read", "edit"], mcp_servers=[])
         registry.write_text(json.dumps([task]))
         cli(*choose, "run")
         for _ in range(100):
             outputs = sorted((home / "task-outputs" / task_id).glob("*.json"))
-            if len(outputs) == 3:
+            if len(outputs) == 4:
                 break
             time.sleep(0.05)
-        assert len(outputs) == 3
+        assert len(outputs) == 4
         worktree_result = json.loads(outputs[-1].read_text())
         assert worktree_result["ok"], worktree_result
         worktree = Path(worktree_result["worktree"])
@@ -237,7 +246,8 @@ def check(binary: Path) -> None:
         cli("-p", "/skills disable fixture")
         assert json.loads(config.read_text())["extensions"]["skills"]["fixture"] is False
         cli("-p", '/mcp add {"remote":{"url":"https://fixture.invalid/mcp"}}')
-        cli("-p", "/mcp enable remote")
+        subprocess.run([binary, "mcp", "trust", "remote"], cwd=workspace, env=env,
+                       input="1\n", text=True, check=True, capture_output=True)
         assert "1 tools available" in cli("-p", "/mcp test remote")
         result = json.loads(cli("-p", "Exercise native chat tools", "--mode", "auto", "--tools", "read,edit,mcp",
                                 "--mcp", "remote", "--skills", "none", "--max-steps", "4", "--json"))
@@ -422,6 +432,13 @@ def fixture_provider() -> None:
             assert any(row["role"] == "tool" and "old_string must match" in row["content"] for row in messages)
             assert any(row["role"] == "tool" and "Updated 1 files" in row["content"] for row in messages)
             reply = {"role":"assistant","content":"Native chat completed."}
+    elif tools == {"read", "glob", "grep", "edit", "write"}:
+        if messages[-1]["role"] == "user":
+            reply = {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "write", "arguments": {"path": "created.txt", "content": "native write"}}},
+            ]}
+        else:
+            reply = {"role": "assistant", "content": "Native routine completed."}
     elif "mcp_0_0" in tools:
         assert tools == {"read", "glob", "grep", "edit", "write", "mcp_0_0"}
         assert "Test skill instructions" in messages[0]["content"]
