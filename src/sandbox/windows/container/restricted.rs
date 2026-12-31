@@ -260,3 +260,125 @@ fn restricted_workspace_access() -> io::Result<()> {
     assert!(!parent.path().join("outside").exists());
     Ok(())
 }
+
+// Test the actual primary token in a new process. Keep this separate from
+// the impersonation checks: a process needs loader and child-process access.
+fn run_fixture(restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::*;
+    let exe = dir.join("unknown-compiler.exe");
+    fs::copy(std::env::current_exe()?, &exe)?;
+    let app = wide(exe.to_str().unwrap());
+    let cwd = wide(dir.to_str().unwrap());
+    let mut command = wide(format!(
+        "\"{}\" restricted_process_child --ignored --test-threads=1",
+        exe.display()
+    ));
+    let environment = wide(format!(
+        "EIRENE_TEST_CHILD=1\0SystemRoot={}\0TEMP={}\0TMP={}\0",
+        std::env::var("SystemRoot").unwrap(),
+        dir.display(),
+        dir.display()
+    ));
+    // SAFETY: all arguments outlive creation, no handles are inherited, and
+    // the child's initial thread remains suspended until assignment succeeds.
+    unsafe {
+        let raw = CreateJobObjectW(null(), null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(SetInformationJobObject(
+            job.as_raw_handle(),
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of_val(&limits) as u32,
+        ))?;
+        let mut startup = STARTUPINFOW::default();
+        startup.cb = size_of_val(&startup) as u32;
+        let mut pi = PROCESS_INFORMATION::default();
+        check(CreateProcessAsUserW(
+            restricted.as_raw_handle(),
+            app.as_ptr(),
+            command.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast(),
+            cwd.as_ptr(),
+            &startup,
+            &mut pi,
+        ))?;
+        let process = OwnedHandle::from_raw_handle(pi.hProcess);
+        let thread = OwnedHandle::from_raw_handle(pi.hThread);
+        check(AssignProcessToJobObject(
+            job.as_raw_handle(),
+            process.as_raw_handle(),
+        ))
+        .inspect_err(|_| {
+            TerminateProcess(process.as_raw_handle(), 125);
+        })?;
+        if ResumeThread(thread.as_raw_handle()) == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+        assert_eq!(
+            WaitForSingleObject(process.as_raw_handle(), 30000),
+            WAIT_OBJECT_0
+        );
+        let mut code = 0;
+        check(GetExitCodeProcess(process.as_raw_handle(), &mut code))?;
+        assert_eq!(code, 0, "restricted process status {code:#x}");
+    }
+    Ok(())
+}
+
+#[test]
+fn restricted_process_tree() -> io::Result<()> {
+    let parent = tempfile::tempdir()?;
+    let dir = parent.path().join("real project λ");
+    fs::create_dir(&dir)?;
+    fs::write(parent.path().join("credential"), b"secret")?;
+    let scope = grant_empty(&dir)?;
+    let restricted = token(&scope)?;
+    run_fixture(&restricted, &dir)?;
+    assert_eq!(fs::read(dir.join("child-proof"))?, b"ok");
+    assert_eq!(fs::read(dir.join("grandchild-proof"))?, b"ok");
+    assert!(!parent.path().join("escape").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "invoked only with a restricted primary token by restricted_process_tree"]
+fn restricted_process_child() -> io::Result<()> {
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    let mut member = 0;
+    let mut raw = null_mut();
+    unsafe {
+        check(IsProcessInJob(GetCurrentProcess(), null_mut(), &mut member))?;
+        assert_ne!(member, 0);
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw))?;
+        let current = OwnedHandle::from_raw_handle(raw);
+        assert_ne!(IsTokenRestricted(current.as_raw_handle()), 0);
+    }
+    assert_eq!(
+        File::open("../credential").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        File::create("../escape").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    if std::env::var("EIRENE_TEST_CHILD").as_deref() == Ok("1") {
+        fs::write("child-proof", b"ok")?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .env("EIRENE_TEST_CHILD", "2")
+            .args(["restricted_process_child", "--ignored", "--test-threads=1"])
+            .status()?;
+        assert!(status.success());
+    } else {
+        fs::write("grandchild-proof", b"ok")?;
+    }
+    Ok(())
+}
