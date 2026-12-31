@@ -305,6 +305,15 @@ fn capture_group(
     let started = std::time::Instant::now();
     #[cfg(unix)]
     let mut backgrounded = false;
+    // On Linux a pidfd wakes as soon as the child exits. Older kernels
+    // retain the timed wait with the same cancellation and output checks.
+    #[cfg(target_os = "linux")]
+    let exit_fd = {
+        use std::os::fd::{FromRawFd, OwnedFd};
+        // SAFETY: the syscall returns a new descriptor on success.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0u32) };
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as i32) })
+    };
     let result = loop {
         if let Some(cancel) = cancel
             && let Err(error) = cancel.check()
@@ -386,7 +395,21 @@ fn capture_group(
             };
             break Err(io::Error::new(io::ErrorKind::TimedOut, message));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        let delay = Duration::from_millis(10).min(limit.saturating_sub(started.elapsed()));
+        #[cfg(target_os = "linux")]
+        if let Some(fd) = &exit_fd {
+            let mut poll = libc::pollfd {
+                fd: std::os::fd::AsRawFd::as_raw_fd(fd),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid entry, with the descriptor held across poll.
+            if unsafe { libc::poll(&mut poll, 1, delay.as_nanos().div_ceil(1_000_000) as i32) } >= 0
+            {
+                continue;
+            }
+        }
+        std::thread::sleep(delay);
     };
     #[cfg(unix)]
     if !backgrounded {

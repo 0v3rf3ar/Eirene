@@ -705,23 +705,22 @@ fn sandbox_command(
     // workspace bind. Run it behind a small host-side wrapper that removes
     // those empty directories again once the sandbox exits. The wrapper uses
     // the verified launcher path rather than a fresh PATH lookup.
-    let mut wrapper = format!("{} \"$@\"\nrc=$?\n", shell_quote(&exe));
-    if !plan.created.is_empty() {
-        wrapper.push_str("for d in");
+    let mut cmd = if plan.created.is_empty() {
+        Command::new(&exe)
+    } else {
+        // Pass the launcher as an argument, including non-UTF-8 paths. One
+        // rmdir invocation attempts every empty mount point in order.
+        let mut wrapper = String::from("\"$@\"\nrc=$?\n/bin/rmdir --");
         for target in &plan.created {
             wrapper.push(' ');
             wrapper.push_str(&shell_quote(target));
         }
-        wrapper.push_str("; do /bin/rmdir \"$d\" 2>/dev/null || true; done\n");
-    }
-    wrapper.push_str("exit $rc\n");
-
-    let mut cmd = Command::new("/bin/sh");
-    cmd.arg("-c")
-        .arg(wrapper)
-        .arg("eirene")
-        .args(&args)
-        .arg("--");
+        wrapper.push_str(" 2>/dev/null || true\nexit $rc\n");
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(wrapper).arg("eirene").arg(&exe);
+        command
+    };
+    cmd.args(&args).arg("--");
     cmd.env_clear();
     filtered_environment(&mut cmd);
     cmd.current_dir(&workspace);
