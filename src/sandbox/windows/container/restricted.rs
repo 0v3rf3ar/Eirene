@@ -205,7 +205,22 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
             &mut size,
         ))?;
     }
-    let scope = [profile.0, users.as_mut_ptr().cast()].map(|sid| SID_AND_ATTRIBUTES {
+    let mut ordinary = [0u32; 18];
+    let mut size = size_of_val(&ordinary) as u32;
+    unsafe {
+        check(CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            null_mut(),
+            ordinary.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+    }
+    let scope = [
+        profile.0,
+        users.as_mut_ptr().cast(),
+        ordinary.as_mut_ptr().cast(),
+    ]
+    .map(|sid| SID_AND_ATTRIBUTES {
         Sid: sid,
         Attributes: 0,
     });
