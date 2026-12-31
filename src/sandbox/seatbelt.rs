@@ -12,6 +12,14 @@ fn seatbelt_escape(path: &Path) -> io::Result<String> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn runtime(out: &mut String, path: &Path) -> io::Result<()> {
+    // venv, dyld and package managers stat each ancestor when resolving
+    // generated executable paths. Permit only those directory entries.
+    for parent in path.ancestors().skip(1).take(3) {
+        out.push_str(&format!(
+            "(allow file-read-metadata (literal \"{}\"))\n",
+            seatbelt_escape(parent)?
+        ));
+    }
     rule(out, "allow file-read* file-write*", path)
 }
 

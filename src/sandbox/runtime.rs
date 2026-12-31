@@ -171,7 +171,11 @@ done"#,
         r#"set -eu
 test "$(cat "$TMPDIR/program")" = hello
 if command -v python3; then
- python3 -m venv "$TMPDIR/venv"
+ if ! python3 -m venv "$TMPDIR/venv"; then
+   # venv captures ensurepip stderr. Print the underlying error for CI.
+   "$TMPDIR/venv/bin/python" -m ensurepip --upgrade --default-pip -v
+   exit 1
+ fi
  python3 - <<'WHEEL'
 from zipfile import ZipFile
 with ZipFile("localfixture-1.0-py3-none-any.whl","w") as wheel:
