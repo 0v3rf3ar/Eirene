@@ -1613,7 +1613,9 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
                 for line in picked.read_text().splitlines()
             )
             (home / "release-queue").touch()
-            bottom = wait_for(terminal, b"answer queued two", "✻".encode())
+            bottom = wait_for(terminal, b"answer queued two", "✻".encode(),
+                              sequence=rb"answer queued two.*?\x1b\[\?2026l")
+            bottom = bottom[bottom.rfind(b"\x1b[?2026h", 0, bottom.rfind(b"answer queued two")):]
             bar_cells = re.findall(
                 rb"\x1b\[(\d+);(\d+)H\x1b\[[0-9;]*m" + "█".encode(), bottom
             )
@@ -1656,6 +1658,8 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             (workspace / "scratch.txt").write_text("untracked\n")
             status_command = [*git_command, "status", "--porcelain=v1"]
             before = subprocess.check_output(status_command)
+            # Show all four files including their review actions before testing scrolling.
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 48, 100, 0, 0))
             os.write(terminal, b"/diff\r")
             docked = wait_for(terminal, b"scratch.txt (untracked)", b"4 files changed +1 -0",
                               b"+ fixture changed", b"manual mode", "▏".encode())
@@ -1664,13 +1668,17 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             wait_for(terminal, f"ⓘ {str(workspace)[:28]}".encode())
             (workspace / "tracked.txt").write_text("fixture refreshed\n")
             wait_for(terminal, b"+ fixture refreshed")
-            os.write(terminal, b"/diff off\r")
+            os.write(terminal, b"/diff off")
+            wait_for(terminal, b"/diff off")
+            os.write(terminal, b"\r")
             closed = wait_for(terminal, b"\x1b[2J", b"manual mode")
             assert b"files changed" not in closed
-            os.write(terminal, b"/diff on\r")
-            wait_for(terminal, b"+ fixture refreshed")
+            os.write(terminal, b"/diff on")
+            wait_for(terminal, b"/diff on")
+            os.write(terminal, b"\r")
+            wait_for(terminal, b"+ fixture refreshed", b"scratch.txt (untracked)", b"manual mode")
             fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 99, 0, 0))
-            wait_for(terminal, "diff→".encode(), b"manual mode")
+            wait_for(terminal, "diff→".encode(), b"manual mode", b"\x1b[30;4H")
             os.write(terminal, b"\x1b[15~")
             wait_for(terminal, "← chat".encode(), b"+ fixture refreshed")
             fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
