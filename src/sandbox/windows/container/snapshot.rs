@@ -1,11 +1,41 @@
 use super::*;
 use std::{
-    hash::{BuildHasher, RandomState},
+    hash::{BuildHasher, Hasher, RandomState},
     os::windows::fs::MetadataExt,
 };
 // None records a directory, including empty directories.
 type Index = BTreeMap<PathBuf, Option<u64>>;
 const LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+// Keep staging memory bounded independently of artifact size. Use identical
+// block boundaries for files and in-memory sync data, even on short reads.
+fn fingerprint(
+    state: &RandomState,
+    mut input: impl Read,
+    mut output: impl Write,
+    size: u64,
+    budget: u64,
+    buffer: &mut [u8],
+) -> io::Result<u64> {
+    if size > budget {
+        return Err(staging_limit());
+    }
+    assert!(!buffer.is_empty());
+    let mut hash = state.build_hasher();
+    hash.write_u64(size);
+    let mut left = size;
+    while left > 0 {
+        let count = left.min(buffer.len() as u64) as usize;
+        input.read_exact(&mut buffer[..count])?;
+        hash.write(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+        left -= count as u64;
+    }
+    if input.read(&mut [0])? != 0 {
+        return Err(io::Error::other("Concurrent workspace edit"));
+    }
+    Ok(hash.finish())
+}
+
 fn staging_limit() -> io::Error {
     io::Error::other(
         "Windows sandbox snapshot exceeds 1 GiB. Use native read, glob, grep or enabled edit tools, or reduce the workspace size.",
@@ -18,6 +48,7 @@ pub(super) struct Snapshot {
     writable: Vec<Grant>,
     hash: RandomState,
     remaining: u64,
+    buffer: Vec<u8>,
 }
 impl Drop for Snapshot {
     fn drop(&mut self) {
@@ -41,6 +72,7 @@ impl Snapshot {
             writable: Vec::new(),
             hash: RandomState::new(),
             remaining: LIMIT_BYTES,
+            buffer: vec![0; 64 * 1024],
         })
     }
     fn scan(
@@ -78,24 +110,25 @@ impl Snapshot {
             }
         } else {
             let file = checked_open(src, false)?;
-            // Reject oversized artifacts before allocating or copying their contents.
-            // Retain the bounded read and actual byte count in case the file grows.
-            if file.metadata()?.len() > self.remaining {
+            let size = file.metadata()?.len();
+            if size > self.remaining {
                 return Err(staging_limit());
             }
-            let mut data = Vec::new();
-            file.take(self.remaining + 1).read_to_end(&mut data)?;
-            self.remaining = self
-                .remaining
-                .checked_sub(data.len() as u64)
-                .ok_or_else(staging_limit)?;
-            if let Some(to) = dest {
-                fs::write(to, &data)?;
-            }
-            index.insert(
-                dest.unwrap_or(src).to_owned(),
-                Some(self.hash.hash_one(&data)),
-            );
+            let mut output = dest.map(File::create_new).transpose()?;
+            let sink: &mut dyn Write = match &mut output {
+                Some(file) => file,
+                None => &mut io::sink(),
+            };
+            let hash = fingerprint(
+                &self.hash,
+                file,
+                sink,
+                size,
+                self.remaining,
+                &mut self.buffer,
+            )?;
+            self.remaining -= size;
+            index.insert(dest.unwrap_or(src).to_owned(), Some(hash));
         }
         Ok(())
     }
@@ -193,7 +226,15 @@ impl Snapshot {
                 checked_open(&file, false)?
                     .take(LIMIT_BYTES + 1)
                     .read_to_end(&mut bytes)?;
-                if Some(self.hash.hash_one(&bytes)) != hash {
+                if Some(fingerprint(
+                    &self.hash,
+                    bytes.as_slice(),
+                    io::sink(),
+                    bytes.len() as u64,
+                    LIMIT_BYTES,
+                    &mut self.buffer,
+                )?) != hash
+                {
                     return Err(denied());
                 }
                 if let Some(expected) = old {
@@ -221,12 +262,18 @@ impl Snapshot {
         }
         Ok(())
     }
-    fn unchanged(&self, path: &Path, expected: u64) -> io::Result<()> {
-        let mut bytes = Vec::new();
-        open(path, false, false)?
-            .take(LIMIT_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        if self.hash.hash_one(&bytes) != expected {
+    fn unchanged(&mut self, path: &Path, expected: u64) -> io::Result<()> {
+        let file = open(path, false, false)?;
+        let size = file.metadata()?.len();
+        if fingerprint(
+            &self.hash,
+            file,
+            io::sink(),
+            size,
+            LIMIT_BYTES,
+            &mut self.buffer,
+        )? != expected
+        {
             return Err(io::Error::other("Concurrent workspace edit"));
         }
         Ok(())
@@ -259,4 +306,49 @@ fn pin(
         check_protected(&path, protected)?;
     }
     Ok((path, pins))
+}
+
+#[test]
+fn snapshot_stream_checks_length_budget_and_contents() -> io::Result<()> {
+    let state = RandomState::new();
+    let mut buffer = vec![0; 64 * 1024];
+    let data = vec![42; buffer.len() * 3 + 7];
+    let size = data.len() as u64;
+    let mut staged = Vec::new();
+    let expected = fingerprint(
+        &state,
+        data.as_slice(),
+        &mut staged,
+        size,
+        size,
+        &mut buffer,
+    )?;
+    assert_eq!(staged, data);
+    let mut verify = |size, budget| {
+        fingerprint(
+            &state,
+            staged.as_slice(),
+            io::sink(),
+            size,
+            budget,
+            &mut buffer,
+        )
+    };
+    assert_eq!(verify(size, size)?, expected);
+    assert!(verify(size, size - 1).is_err());
+    assert!(verify(size + 1, size + 1).is_err());
+    assert!(verify(size - 1, size).is_err());
+    staged[65536] ^= 1;
+    assert_ne!(
+        fingerprint(
+            &state,
+            staged.as_slice(),
+            io::sink(),
+            size,
+            size,
+            &mut buffer
+        )?,
+        expected
+    );
+    Ok(())
 }

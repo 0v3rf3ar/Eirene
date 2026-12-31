@@ -80,6 +80,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests
+      - run: cargo test --locked --bin eirene snapshot_stream_checks_length_budget_and_contents
       - if: ${{ !cancelled() }}
         run: cargo test --locked --bin eirene restricted_workspace_access -- --nocapture
       - if: ${{ !cancelled() }}
