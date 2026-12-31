@@ -2,6 +2,10 @@ name: Windows runtime
 on:
   workflow_dispatch:
     inputs:
+      probe_only:
+        description: Run restricted-token boundary tests without packaging
+        type: boolean
+        default: false
       packages:
         description: Build and test downloadable Windows installers without publishing a release
         type: boolean
@@ -9,8 +13,20 @@ on:
 permissions:
   contents: read
 jobs:
+  restricted:
+    if: inputs.probe_only
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked --manifest-path scripts/windows-probe/Cargo.toml --lib -- --nocapture
   packages:
-    if: github.event_name == 'workflow_dispatch' && inputs.packages
+    if: github.event_name == 'workflow_dispatch' && inputs.packages && !inputs.probe_only
     strategy:
       fail-fast: false
       matrix:
@@ -46,7 +62,7 @@ jobs:
           compression-level: 0
 
   sandbox:
-    if: github.event_name != 'workflow_dispatch' || !inputs.packages
+    if: github.event_name != 'workflow_dispatch' || (!inputs.packages && !inputs.probe_only)
     strategy:
       fail-fast: false
       matrix:

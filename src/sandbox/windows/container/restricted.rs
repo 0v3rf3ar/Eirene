@@ -1,4 +1,71 @@
-use super::*;
+#![cfg(all(windows, test))]
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    path::PathBuf,
+    process::Command,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::{Authorization::*, *},
+    Storage::FileSystem::*,
+    System::Threading::*,
+};
+
+fn wide(value: impl AsRef<str>) -> Vec<u16> {
+    value.as_ref().encode_utf16().chain([0]).collect()
+}
+
+#[track_caller]
+fn check(success: i32) -> io::Result<()> {
+    if success == 0 {
+        let err = io::Error::last_os_error();
+        return Err(io::Error::other(format!(
+            "{}: {err}",
+            std::panic::Location::caller()
+        )));
+    }
+    Ok(())
+}
+
+struct Scope(PSID);
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        unsafe {
+            LocalFree(self.0.cast());
+        }
+    }
+}
+
+fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
+    assert!(fs::read_dir(path)?.next().is_none());
+    let bytes = uuid::Uuid::new_v4().as_u128();
+    let sid = format!(
+        "S-1-5-21-{}-{}-{}-{}",
+        bytes as u32,
+        (bytes >> 32) as u32,
+        (bytes >> 64) as u32,
+        (bytes >> 96) as u32
+    );
+    let mut ptr = null_mut();
+    // SAFETY: the returned SID is owned by Scope until token creation.
+    unsafe {
+        check(ConvertStringSidToSidW(wide(&sid).as_ptr(), &mut ptr))?;
+    }
+    let scope = Scope(ptr);
+    let exe = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
+    let output = Command::new(exe)
+        .arg(path)
+        .arg("/grant")
+        .arg(format!("*{sid}:(OI)(CI)M"))
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    Ok(scope)
+}
 use windows_sys::Win32::System::{Pipes::*, Registry::*};
 
 struct RegistryFixture(Vec<u16>);
@@ -27,7 +94,7 @@ impl RegistryFixture {
             RegCloseKey(key);
         }
         if disposition != REG_CREATED_NEW_KEY {
-            return Err(denied());
+            return Err(io::Error::other("Registry fixture already exists"));
         }
         Ok(Self(name))
     }
@@ -55,11 +122,11 @@ impl Drop for RegistryFixture {
 
 // Restrict reads and writes. WRITE_RESTRICTED would leave secrets readable.
 // The per-run SID is never a member of the unrestricted user token.
-fn token(profile: &Profile) -> io::Result<OwnedHandle> {
+fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     let mut source = null_mut();
     let mut result = null_mut();
     let scope = SID_AND_ATTRIBUTES {
-        Sid: profile.sid,
+        Sid: profile.0,
         Attributes: 0,
     };
     // SAFETY: both output handles are initialized only on success. The
@@ -83,7 +150,11 @@ fn token(profile: &Profile) -> io::Result<OwnedHandle> {
             &mut result,
         ))?;
         let result = OwnedHandle::from_raw_handle(result);
-        check(IsTokenRestricted(result.as_raw_handle()))?;
+        assert_ne!(
+            IsTokenRestricted(result.as_raw_handle()),
+            0,
+            "missing restricting SIDs"
+        );
         Ok(result)
     }
 }
@@ -95,9 +166,9 @@ fn restricted_workspace_access() -> io::Result<()> {
     let private = parent.path().join("credentials");
     fs::create_dir(&work)?;
     fs::write(&private, b"canary")?;
-    let profile = Profile::new()?;
+
     // Only change the ACL on the empty fixture, never an existing tree.
-    profile.grant(&work, true)?;
+    let profile = grant_empty(&work)?;
     let restricted = token(&profile)?;
     let registry = RegistryFixture::create()?;
     assert_eq!(
@@ -142,8 +213,8 @@ fn restricted_workspace_access() -> io::Result<()> {
         if unsafe { RevertToSelf() } == 0 {
             std::process::abort();
         }
-        written?;
-        long?;
+        written.expect("restricted workspace write");
+        long.expect("long path workspace write");
         assert_eq!(registry_access, [ERROR_ACCESS_DENIED; 2]);
         for result in [read, escaped, pipe_access] {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);

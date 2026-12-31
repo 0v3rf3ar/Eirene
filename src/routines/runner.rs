@@ -303,10 +303,14 @@ fn execute_attempt(task: &Task, cwd: &Path) -> Value {
         let mut report =
             json!({"session": turn.session_id(), "provider": turn.provider(), "model": turn.model});
         let deadline = Instant::now() + Duration::from_secs(task.timeout.into());
-        let tools = native_tools::Tools::new(task, &cwd);
+        let session = turn.session_id().to_owned();
+        let network = !crate::config::Config::load()?.isolate_network();
+        // The dispatcher below checks every tool, including native calls,
+        // against this run's session before invoking it.
+        let tools =
+            native_tools::Tools::with_deadline(task, &cwd, deadline, network).reviewed(&session);
         let mcp = std::cell::RefCell::new(extensions::Mcp::open(task, &cwd, deadline)?);
         let mut specs = tools.specs();
-        let session = turn.session_id().to_owned();
         let agent_task = Task {
             provider: turn.provider().into(),
             model: turn.model.clone(),
@@ -368,6 +372,8 @@ fn execute_attempt(task: &Task, cwd: &Path) -> Value {
         );
         super::delegation::stop_live(&cwd, &session);
         crate::process_menu::stop_all()?;
+        #[cfg(unix)]
+        crate::sandbox::runtime::release(&cwd, &session);
         match result {
             Ok(usage) => {
                 report["ok"] = json!(true);
