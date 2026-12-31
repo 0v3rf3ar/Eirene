@@ -326,6 +326,21 @@ fn restricted_workspace_access() -> io::Result<()> {
     // Never continue executing under an indeterminate identity.
     let outcome = std::thread::spawn(move || -> io::Result<()> {
         unsafe { check(ImpersonateLoggedOnUser(restricted.as_raw_handle()))? };
+        let system =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        for name in [
+            "kernel32.dll",
+            "user32.dll",
+            "bcrypt.dll",
+            "ucrtbase.dll",
+            "vcruntime140.dll",
+            "cmd.exe",
+        ] {
+            eprintln!(
+                "loader read {name}: {:?}",
+                File::open(system.join(name)).map(|_| ())
+            );
+        }
         let written = fs::write(allowed, b"ok");
         let long = fs::write(long_file, b"ok");
         let read = File::open(private);
@@ -364,10 +379,10 @@ fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -
         exe.display()
     ));
     let environment = wide(format!(
-        "EIRENE_TEST_CHILD=1\0SystemRoot={}\0TEMP={}\0TMP={}\0",
-        std::env::var("SystemRoot").unwrap(),
+        "EIRENE_TEST_CHILD=1\0PATH={root}\\System32\0SystemRoot={root}\0TEMP={}\0TMP={}\0",
         dir.display(),
-        dir.display()
+        dir.display(),
+        root = std::env::var("SystemRoot").unwrap()
     ));
     // SAFETY: all arguments outlive creation, no handles are inherited, and
     // the child's initial thread remains suspended until assignment succeeds.
