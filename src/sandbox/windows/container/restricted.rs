@@ -96,6 +96,13 @@ fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
         LocalFree(acl.cast());
         assert_eq!(status, ERROR_SUCCESS, "grant fixture access");
     }
+    let icacls = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+        .join("System32/icacls.exe");
+    let label = std::process::Command::new(icacls)
+        .arg(path)
+        .args(["/setintegritylevel", "(OI)(CI)L"])
+        .output()?;
+    assert!(label.status.success(), "{label:?}");
     Ok(scope)
 }
 use windows_sys::Win32::System::{Pipes::*, Registry::*};
@@ -157,10 +164,23 @@ impl Drop for RegistryFixture {
 fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     let mut source = null_mut();
     let mut result = null_mut();
-    let scope = [SID_AND_ATTRIBUTES {
-        Sid: profile.0,
+    // Ordinary installed SDKs grant Users read access. A mandatory low
+    // integrity label separately blocks medium-integrity writes even to
+    // shared locations. This candidate remains confined to test fixtures.
+    let mut users = [0u32; 18];
+    let mut size = size_of_val(&users) as u32;
+    unsafe {
+        check(CreateWellKnownSid(
+            WinBuiltinUsersSid,
+            null_mut(),
+            users.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+    }
+    let scope = [profile.0, users.as_mut_ptr().cast()].map(|sid| SID_AND_ATTRIBUTES {
+        Sid: sid,
         Attributes: 0,
-    }];
+    });
     // SAFETY: both output handles are initialized only on success. The
     // profile owns the SID until CreateRestrictedToken has copied it.
     unsafe {
@@ -188,6 +208,30 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
             "missing restricting SIDs"
         );
         scoped_defaults(&result, profile)?;
+        #[repr(C)]
+        struct Label {
+            header: TOKEN_MANDATORY_LABEL,
+            sid: [u32; 18],
+        }
+        let mut low = Label {
+            header: Default::default(),
+            sid: [0; 18],
+        };
+        let mut size = size_of_val(&low.sid) as u32;
+        check(CreateWellKnownSid(
+            WinLowLabelSid,
+            null_mut(),
+            low.sid.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+        low.header.Label.Sid = low.sid.as_mut_ptr().cast();
+        low.header.Label.Attributes = 0x20; // SE_GROUP_INTEGRITY
+        check(SetTokenInformation(
+            result.as_raw_handle(),
+            TokenIntegrityLevel,
+            (&raw const low).cast(),
+            size_of_val(&low) as u32,
+        ))?;
         Ok(result)
     }
 }
