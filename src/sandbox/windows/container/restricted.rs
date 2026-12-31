@@ -39,6 +39,28 @@ impl Drop for Scope {
     }
 }
 
+fn identity(class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<usize>> {
+    unsafe {
+        let mut raw = null_mut();
+        check(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw))?;
+        let token = OwnedHandle::from_raw_handle(raw);
+        let mut size = 0;
+        GetTokenInformation(token.as_raw_handle(), class, null_mut(), 0, &mut size);
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut data = vec![0usize; (size as usize).div_ceil(size_of::<usize>())];
+        check(GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            data.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        ))?;
+        Ok(data)
+    }
+}
+
 fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
     assert!(fs::read_dir(path)?.next().is_none());
     let bytes = uuid::Uuid::new_v4().as_u128();
@@ -66,6 +88,12 @@ fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
     entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
     entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
     entry.Trustee.ptstrName = ptr.cast();
+    let logon = identity(TokenLogonSid)?;
+    let logon = unsafe { &*logon.as_ptr().cast::<TOKEN_GROUPS>() };
+    assert_eq!(logon.GroupCount, 1);
+    let mut primary = entry;
+    primary.Trustee.ptstrName = logon.Groups[0].Sid.cast();
+    let entries = [entry, primary];
     // Work directly with the SID. The ephemeral identity deliberately
     // cannot be looked up as a user account by icacls.
     unsafe {
@@ -80,7 +108,7 @@ fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
             &mut descriptor,
         );
         assert_eq!(status, ERROR_SUCCESS, "read fixture DACL");
-        let status = SetEntriesInAclW(1, &entry, old_acl, &mut acl);
+        let status = SetEntriesInAclW(2, entries.as_ptr(), old_acl, &mut acl);
         LocalFree(descriptor);
         assert_eq!(status, ERROR_SUCCESS, "build fixture DACL");
         assert!(!acl.is_null());
@@ -164,14 +192,14 @@ impl Drop for RegistryFixture {
 fn token(profile: &Scope) -> io::Result<OwnedHandle> {
     let mut source = null_mut();
     let mut result = null_mut();
-    // Ordinary installed SDKs grant Users read access. A mandatory low
+    // The loader uses the restricted-code SID. A mandatory low
     // integrity label separately blocks medium-integrity writes even to
     // shared locations. This candidate remains confined to test fixtures.
     let mut users = [0u32; 18];
     let mut size = size_of_val(&users) as u32;
     unsafe {
         check(CreateWellKnownSid(
-            WinBuiltinUsersSid,
+            WinRestrictedCodeSid,
             null_mut(),
             users.as_mut_ptr().cast(),
             &mut size,
@@ -190,11 +218,28 @@ fn token(profile: &Scope) -> io::Result<OwnedHandle> {
             &mut source,
         ))?;
         let source = OwnedHandle::from_raw_handle(source);
+        // Deny-only account and administrator SIDs prevent a positive
+        // current-user grant on a registry key from satisfying the normal
+        // half of the access check. The workspace uses the logon SID.
+        let user = identity(TokenUser)?;
+        let user = &*user.as_ptr().cast::<TOKEN_USER>();
+        let mut admin = [0u32; 18];
+        let mut len = size_of_val(&admin) as u32;
+        check(CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            null_mut(),
+            admin.as_mut_ptr().cast(),
+            &mut len,
+        ))?;
+        let disabled = [user.User.Sid, admin.as_mut_ptr().cast()].map(|sid| SID_AND_ATTRIBUTES {
+            Sid: sid,
+            Attributes: 0,
+        });
         check(CreateRestrictedToken(
             source.as_raw_handle(),
             DISABLE_MAX_PRIVILEGE,
-            0,
-            null(),
+            disabled.len() as u32,
+            disabled.as_ptr(),
             0,
             null(),
             scope.len() as u32,
