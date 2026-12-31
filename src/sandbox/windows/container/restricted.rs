@@ -488,6 +488,27 @@ fn restricted_process_tree() -> io::Result<()> {
     let exe = dir.join("unknown-compiler.exe");
     fs::copy(std::env::current_exe()?, &exe)?;
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    // A junction within the granted tree must not extend its authority.
+    let outside = parent.path().join("external");
+    fs::create_dir(&outside)?;
+    fs::write(outside.join("credential"), b"private")?;
+    let junction = std::process::Command::new(system.join("cmd.exe"))
+        .current_dir(&dir)
+        .args(["/d", "/c", "mklink", "/J", "linked", "..\\external"])
+        .output()?;
+    assert!(junction.status.success(), "{junction:?}");
+    fs::write(
+        dir.join("verify.cmd"),
+        concat!(
+            "@echo off\r\n",
+            "type linked\\credential >nul 2>nul && exit /b 31\r\n",
+            "echo denied 2>nul >linked\\escape && exit /b 32\r\n",
+            "type ..\\credential >nul 2>nul && exit /b 33\r\n",
+            "echo denied 2>nul >..\\escape && exit /b 34\r\n",
+            "echo ok>cmd-proof\r\n",
+            "exit /b 0\r\n"
+        ),
+    )?;
     // Exercise each loader independently, even when an earlier one fails.
     let native = run_fixture(
         &scope,
@@ -501,7 +522,7 @@ fn restricted_process_tree() -> io::Result<()> {
         &restricted,
         &dir,
         &system.join("cmd.exe"),
-        "/d /c echo ok>cmd-proof",
+        "/d /c cmd.exe /d /c verify.cmd",
     );
     let ps = run_fixture(
         &scope,
@@ -511,12 +532,13 @@ fn restricted_process_tree() -> io::Result<()> {
         r#"-NoProfile -NonInteractive -Command "Set-Content -Encoding Ascii -Path ps-proof -Value ok""#,
     );
     eprintln!("native={native:?} cmd={cmd:?} powershell={ps:?}");
-    assert_eq!(native?, 0);
+    assert!(!outside.join("escape").exists());
+    assert!(!parent.path().join("escape").exists());
     assert_eq!(cmd?, 0);
+    assert_eq!(fs::read_to_string(dir.join("cmd-proof"))?.trim(), "ok");
+    assert_eq!(native?, 0);
     assert_eq!(ps?, 0);
-    for file in ["cmd-proof", "ps-proof"] {
-        assert_eq!(fs::read_to_string(dir.join(file))?.trim(), "ok");
-    }
+    assert_eq!(fs::read_to_string(dir.join("ps-proof"))?.trim(), "ok");
     assert_eq!(fs::read(dir.join("child-proof"))?, b"ok");
     assert_eq!(fs::read(dir.join("grandchild-proof"))?, b"ok");
     assert!(!parent.path().join("escape").exists());
