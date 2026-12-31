@@ -417,3 +417,8 @@ try { [IO.File]::WriteAllText('denied', 'bad'); exit 92 } catch [UnauthorizedAcc
     }
     Ok(())
 }
+
+// Keep the restricted-token candidate out of model execution until the
+// complete process, registry, IPC and filesystem suites pass on both CPUs.
+#[cfg(test)]
+mod restricted;

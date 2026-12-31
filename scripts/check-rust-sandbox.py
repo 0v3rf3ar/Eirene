@@ -194,7 +194,11 @@ def run(binary: Path, base: Path, trace=False, large=False) -> None:
                     "deny rm .git/protected",
                     f"deny mkdir {shlex.quote(str(root / 'outside-dir'))}",
                 ] if sys.platform == "darwin" else []),
-                f"deny touch {shlex.quote(str(outside))}",
+                # A private /tmp hides the host fixture. Opening for update
+                # must fail even there, without creating a new scratch file.
+                f"deny dd if=/dev/null of={shlex.quote(str(outside))} conv=nocreat,notrunc 2>/dev/null"
+                if sys.platform == "linux" and outside.is_relative_to("/tmp")
+                else f"deny touch {shlex.quote(str(outside))}",
                 "printf '%s' written > allowed" if mode == "workspace-write" else "deny touch read-only",
                 f"deny curl --silent --connect-timeout 1 --max-time 2 http://127.0.0.1:{port}/",
                 "printf '%s\\n' sandbox-boundaries-verified",

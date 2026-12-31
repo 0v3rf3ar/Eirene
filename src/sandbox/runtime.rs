@@ -13,7 +13,10 @@ static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Default::default);
 
 pub(crate) fn release(workspace: &Path, session: &str) {
     if let Ok(mut sessions) = SESSIONS.lock() {
-        sessions.remove(&(workspace.to_owned(), session.to_owned()));
+        let path = workspace
+            .canonicalize()
+            .unwrap_or_else(|_| workspace.to_owned());
+        sessions.remove(&(path, session.to_owned()));
     }
 }
 
@@ -100,6 +103,15 @@ pub(super) fn configure(cmd: &mut Command, dir: &Path) {
     }
     for (key, subdir) in [
         ("XDG_CACHE_HOME", "cache"),
+        ("CLANG_MODULE_CACHE_PATH", "clang-modules"),
+        ("SWIFT_MODULECACHE_PATH", "swift-modules"),
+        ("HOMEBREW_CACHE", "brew"),
+        ("GEM_HOME", "gems"),
+        ("BUNDLE_USER_CACHE", "bundler"),
+        ("COMPOSER_CACHE_DIR", "composer"),
+        ("POETRY_CACHE_DIR", "poetry"),
+        ("PNPM_HOME", "pnpm"),
+        ("COREPACK_HOME", "corepack"),
         ("CARGO_HOME", "cargo"),
         ("GOCACHE", "go-build"),
         ("GOMODCACHE", "go-mod"),
@@ -176,6 +188,16 @@ fi
 if command -v node; then node -e 'require("assert").equal(2+2,4)'; fi
 if command -v tsc; then echo 'const x: number = 1;' > x.ts; tsc x.ts; fi
 for cc in gcc g++; do if command -v "$cc"; then echo 'int main(){return 0;}' > x.c; "$cc" x.c -o app; ./app; fi; done
+if test "$(uname -s)" = Darwin; then
+ xcrun --show-sdk-path
+ echo 'int main(void){return 0;}' > objc.m
+ xcrun clang objc.m -o "$TMPDIR/objc"
+ "$TMPDIR/objc"
+ echo 'print("swift-ok")' > sample.swift
+ xcrun swiftc sample.swift -o "$TMPDIR/swift-app"
+ test "$("$TMPDIR/swift-app")" = swift-ok
+ if command -v brew; then brew --prefix; else echo "UNAVAILABLE brew"; fi
+fi
 if command -v rustc; then echo 'fn main(){}' > x.rs; rustc x.rs; ./x; fi
 if command -v javac; then echo 'class X {public static void main(String[] a){}}' > X.java; javac X.java; java X; fi
 if command -v go; then printf 'package main\nfunc main(){}\n' > x.go; go run x.go; fi

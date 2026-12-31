@@ -64,6 +64,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --bin eirene restricted_workspace_access -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo test --locked --test mcp_cli native_windows_server
       - run: cargo test --locked --bin eirene tui::help::tests
       - run: cargo test --locked --bin eirene routines::native_tools::tests::windows
       - if: ${{ !cancelled() }}

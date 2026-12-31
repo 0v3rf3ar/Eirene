@@ -295,3 +295,55 @@ fn revoke_terminates_pending_native_probe() {
             .contains("Needs native trust")
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn native_windows_server_requires_trust_across_profiles() {
+    let f = Fixture::new();
+    let server = f.0.join("work/server.js");
+    let proof = f.0.join("native-proof");
+    fs::write(&server, r#"
+const fs = require('fs');
+fs.appendFileSync('../native-proof', 'x');
+require('readline').createInterface({input:process.stdin}).on('line', line => {
+  const request = JSON.parse(line);
+  if (request.id == null) return;
+  const result = request.method === 'initialize' ?
+    {capabilities:{tools:{}}, protocolVersion:request.params.protocolVersion, serverInfo:{name:'demo',version:'1'}} :
+    {tools:[]};
+  console.log(JSON.stringify({jsonrpc:'2.0',id:request.id,result}));
+});
+"#).unwrap();
+    f.run(
+        &[
+            "mcp",
+            "add",
+            "-s",
+            "user",
+            "demo",
+            "--",
+            "node",
+            "server.js",
+        ],
+        true,
+    );
+    let probe = || f.run(&["mcp", "get", "demo"], true);
+    assert!(probe().contains("Needs native trust"));
+    f.trust("work", "demo", "2");
+    assert!(probe().contains("Disabled"));
+    assert!(!proof.exists());
+    f.trust("work", "demo", "1");
+    for profile in ["strict", "developer"] {
+        let config = f.0.join("data/config.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["sandbox_profile"] = json!(profile);
+        fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let result = probe();
+        assert!(result.contains("Connected"), "{result}");
+        assert!(proof.exists());
+        fs::remove_file(&proof).unwrap();
+    }
+    fs::write(server, "process.exit(1)").unwrap();
+    assert!(probe().contains("Needs native trust"));
+    assert!(!proof.exists());
+}
