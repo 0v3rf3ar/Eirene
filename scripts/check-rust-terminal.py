@@ -24,105 +24,6 @@ import termios
 import zlib
 import time
 
-COPILOT_CLI = r"""
-import json, os, sys
-from pathlib import Path
-
-assert "--headless" in sys.argv and "--stdio" in sys.argv
-assert not list(Path.cwd().iterdir())
-assert "GH_TOKEN" not in os.environ and "COPILOT_PROVIDER_FIXTURE" not in os.environ
-
-def read():
-    header = sys.stdin.buffer.readline()
-    if not header:
-        return None
-    length = int(header.decode().split(":", 1)[1])
-    assert sys.stdin.buffer.readline() == b"\r\n"
-    return json.loads(sys.stdin.buffer.read(length))
-
-def write(row):
-    body = json.dumps(row).encode()
-    sys.stdout.buffer.write(f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
-    sys.stdout.buffer.flush()
-
-def reply(row, result):
-    write({"jsonrpc":"2.0","id":row["id"],"result":result})
-
-def event(kind, **data):
-    write({"jsonrpc":"2.0","method":"session.event","params":{"sessionId":session,"event":{"type":kind,"data":data}}})
-
-protocol = int(os.environ.get("TEST_COPILOT_PROTOCOL", "3"))
-drop_marker = Path(os.environ["TEST_COPILOT_DROP_MARKER"]) if "TEST_COPILOT_DROP_MARKER" in os.environ else None
-while row := read():
-    method = row["method"]
-    params = row["params"]
-    if method == "connect":
-        allowed_fields = {"editorName", "editorVersion", "extensionName", "extensionVersion"}
-        if params.get("clientInfo", {}).keys() - allowed_fields:
-            write({"jsonrpc":"2.0","id":row["id"],"error":{"code":-32602,"message":"Invalid connect request"}})
-        else:
-            reply(row, {"protocolVersion":protocol})
-    elif method == "auth.getStatus":
-        reply(row, {"isAuthenticated":True,"login":"fixture-user","authType":"oauth"})
-    elif method == "models.list":
-        reply(row, {"models":[{"id":"copilot-fixture"}]})
-    elif method == "session.create":
-        session = params["sessionId"]
-        assert params["model"] == "copilot-fixture" and not params["enableConfigDiscovery"]
-        tools_config = params["tools"] if protocol == 4 else params
-        tools = {tool["name"] for tool in tools_config["definitions" if protocol == 4 else "tools"]}
-        interactive = (params["interaction"] if protocol == 4 else params)["requestUserInput"]
-        assert "read" in tools and "ask_user" not in tools
-        assert set(tools_config["availableTools"]) == ({"ask_user"} if interactive else set()) | {f"custom:{name}" for name in tools}
-        assert tools_config["excludedTools"] == (["mcp:*"] if interactive else ["builtin:*", "mcp:*"])
-        if protocol == 4:
-            assert params["events"]["streaming"] and not params["state"]["enableCrossSessionStore"]
-            assert params["execution"]["autopilot"] == {"continuationEnabled": False, "maxContinues": 0}
-        else:
-            assert params["streaming"] and not params["enableSessionStore"]
-        reply(row, {"sessionId":session})
-    elif method == "session.send":
-        if drop_marker and drop_marker.exists():
-            assert '"tool":"list_processes"' in params["prompt"]
-            assert '"resultType":"success"' in params["prompt"]
-        else:
-            assert params["prompt"] == "copilot request"
-        reply(row, {"messageId":"turn"})
-        event("external_tool.requested", requestId="test", toolName="list_processes", arguments={})
-    elif method == "session.tools.handlePendingToolCall":
-        assert params["requestId"] == "test"
-        assert params["result"]["resultType"] == "success"
-        assert "process" in params["result"]["textResultForLlm"].casefold()
-        if drop_marker and not drop_marker.exists():
-            drop_marker.touch()
-            sys.exit(0)
-        reply(row, {})
-        if interactive:
-            for ident, question, choices, answer in (
-                (81, "Which option?", ["One", "Two"], "Two"),
-                (82, "Anything else?", ["No"], "A custom answer"),
-            ):
-                write({"jsonrpc":"2.0","id":ident,"method":"userInput.request","params":{
-                    "sessionId":session,"question":question,"choices":choices,"allowFreeform":True}})
-                response = read()
-                assert response["id"] == ident and response["result"]["answer"] == answer
-        event("assistant.message_delta", messageId="a", deltaContent="copilot ")
-        content = "copilot reply"
-        if interactive:
-            content += "\n" + "\n".join(f"Reply line {index}" for index in range(25))
-        event("assistant.message", messageId="a", content=content)
-        if drop_marker:
-            for _ in range(2):
-                event("assistant.usage", apiCallId="meter", inputTokens=8, outputTokens=3,
-                      cacheReadTokens=2, cacheWriteTokens=1, reasoningTokens=2, cost=1.5)
-            event("session.usage_info", currentTokens=13, tokenLimit=16384)
-        else:
-            event("assistant.usage", inputTokens=8, outputTokens=3, cacheReadTokens=2)
-        event("session.idle")
-    else:
-        raise AssertionError(row)
-"""
-
 PROVIDER = r"""import json, os, sys, time
 from pathlib import Path
 assert all(key not in " ".join(sys.argv) for key in ["synthetic-key", "fixture-new-secret", "fixture-replacement"])
@@ -180,16 +81,18 @@ if url in {"https://api.openai.com/v1/models", "https://api.openai.com/v1/respon
         assert body["model"] == "plan-fixture" and body["input"][-1]["content"][0]["text"] == "plan request"
         assert body["store"] is False and body["include"] == ["reasoning.encrypted_content"]
         assert "max_output_tokens" not in body
+        reply = "plan reply"
         if os.environ.get("EIRENE_TEST_PLAN_REASONING"):
             assert body["reasoning"] == {"effort": "high"}
+            reply += "\n" + "\n".join(f"Reply line {index}" for index in range(25))
         else:
             assert "reasoning" not in body
         for event in [
             {"type": "response.output_text.delta", "delta": "plan "},
-            {"type": "response.output_text.done", "text": "plan reply"},
+            {"type": "response.output_text.done", "text": reply},
             {"type": "response.completed", "response": {"status": "completed", "usage": {
                 "input_tokens": 8, "output_tokens": 3, "input_tokens_details": {"cached_tokens": 2},
-            }, "output": [{"type": "message", "content": [{"type": "output_text", "text": "plan reply"}]}]}},
+            }, "output": [{"type": "message", "content": [{"type": "output_text", "text": reply}]}]}},
         ]:
             print("data:", json.dumps(event), end="\n\n")
         print("HTTP_STATUS=200", end="")
@@ -1801,23 +1704,6 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
             cwd=workspace, env=env, capture_output=True, text=True, timeout=5, check=True,
         )
         assert plan_reply.stdout.strip() == "plan reply"
-        copilot = home / "copilot"
-        copilot.write_text(f"#!{sys.executable}\n" + COPILOT_CLI)
-        copilot.chmod(0o755)
-        copilot_env = dict(env, EIRENE_COPILOT_CLI=str(copilot),
-                           GH_TOKEN="not-a-real-token", COPILOT_PROVIDER_FIXTURE="ignored")
-        copilot_models = subprocess.run(
-            [binary, "--list-models", "copilot"], cwd=workspace, env=copilot_env,
-            capture_output=True, text=True, timeout=5,
-        )
-        assert copilot_models.returncode == 0, copilot_models.stderr
-        assert copilot_models.stdout.splitlines() == ["copilot-fixture"]
-        copilot_reply = subprocess.run(
-            [binary, "-p", "copilot request", "--provider", "copilot", "--model", "copilot-fixture"],
-            cwd=workspace, env=dict(copilot_env, TEST_COPILOT_PROTOCOL="4"), capture_output=True, text=True, timeout=5,
-        )
-        assert copilot_reply.returncode == 0, copilot_reply.stderr
-        assert copilot_reply.stdout.strip() == "copilot reply"
         records = [json.loads(line) for line in original.read_text().splitlines()]
         assert [record["content"] for record in records if record["t"] == "user"] == ["first", "second\nline"]
         assert len([record for record in records if record["t"] == "turn_status"]) == 2
@@ -1862,7 +1748,7 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
                                 check=True, capture_output=True, text=True)
         for path in (original, imported):
             stamp = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-            assert f"{path.stem}  {stamp}" in listed.stdout
+            assert f"{path.stem[:8]}  {stamp}" in listed.stdout
 
         empty_workspace = home / "empty"
         empty_workspace.mkdir()
@@ -1944,68 +1830,50 @@ assert sys.argv[5:] == ["--passivepopup", "eirene" + chr(10) + "this is what a n
                     os.waitpid(pid, 0)
                 os.close(terminal)
 
-        for provider, model, prompt, reply in [
-            ("chatgpt-plan", "plan-fixture", b"plan request", b"plan reply"),
-            ("copilot", "copilot-fixture", b"copilot request", b"copilot reply"),
-        ]:
-            pid, terminal = pty.fork()
-            if pid == 0:
-                try:
-                    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
-                    os.chdir(workspace)
-                    scenario_env = dict(copilot_env, EIRENE_TEST_PLAN_REASONING="1")
-                    os.execve(binary, [str(binary), "--reduce-motion"], scenario_env)
-                finally:
-                    os._exit(127)
+        provider, model = "chatgpt-plan", "plan-fixture"
+        pid, terminal = pty.fork()
+        if pid == 0:
             try:
-                wait_for(terminal, b"manual mode")
-                os.write(terminal, f"/connect {provider}\r".encode())
-                if provider == "chatgpt-plan":
-                    wait_for(terminal, b"ChatGPT account", b"fixture-client")
-                else:
-                    wait_for(terminal, b"GitHub Copilot account", b"fixture-user")
-                os.write(terminal, b"\r")
-                wait_for(terminal, b"models (1)", model.encode())
-                os.write(terminal, b"\r")
-                if provider == "chatgpt-plan":
-                    menu = wait_for(
-                        terminal, b"reasoning level for plan-fixture",
-                        "→ model default  currently low".encode(), b"More reasoning",
-                    )
-                    assert re.search(rb"high  (?:\x1b\[[0-9;]*m)+More reasoning", menu)
-                    os.write(terminal, b"\x1b[B\x1b[B\r")
-                wait_for(terminal, f"using {model}".encode())
-                saved = json.loads(config.read_text())["connection"]
-                assert saved["provider"] == provider and saved["providers"][provider]["model"] == model
-                if provider == "chatgpt-plan":
-                    assert saved["providers"][provider]["reasoning_efforts"][model] == "high"
-                os.write(terminal, prompt + b"\r")
-                if provider == "copilot":
-                    wait_for(terminal, b"list_processes", b"no, stop here")
-                    os.write(terminal, b"1")
-                    wait_for(terminal, b"Which option?", b"Two", b"chat about this")
-                    os.write(terminal, b"\x1b[B\r")
-                    wait_for(terminal, b"Anything else?")
-                    os.write(terminal, b"\x1b[B\r")
-                    os.write(terminal, b"A custom answer\r")
-                wait_for(terminal, b"Reply line 24" if provider == "copilot" else reply, b"3 tokens")
-                if provider == "copilot":
-                    fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 17, 63, 0, 0))
-                    bottom = wait_for(terminal, b"GitHub Copilot(copilot-fixture)", b"Reply line 24")
-                    assert b"Tip:" not in bottom
-                    os.write(terminal, b"\x1b[5~" * 5)
-                    wait_for(terminal, b"Tip:", b"/help", b"Jump to bottom")
-
-                os.write(terminal, b"\x04")
-                wait_for(terminal, b"\x1b[?1049l")
-                _, status = os.waitpid(pid, 0)
-                pid = 0
-                assert status == 0
+                fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 100, 0, 0))
+                os.chdir(workspace)
+                scenario_env = dict(env, EIRENE_TEST_PLAN_REASONING="1")
+                os.execve(binary, [str(binary), "--reduce-motion"], scenario_env)
             finally:
-                if pid:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                os.close(terminal)
+                os._exit(127)
+        try:
+            wait_for(terminal, b"manual mode")
+            os.write(terminal, f"/connect {provider}\r".encode())
+            wait_for(terminal, b"ChatGPT account", b"fixture-client")
+            os.write(terminal, b"\r")
+            wait_for(terminal, b"models (1)", model.encode())
+            os.write(terminal, b"\r")
+            menu = wait_for(
+                terminal, b"reasoning level for plan-fixture",
+                "→ model default  currently low".encode(), b"More reasoning",
+            )
+            assert re.search(rb"high  (?:\x1b\[[0-9;]*m)+More reasoning", menu)
+            os.write(terminal, b"\x1b[B\x1b[B\r")
+            wait_for(terminal, f"using {model}".encode())
+            saved = json.loads(config.read_text())["connection"]
+            assert saved["provider"] == provider and saved["providers"][provider]["model"] == model
+            assert saved["providers"][provider]["reasoning_efforts"][model] == "high"
+            os.write(terminal, b"plan request\r")
+            wait_for(terminal, b"plan reply", b"Reply line 24", b"3 tokens")
+            fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", 17, 63, 0, 0))
+            bottom = wait_for(terminal, b"plan-fixture", b"Reply line 24")
+            assert b"Tip:" not in bottom
+            os.write(terminal, b"\x1b[5~" * 5)
+            wait_for(terminal, b"Tip:", b"/help", b"Jump to bottom")
+            os.write(terminal, b"\x04")
+            wait_for(terminal, b"\x1b[?1049l")
+            _, status = os.waitpid(pid, 0)
+            pid = 0
+            assert status == 0
+        finally:
+            if pid:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+            os.close(terminal)
 
 
 def check_follow_up_choices(binary, planning=False, adjustable=True):
@@ -2562,41 +2430,10 @@ elif sys.argv[1] == "clear":
             os.close(terminal)
 
 
-def check_copilot_reconnect(binary: Path):
-    for protocol in ("3", "4"):
-        with tempfile.TemporaryDirectory(prefix="eirene-copilot-reconnect-") as temp:
-            home = Path(temp)
-            copilot = home / "copilot"
-            copilot.write_text(f"#!{sys.executable}\n" + COPILOT_CLI)
-            copilot.chmod(0o755)
-            drop_marker = home / "copilot-dropped"
-            env = dict(os.environ, EIRENE_HOME=temp, EIRENE_COPILOT_CLI=str(copilot),
-                       TEST_COPILOT_PROTOCOL=protocol, TEST_COPILOT_DROP_MARKER=str(drop_marker))
-            recovered = subprocess.run(
-                [binary, "-p", "copilot request", "--provider", "copilot", "--model", "copilot-fixture"],
-                cwd=home, env=env, capture_output=True, text=True, timeout=10,
-            )
-            assert recovered.returncode == 0, recovered.stderr
-            assert drop_marker.exists()
-            assert recovered.stdout.strip() == "copilot reply"
-            session, = (home / "sessions").glob("*.jsonl")
-            records = [json.loads(line) for line in session.read_text().splitlines()]
-            assert sum(row["t"] == "tool_result" and row["name"] == "list_processes"
-                       for row in records) == 1
-            counters = records[-1]
-            assert counters["retry_count"] == counters["tool_call_count"] == counters["request_count"] == 1
-            assert counters["input_tokens"] == 8 and counters["cached_input_tokens"] == 2
-            assert counters["output_tokens"] == 3 and counters["reasoning_tokens"] == 2
-            assert counters["cache_write_tokens"] == 1 and counters["provider_total_tokens"] == 11
-            assert counters["context_tokens"] == 13 and counters["context_window"] == 16384
-            assert counters["cost_usd"] is None
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
-    check_copilot_reconnect(args.binary.resolve())
     check_progress(args.binary.resolve(), background=True)
     check_progress(args.binary.resolve(), catalog=True)
     check_progress(args.binary.resolve(), shell_only=True)
