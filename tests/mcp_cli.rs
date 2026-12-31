@@ -257,7 +257,7 @@ fn revoke_terminates_pending_native_probe() {
     let work = f.0.join("work");
     fs::write(
         work.join("stall.sh"),
-        "echo started > proof\nexec sleep 30\n",
+        "sleep 30 &\necho started > proof\nwait\n",
     )
     .unwrap();
     fs::write(

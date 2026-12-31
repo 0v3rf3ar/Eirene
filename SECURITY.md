@@ -83,3 +83,50 @@ Returning to sandboxed permissions cannot reverse effects already performed.
 A `!command` entered by the user runs on the host independently of model
 permissions. The session can include its command, status and output, which
 can reach the model in later requests. Avoid printing secrets.
+
+## Command configuration and migration
+
+Use `/sandbox` to inspect the effective profile, network policy, writable
+storage and backend health. Select `--sandbox strict` or
+`--sandbox developer` for a run. The separate `--sandbox danger-full-access`
+option executes commands with host privileges. Never use it to recover
+automatically from a failed sandbox launch.
+
+In the user config.json, `sandbox_profile` accepts `strict` and `developer`.
+A configured Strict profile takes precedence over a Developer request.
+The legacy `isolate_network` setting still blocks shell networking when
+true. Linux defaults to Developer. macOS and Windows retain restrictive
+defaults pending native validation unless the user opted into networking.
+The Windows Developer profile still uses AppContainer. Its internet
+capability does not guarantee localhost or LAN access.
+
+For example, these user settings permit ordinary development, always
+deny a matching push and ask before a particular agent runs deployment
+commands. Replace the example session ID with a real one to set a
+session-specific compiler flag.
+
+```json
+{
+  "sandbox_profile": "developer",
+  "permissions": [
+    {"tool": "run_command", "pattern": "cargo test*", "action": "allow"},
+    {"pattern": "git push*", "action": "deny"},
+    {"agent": "builder", "pattern": "deploy *", "action": "ask"}
+  ],
+  "session_environment": {"session-id": {"CFLAGS": "-g"}}
+}
+```
+
+Rules can also match `workspace` and `session`. A star matches any sequence
+and a question mark matches one character. Windows comparisons ignore
+case and normalize slashes. The last matching rule applies to each resource,
+except that any explicit denial wins, including over saved approvals.
+Command matching is heuristic. Kernel confinement remains necessary.
+Session environment overrides apply inside writable Unix Developer shells.
+Do not store credentials in these overrides.
+
+For authenticated GitHub inspection, use an explicit repository, for
+example `gh run list -R OWNER/REPO` or
+`gh run view ID -R OWNER/REPO --log-failed`. The broker handles only
+specific foreground reads. It does not forward arbitrary options or
+compound shell commands to an authenticated host shell.

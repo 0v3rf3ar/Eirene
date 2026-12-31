@@ -164,11 +164,18 @@ pub fn check(d: &Value, cwd: &Path) -> io::Result<()> {
 }
 
 // Keep a handle to the actual child. A PID alone could be recycled after exit.
-pub(super) struct Monitored(std::sync::Arc<std::sync::Mutex<Child>>);
+#[cfg(windows)]
+type ServerProcess = crate::windows_process::Process;
+#[cfg(unix)]
+type ServerProcess = Child;
+
+pub(super) struct Monitored(std::sync::Arc<std::sync::Mutex<Option<ServerProcess>>>);
 
 impl Monitored {
     pub(super) fn new(child: Child, d: &Value) -> io::Result<Self> {
-        let owner = Self(std::sync::Arc::new(std::sync::Mutex::new(child)));
+        #[cfg(windows)]
+        let child = ServerProcess::new(child)?;
+        let owner = Self(std::sync::Arc::new(std::sync::Mutex::new(Some(child))));
         let weak = std::sync::Arc::downgrade(&owner.0);
         let name = d["_name"]
             .as_str()
@@ -193,8 +200,21 @@ impl Monitored {
             })?;
         Ok(owner)
     }
-    fn stop(handle: &std::sync::Mutex<Child>) {
-        if let Ok(mut child) = handle.lock() {
+    fn stop(handle: &std::sync::Mutex<Option<ServerProcess>>) {
+        let process = handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        #[cfg(windows)]
+        drop(process);
+        #[cfg(unix)]
+        if let Some(mut child) = process {
+            // Both launch sites start a fresh group. Taking the unreaped
+            // child once prevents a second signal after PID reuse.
+            if let Ok(pid) = i32::try_from(child.id())
+                && pid > 1
+            {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

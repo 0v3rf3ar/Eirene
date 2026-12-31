@@ -379,6 +379,16 @@ fn resolve_protected(
                 path.display()
             ))
         })?;
+        // The shell mounts a private tmpfs before restoring the workspace.
+        // When both entries are hidden, creating the same names in scratch
+        // cannot replace the host link or reveal its target. Helpers can
+        // have additional mounts and must still use the full checks.
+        let hidden = |p: &Path| {
+            p.starts_with("/tmp") && !p.starts_with(workspace) && !workspace.starts_with(p)
+        };
+        if grants.is_none() && hidden(path) && hidden(&canonical) {
+            return Ok(None);
+        }
         let mutable = (writable && path.starts_with(workspace))
             || grants.is_some_and(|g| g.writes.iter().any(|root| path.starts_with(root)))
             || (grants.is_none()

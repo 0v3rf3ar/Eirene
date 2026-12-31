@@ -472,6 +472,8 @@ impl StdioServer {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command.spawn()?;
         let input = child.stdin.take().unwrap();
         let mut output = io::BufReader::new(child.stdout.take().unwrap());
@@ -761,7 +763,10 @@ struct SseServer {
 impl SseServer {
     fn open(definition: &Value, deadline: Instant) -> io::Result<Self> {
         let http = HttpServer::new(definition)?;
-        let mut child = Command::new("curl")
+        let mut command = Command::new("curl");
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command
             .args([
                 "--disable",
                 "--silent",

@@ -77,7 +77,7 @@ fn access() -> Vec<Vec<String>> {
         row(
             "sandboxed",
             "sandboxed (recommended)",
-            "workspace writes, filtered environment and no command network",
+            "workspace writes, filtered environment and configured network policy",
         ),
         row(
             "full-access",
@@ -957,8 +957,15 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
             } else {
                 "Developer"
             };
+            let temporary = match (host.full_access, config.strict(), host.sandbox_read_only) {
+                (true, _, _) => "Host",
+                (_, true, _) => "Restricted",
+                (_, _, true) => "No writable session cache",
+                _ if cfg!(windows) => "Disposable AppContainer storage",
+                _ => "Persistent session storage and managed caches",
+            };
             let notes = format!(
-                "Profile         {profile}\nTrusted MCP     Native, independent of shell access\n{notes}"
+                "Temporary       {temporary}\nProfile         {profile}\nTrusted MCP     Native, independent of shell access\n{notes}"
             );
             let notes_lines = notes.lines().map(str::to_owned).collect::<Vec<_>>();
             (host.emit)(Event::Popup {
@@ -970,6 +977,8 @@ pub fn dispatch(host: &mut Host<'_>, name: &str, args: &str) -> io::Result<()> {
                 ),
                 detail: Some(json!({
                     "kind": "sandbox",
+                    "profile": profile,
+                    "temporary": temporary,
                     "permission": permission,
                     "runtime": runtime,
                     "status": status,

@@ -1,4 +1,57 @@
 use super::*;
+use windows_sys::Win32::System::{Pipes::*, Registry::*};
+
+struct RegistryFixture(Vec<u16>);
+
+impl RegistryFixture {
+    fn create() -> io::Result<Self> {
+        let name = wide(format!(r"Software\EireneTest-{}", uuid::Uuid::new_v4()));
+        let mut key = null_mut();
+        let mut disposition = 0;
+        // SAFETY: fresh volatile key, valid terminated name and output buffers.
+        unsafe {
+            let status = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                name.as_ptr(),
+                0,
+                null(),
+                REG_OPTION_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                null(),
+                &mut key,
+                &mut disposition,
+            );
+            if status != ERROR_SUCCESS {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            RegCloseKey(key);
+        }
+        if disposition != REG_CREATED_NEW_KEY {
+            return Err(denied());
+        }
+        Ok(Self(name))
+    }
+
+    fn open(&self, access: u32) -> u32 {
+        let mut key = null_mut();
+        // SAFETY: name is valid for this call. Close any unexpectedly opened handle.
+        unsafe {
+            let status = RegOpenKeyExW(HKEY_CURRENT_USER, self.0.as_ptr(), 0, access, &mut key);
+            if status == ERROR_SUCCESS {
+                RegCloseKey(key);
+            }
+            status
+        }
+    }
+}
+
+impl Drop for RegistryFixture {
+    fn drop(&mut self) {
+        unsafe {
+            RegDeleteKeyW(HKEY_CURRENT_USER, self.0.as_ptr());
+        }
+    }
+}
 
 // Restrict reads and writes. WRITE_RESTRICTED would leave secrets readable.
 // The per-run SID is never a member of the unrestricted user token.
@@ -46,6 +99,34 @@ fn restricted_workspace_access() -> io::Result<()> {
     // Only change the ACL on the empty fixture, never an existing tree.
     profile.grant(&work, true)?;
     let restricted = token(&profile)?;
+    let registry = RegistryFixture::create()?;
+    assert_eq!(
+        registry.open(KEY_QUERY_VALUE | KEY_SET_VALUE),
+        ERROR_SUCCESS
+    );
+    let pipe = format!(r"\\.\pipe\EireneTest-{}", uuid::Uuid::new_v4());
+    // SAFETY: private, single-instance local pipe, owned until the probe ends.
+    let _server = unsafe {
+        let h = CreateNamedPipeW(
+            wide(&pipe).as_ptr(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            null(),
+        );
+        if h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        OwnedHandle::from_raw_handle(h)
+    };
+    let deep = work
+        .join("nested-directory-".repeat(10))
+        .join("x".repeat(120));
+    fs::create_dir_all(&deep)?;
+    let long_file = deep.canonicalize()?.join("output λ");
     let allowed = work.join("allowed");
     let outside = parent.path().join("outside");
     // SAFETY: impersonation is confined to a dedicated synchronous thread.
@@ -53,13 +134,18 @@ fn restricted_workspace_access() -> io::Result<()> {
     let outcome = std::thread::spawn(move || -> io::Result<()> {
         unsafe { check(ImpersonateLoggedOnUser(restricted.as_raw_handle()))? };
         let written = fs::write(allowed, b"ok");
+        let long = fs::write(long_file, b"ok");
         let read = File::open(private);
+        let pipe_access = OpenOptions::new().write(true).open(pipe);
+        let registry_access = [registry.open(KEY_QUERY_VALUE), registry.open(KEY_SET_VALUE)];
         let escaped = File::create(outside);
         if unsafe { RevertToSelf() } == 0 {
             std::process::abort();
         }
         written?;
-        for result in [read, escaped] {
+        long?;
+        assert_eq!(registry_access, [ERROR_ACCESS_DENIED; 2]);
+        for result in [read, escaped, pipe_access] {
             assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         }
         Ok(())
