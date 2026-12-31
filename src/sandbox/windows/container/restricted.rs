@@ -353,7 +353,7 @@ fn restricted_workspace_access() -> io::Result<()> {
 
 // Test the actual primary token in a new process. Keep this separate from
 // the impersonation checks: a process needs loader and child-process access.
-fn run_fixture(restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()> {
+fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()> {
     use windows_sys::Win32::System::JobObjects::*;
     let exe = dir.join("unknown-compiler.exe");
     fs::copy(std::env::current_exe()?, &exe)?;
@@ -386,6 +386,8 @@ fn run_fixture(restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()
             size_of_val(&limits) as u32,
         ))?;
         let mut startup = STARTUPINFOW::default();
+        let mut desktop = private_desktop(scope)?;
+        startup.lpDesktop = desktop.name.as_mut_ptr();
         startup.cb = size_of_val(&startup) as u32;
         let mut pi = PROCESS_INFORMATION::default();
         check(CreateProcessAsUserW(
@@ -426,13 +428,22 @@ fn run_fixture(restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()
 
 #[test]
 fn restricted_process_tree() -> io::Result<()> {
+    // SetProcessWindowStation is process-wide. Isolate it from other tests.
+    if std::env::var_os("EIRENE_DESKTOP_FIXTURE").is_none() {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["restricted_process_tree", "--test-threads=1", "--nocapture"])
+            .env("EIRENE_DESKTOP_FIXTURE", "1")
+            .status()?;
+        assert!(status.success());
+        return Ok(());
+    }
     let parent = tempfile::tempdir()?;
     let dir = parent.path().join("real project λ");
     fs::create_dir(&dir)?;
     fs::write(parent.path().join("credential"), b"secret")?;
     let scope = grant_empty(&dir)?;
     let restricted = token(&scope)?;
-    run_fixture(&restricted, &dir)?;
+    run_fixture(&scope, &restricted, &dir)?;
     assert_eq!(fs::read(dir.join("child-proof"))?, b"ok");
     assert_eq!(fs::read(dir.join("grandchild-proof"))?, b"ok");
     assert!(!parent.path().join("escape").exists());
@@ -516,5 +527,80 @@ fn scoped_defaults(token: &OwnedHandle, scope: &Scope) -> io::Result<()> {
         ));
         LocalFree(new.DefaultDacl.cast());
         result
+    }
+}
+use windows_sys::Win32::System::StationsAndDesktops::*;
+
+struct PrivateDesktop {
+    station: HWINSTA,
+    desktop: HDESK,
+    name: Vec<u16>,
+}
+impl Drop for PrivateDesktop {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.desktop.is_null() {
+                CloseDesktop(self.desktop);
+            }
+            CloseWindowStation(self.station);
+        }
+    }
+}
+
+fn sid_string(sid: PSID) -> io::Result<String> {
+    unsafe {
+        let mut text = null_mut();
+        check(ConvertSidToStringSidW(sid, &mut text))?;
+        let mut count = 0;
+        while *text.add(count) != 0 {
+            count += 1;
+        }
+        let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, count));
+        LocalFree(text.cast());
+        Ok(value)
+    }
+}
+
+fn private_desktop(scope: &Scope) -> io::Result<PrivateDesktop> {
+    let session = identity(TokenLogonSid)?;
+    // Create only new noninteractive objects. Never grant access to WinSta0.
+    unsafe {
+        let logon = sid_string((*session.as_ptr().cast::<TOKEN_GROUPS>()).Groups[0].Sid)?;
+        let scoped = sid_string(scope.0)?;
+        let descriptor = wide(format!(
+            "D:P(A;;GA;;;SY)(A;;GA;;;{logon})(A;;GA;;;{scoped})S:(ML;;NW;;;LW)"
+        ));
+        let mut sa = SECURITY_ATTRIBUTES::default();
+        sa.nLength = size_of_val(&sa) as u32;
+        check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            descriptor.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sa.lpSecurityDescriptor,
+            null_mut(),
+        ))?;
+        let _storage = Scope(sa.lpSecurityDescriptor);
+        let original = GetProcessWindowStation();
+        assert!(!original.is_null());
+        let name = format!("Eirene{}", uuid::Uuid::new_v4().simple());
+        let station = CreateWindowStationW(wide(&name).as_ptr(), 0, GENERIC_ALL, &sa);
+        if station.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut result = PrivateDesktop {
+            station,
+            desktop: null_mut(),
+            name: wide(format!(r"{name}\Sandbox")),
+        };
+        let desktop_name = wide("Sandbox");
+        check(SetProcessWindowStation(station))?;
+        result.desktop = CreateDesktopW(desktop_name.as_ptr(), null(), null(), 0, GENERIC_ALL, &sa);
+        let err = io::Error::last_os_error();
+        if SetProcessWindowStation(original) == 0 {
+            std::process::abort();
+        }
+        if result.desktop.is_null() {
+            return Err(err);
+        }
+        Ok(result)
     }
 }
