@@ -437,7 +437,7 @@ fn run_fixture(
             &attributes,
             &attributes,
             0,
-            CREATE_SUSPENDED | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast(),
             cwd.as_ptr(),
             &startup,
@@ -522,7 +522,7 @@ fn restricted_process_tree() -> io::Result<()> {
         &restricted,
         &dir,
         &system.join("cmd.exe"),
-        "/d /c cmd.exe /d /c verify.cmd",
+        r#"/d /c "%ComSpec%" /d /c verify.cmd"#,
     );
     let ps = run_fixture(
         &scope,
