@@ -1,11 +1,9 @@
 #![cfg(all(windows, test))]
 use std::{
-    env,
     fs::{self, File, OpenOptions},
     io,
+    os::windows::ffi::OsStrExt,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    path::PathBuf,
-    process::Command,
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
@@ -57,13 +55,47 @@ fn grant_empty(path: &std::path::Path) -> io::Result<Scope> {
         check(ConvertStringSidToSidW(wide(&sid).as_ptr(), &mut ptr))?;
     }
     let scope = Scope(ptr);
-    let exe = PathBuf::from(env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
-    let output = Command::new(exe)
-        .arg(path)
-        .arg("/grant")
-        .arg(format!("*{sid}:(OI)(CI)M"))
-        .output()?;
-    assert!(output.status.success(), "{output:?}");
+    let name: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut descriptor = null_mut();
+    let mut old_acl = null_mut();
+    let mut acl = null_mut();
+    let mut entry = EXPLICIT_ACCESS_W::default();
+    entry.grfAccessPermissions =
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | FILE_GENERIC_EXECUTE | DELETE;
+    entry.grfAccessMode = GRANT_ACCESS;
+    entry.grfInheritance = SUB_CONTAINERS_AND_OBJECTS_INHERIT;
+    entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    entry.Trustee.ptstrName = ptr.cast();
+    // Work directly with the SID. The ephemeral identity deliberately
+    // cannot be looked up as a user account by icacls.
+    unsafe {
+        let status = GetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old_acl,
+            null_mut(),
+            &mut descriptor,
+        );
+        assert_eq!(status, ERROR_SUCCESS, "read fixture DACL");
+        let status = SetEntriesInAclW(1, &entry, old_acl, &mut acl);
+        LocalFree(descriptor);
+        assert_eq!(status, ERROR_SUCCESS, "build fixture DACL");
+        assert!(!acl.is_null());
+        let status = SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            acl,
+            null(),
+        );
+        LocalFree(acl.cast());
+        assert_eq!(status, ERROR_SUCCESS, "grant fixture access");
+    }
     Ok(scope)
 }
 use windows_sys::Win32::System::{Pipes::*, Registry::*};
