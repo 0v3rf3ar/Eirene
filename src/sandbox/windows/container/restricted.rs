@@ -394,11 +394,19 @@ fn run_fixture(
     let app = wide(exe.to_str().unwrap());
     let cwd = wide(dir.to_str().unwrap());
     let mut command = wide(format!("\"{}\" {args}", exe.display()));
+    // Supply native runtime discovery variables without copying credentials
+    // or pointing user caches back at the host profile.
     let environment = wide(format!(
-        "EIRENE_TEST_CHILD=1\0PATH={root}\\System32\0SystemRoot={root}\0TEMP={}\0TMP={}\0",
-        dir.display(),
-        dir.display(),
-        root = std::env::var("SystemRoot").unwrap()
+        concat!(
+            "APPDATA={work}\\Roaming\0ComSpec={root}\\System32\\cmd.exe\0",
+            "EIRENE_TEST_CHILD=1\0LOCALAPPDATA={work}\\Local\0OS=Windows_NT\0",
+            "PATH={root}\\System32;{root};{root}\\System32\\WindowsPowerShell\\v1.0\0",
+            "PATHEXT=.COM;.EXE;.BAT;.CMD\0SystemDrive={drive}\0SystemRoot={root}\0",
+            "TEMP={work}\0TMP={work}\0USERPROFILE={work}\0windir={root}\0"
+        ),
+        work = dir.display(),
+        root = std::env::var("SystemRoot").unwrap(),
+        drive = std::env::var("SystemDrive").unwrap(),
     ));
     // SAFETY: all arguments outlive creation, no handles are inherited, and
     // the child's initial thread remains suspended until assignment succeeds.
@@ -475,6 +483,8 @@ fn restricted_process_tree() -> io::Result<()> {
     fs::write(parent.path().join("credential"), b"secret")?;
     let scope = grant_empty(&dir)?;
     let restricted = token(&scope)?;
+    fs::create_dir(dir.join("Roaming"))?;
+    fs::create_dir(dir.join("Local"))?;
     let exe = dir.join("unknown-compiler.exe");
     fs::copy(std::env::current_exe()?, &exe)?;
     let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
