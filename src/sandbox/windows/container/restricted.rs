@@ -383,16 +383,17 @@ fn restricted_workspace_access() -> io::Result<()> {
 
 // Test the actual primary token in a new process. Keep this separate from
 // the impersonation checks: a process needs loader and child-process access.
-fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -> io::Result<()> {
+fn run_fixture(
+    scope: &Scope,
+    restricted: &OwnedHandle,
+    dir: &std::path::Path,
+    exe: &std::path::Path,
+    args: &str,
+) -> io::Result<u32> {
     use windows_sys::Win32::System::JobObjects::*;
-    let exe = dir.join("unknown-compiler.exe");
-    fs::copy(std::env::current_exe()?, &exe)?;
     let app = wide(exe.to_str().unwrap());
     let cwd = wide(dir.to_str().unwrap());
-    let mut command = wide(format!(
-        "\"{}\" restricted_process_child --ignored --test-threads=1",
-        exe.display()
-    ));
+    let mut command = wide(format!("\"{}\" {args}", exe.display()));
     let environment = wide(format!(
         "EIRENE_TEST_CHILD=1\0PATH={root}\\System32\0SystemRoot={root}\0TEMP={}\0TMP={}\0",
         dir.display(),
@@ -452,9 +453,9 @@ fn run_fixture(scope: &Scope, restricted: &OwnedHandle, dir: &std::path::Path) -
         );
         let mut code = 0;
         check(GetExitCodeProcess(process.as_raw_handle(), &mut code))?;
-        assert_eq!(code, 0, "restricted process status {code:#x}");
+        eprintln!("restricted {} status {code:#x}", exe.display());
+        Ok(code)
     }
-    Ok(())
 }
 
 #[test]
@@ -474,7 +475,38 @@ fn restricted_process_tree() -> io::Result<()> {
     fs::write(parent.path().join("credential"), b"secret")?;
     let scope = grant_empty(&dir)?;
     let restricted = token(&scope)?;
-    run_fixture(&scope, &restricted, &dir)?;
+    let exe = dir.join("unknown-compiler.exe");
+    fs::copy(std::env::current_exe()?, &exe)?;
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    // Exercise each loader independently, even when an earlier one fails.
+    let native = run_fixture(
+        &scope,
+        &restricted,
+        &dir,
+        &exe,
+        "restricted_process_child --ignored --test-threads=1",
+    );
+    let cmd = run_fixture(
+        &scope,
+        &restricted,
+        &dir,
+        &system.join("cmd.exe"),
+        "/d /c echo ok>cmd-proof",
+    );
+    let ps = run_fixture(
+        &scope,
+        &restricted,
+        &dir,
+        &system.join("WindowsPowerShell/v1.0/powershell.exe"),
+        r#"-NoProfile -NonInteractive -Command "Set-Content -Encoding Ascii -Path ps-proof -Value ok""#,
+    );
+    eprintln!("native={native:?} cmd={cmd:?} powershell={ps:?}");
+    assert_eq!(native?, 0);
+    assert_eq!(cmd?, 0);
+    assert_eq!(ps?, 0);
+    for file in ["cmd-proof", "ps-proof"] {
+        assert_eq!(fs::read_to_string(dir.join(file))?.trim(), "ok");
+    }
     assert_eq!(fs::read(dir.join("child-proof"))?, b"ok");
     assert_eq!(fs::read(dir.join("grandchild-proof"))?, b"ok");
     assert!(!parent.path().join("escape").exists());
