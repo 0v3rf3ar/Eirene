@@ -285,6 +285,9 @@ fn run() -> io::Result<i32> {
         return Err(denied());
     }
     let mut values = BTreeMap::new();
+    // Redirected Python streams otherwise use the ANSI code page, so even
+    // pip --version fails when its installation path contains Unicode.
+    values.insert("PYTHONIOENCODING".to_owned(), "utf-8".into());
     for (name, value) in env::vars_os() {
         let key = name.to_string_lossy().to_uppercase();
         if inherit(&key)
