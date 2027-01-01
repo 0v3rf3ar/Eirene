@@ -199,15 +199,30 @@ fn duplicate(id: u32) -> io::Result<OwnedHandle> {
         Ok(OwnedHandle::from_raw_handle(out))
     }
 }
+pub(super) fn launch_native(args: &[String], cwd: &Path, block: &[u16]) -> io::Result<i32> {
+    launch(None, false, args, cwd, block)
+}
+
 fn launch(
-    profile: &Profile,
+    profile: Option<&Profile>,
     network: bool,
     args: &[String],
     cwd: &Path,
     env_block: &[u16],
 ) -> io::Result<i32> {
     let exe = wide(&args[0]);
-    let mut line = wide(args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "));
+    // cmd /s /c consumes a raw command tail, not CRT-escaped arguments.
+    let raw_cmd = profile.is_none()
+        && args.len() == 5
+        && args[1..4] == ["/d", "/s", "/c"]
+        && Path::new(&args[0])
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case("cmd.exe"));
+    let mut line = if raw_cmd {
+        wide(format!("{} /d /s /c \"{}\"", quote(&args[0]), args[4]))
+    } else {
+        wide(args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(" "))
+    };
     let dir = wide(cwd);
     let streams = [
         duplicate(STD_INPUT_HANDLE)?,
@@ -231,7 +246,7 @@ fn launch(
             Attributes: 4,
         };
         let security = SECURITY_CAPABILITIES {
-            AppContainerSid: profile.sid,
+            AppContainerSid: profile.map_or(null_mut(), |p| p.sid),
             Capabilities: if network { &mut cap } else { null_mut() },
             CapabilityCount: network as u32,
             Reserved: 0,
@@ -245,15 +260,17 @@ fn launch(
         let list = storage.as_mut_ptr().cast();
         check(InitializeProcThreadAttributeList(list, 2, 0, &mut size))?;
         let _attributes = Attributes(storage);
-        check(UpdateProcThreadAttribute(
-            list,
-            0,
-            PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
-            (&raw const security).cast(),
-            size_of_val(&security),
-            null_mut(),
-            null_mut(),
-        ))?;
+        if profile.is_some() {
+            check(UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const security).cast(),
+                size_of_val(&security),
+                null_mut(),
+                null_mut(),
+            ))?;
+        }
         check(UpdateProcThreadAttribute(
             list,
             0,
@@ -393,7 +410,7 @@ pub(crate) fn run() -> io::Result<i32> {
         .flat_map(|(k, v)| wide(format!("{k}={v}")))
         .chain([0])
         .collect();
-    let code = launch(&profile, policy.network, &args, &cwd, &block)?;
+    let code = launch(Some(&profile), policy.network, &args, &cwd, &block)?;
     snapshot.sync()?;
     Ok(code)
 }

@@ -74,6 +74,7 @@ pub(super) fn acquire(workspace: &Path, session: &str) -> io::Result<PathBuf> {
 
 // Arguments to env are interpreted after entering the sandbox. Never install
 // user-selected loader or shell settings on the launcher itself.
+#[cfg(unix)]
 pub(super) fn overrides(cmd: &mut Command, settings: &serde_json::Value) -> io::Result<()> {
     if settings.is_null() {
         return Ok(());
@@ -97,6 +98,7 @@ pub(super) fn overrides(cmd: &mut Command, settings: &serde_json::Value) -> io::
     Ok(())
 }
 
+#[cfg(unix)]
 pub(super) fn configure(cmd: &mut Command, dir: &Path) {
     for key in ["TMPDIR", "TMP", "TEMP"] {
         cmd.env(key, dir);
@@ -131,6 +133,7 @@ pub(super) fn configure(cmd: &mut Command, dir: &Path) {
     }
 }
 
+#[cfg(unix)]
 #[test]
 #[ignore = "requires native sandbox, loopback and installed development tools"]
 fn developer_compatibility() -> io::Result<()> {

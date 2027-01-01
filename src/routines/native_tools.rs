@@ -213,8 +213,11 @@ impl<'a> Tools<'a> {
             shell["name"] = json!("shell");
             #[cfg(windows)]
             {
+                if self.network && self.allowed("edit") && self.task.access != "full-access" {
+                    shell["parameters"]["properties"]["arguments"] = json!({"type":"array","items":{"type":"string"},"description":"Native Developer only: supply exact arguments to run command as an executable without a shell."});
+                }
                 shell["description"] = json!(
-                    "Run PowerShell in the active profile. AppContainer stages workspace changes until exit."
+                    "Run the configured Windows shell (default PowerShell). Strict stages changes until exit."
                 );
             }
             #[cfg(unix)]
@@ -482,6 +485,7 @@ impl<'a> Tools<'a> {
                 }
                 if self.network
                     && !full
+                    && params["arguments"].is_null()
                     && name == "run_command"
                     && params["execution"] != "background"
                     && let Some(mut cmd) = github::read(script, self.workspace)
@@ -525,14 +529,32 @@ impl<'a> Tools<'a> {
                     self.reviewed_session.or(Some(&self.task.id)),
                 )?;
                 #[cfg(windows)]
-                let mut command = crate::sandbox::unix_shell(
-                    self.workspace,
-                    &working,
-                    script,
-                    self.allowed("edit"),
-                    self.network,
-                    full,
-                )?;
+                let mut command = {
+                    let config = crate::config::Config::load()?;
+                    if !full && self.allowed("edit") && self.network && !config.isolate_network() {
+                        crate::sandbox::windows::native::command(
+                            self.workspace,
+                            &working,
+                            self.reviewed_session.unwrap_or(&self.task.id),
+                            params,
+                            &config,
+                        )?
+                    } else {
+                        if !params["arguments"].is_null() {
+                            return Err(error(
+                                "Direct arguments require authorized, writable, online Native Developer mode",
+                            ));
+                        }
+                        crate::sandbox::unix_shell(
+                            self.workspace,
+                            &working,
+                            script,
+                            self.allowed("edit"),
+                            self.network,
+                            full,
+                        )?
+                    }
+                };
                 let remaining = self
                     .deadline
                     .saturating_duration_since(Instant::now())

@@ -1490,15 +1490,22 @@ fn plain(text: &str) -> String {
 }
 
 fn main() -> ExitCode {
-    #[cfg(unix)]
+    #[cfg(windows)]
+    if let Some(result) = sandbox::windows::native::dispatch() {
+        return match result {
+            Ok(code) => std::process::exit(code),
+            Err(error) => {
+                eprintln!("Windows Native Developer: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     struct Cleanup;
-    #[cfg(unix)]
     impl Drop for Cleanup {
         fn drop(&mut self) {
             sandbox::runtime::cleanup()
         }
     }
-    #[cfg(unix)]
     let _cleanup = Cleanup;
     #[cfg(windows)]
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--internal-appcontainer")) {

@@ -22,7 +22,13 @@ pub(super) fn platform_checks(
     }
     report["appcontainer_available"] = json!(ready);
     report["sandbox_launcher_available"] = json!(ready);
-    report["native_windows_approval_required"] = json!(!ready);
+    let native = !config.isolate_network();
+    report["native_windows_approval_required"] = json!(config.strict());
+    report["writable_command_backend"] = if native {
+        json!({"profile":"Developer","backend":"Native","workspace":"Direct","process_management":"Windows Job Object","filesystem_isolation":"None (application checks only)","network_isolation":"None","credential_filtering":true,"workspace_size_limit":null})
+    } else {
+        json!({"profile":"Strict","backend":"AppContainer","workspace":"Snapshot","workspace_size_limit":1073741824})
+    };
     report["scheduler_tools"] = json!({});
     report["sandbox_ready"] = json!(ready);
     checks.require(

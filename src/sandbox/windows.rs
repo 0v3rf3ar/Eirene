@@ -13,6 +13,8 @@ use windows_sys::Win32::{Storage::FileSystem::*, System::JobObjects::*};
 pub(crate) mod container;
 const LIMIT: usize = 256 * 1024;
 
+pub(crate) mod native;
+
 fn denied() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -101,6 +103,56 @@ fn check_protected(path: &Path, protected: &[PathBuf]) -> io::Result<()> {
         return Err(denied());
     }
     Ok(())
+}
+pub(crate) fn external_paths(root: &Path, cwd: &Path, words: &[String]) -> io::Result<bool> {
+    let protected = protected_paths(root)?;
+    let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+    let workspace = fold(&root.canonicalize()?);
+    let mut external = !fold(cwd).starts_with(&workspace);
+    for word in words {
+        let value = word.split_once('=').map_or(word.as_str(), |(_, v)| v);
+        let normalized = value.replace('/', "\\");
+        let lower = normalized.to_lowercase();
+        if lower.split('\\').any(|p| {
+            matches!(
+                p,
+                ".ssh"
+                    | ".aws"
+                    | ".azure"
+                    | ".gnupg"
+                    | ".netrc"
+                    | ".npmrc"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | ".git-credentials"
+            ) || p.ends_with(".pem")
+                || p.ends_with(".pfx")
+                || p.ends_with(".key")
+        }) {
+            return Err(denied());
+        }
+        let literal = normalized.strip_prefix(r"\\?\").unwrap_or(&normalized);
+        if literal.starts_with(r"\\")
+            || literal.to_uppercase().starts_with(r"UNC\")
+            || literal.starts_with('~')
+        {
+            // Never contact a remote server just to obtain approval.
+            external = true;
+            continue;
+        }
+        let path = Path::new(literal);
+        if path.has_root() || literal.contains(':') || literal.split('\\').any(|p| p == "..") {
+            external = true;
+        }
+        let joined = cwd.join(path);
+        if let Some(resolved) = joined.ancestors().find_map(|p| p.canonicalize().ok()) {
+            check_protected(&resolved, &protected)?;
+            external |= !fold(&resolved).starts_with(&workspace);
+        } else {
+            external = true;
+        }
+    }
+    Ok(external)
 }
 fn protected_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let path = root.canonicalize()?;

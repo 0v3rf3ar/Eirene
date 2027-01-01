@@ -442,6 +442,7 @@ impl<'a> InteractiveTools<'a> {
             None
         };
         let requested = if requested.is_none()
+            && !(cfg!(windows) && self.network)
             && name == "run_command"
             && ui.approve.is_some()
             && !ui.options.sandbox_read_only
@@ -577,7 +578,9 @@ impl<'a> InteractiveTools<'a> {
             }
             match approve(Approval {
                 title,
-                reason: crate::terminal_text(requested.unwrap_or_default()),
+                reason: crate::terminal_text(requested.unwrap_or_else(|| if cfg!(windows) && self.network && command_key.is_some() {
+                    "Native command: sensitive, compound or not fully verifiable. Approval permits current-user access, including outside this workspace."
+                } else {""})),
                 tool: if escalate {
                     "request_full_access"
                 } else if name == "mcp_invoke" || command_key.is_some() {

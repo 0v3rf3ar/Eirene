@@ -1,5 +1,4 @@
 pub(crate) mod output;
-#[cfg(unix)]
 pub(crate) mod runtime;
 
 use std::{
@@ -11,6 +10,18 @@ use std::{
 // Keep native reads and shell masks in sync, including when HOME is the
 // workspace. Deny both the named entry and a resolved symlink target.
 const SENSITIVE_HOME: &[&str] = &[
+    #[cfg(windows)]
+    "AppData/Roaming/GitHub CLI",
+    #[cfg(windows)]
+    "AppData/Roaming/gh",
+    #[cfg(windows)]
+    "AppData/Roaming/gcloud",
+    #[cfg(windows)]
+    "AppData/Local/Google/Chrome/User Data",
+    #[cfg(windows)]
+    "AppData/Local/Microsoft/Edge/User Data",
+    #[cfg(windows)]
+    "AppData/Roaming/Mozilla/Firefox/Profiles",
     ".ssh",
     ".config/gh",
     ".config/gcloud",
@@ -1048,21 +1059,14 @@ pub fn probe(workspace: &Path, writable: bool, full: bool) -> io::Result<String>
     } else {
         "read-only"
     };
+    let config = crate::config::Config::load()?;
+    if writable && !config.isolate_network() {
+        return Ok("Windows Developer · Native (current user) · direct workspace, no size limit · application permissions and credential filtering · Windows Job Object · no OS filesystem or network isolation".into());
+    }
     #[cfg(not(test))]
     windows::container::probe()?;
-    let config = crate::config::Config::load()?;
-    let profile = if config.strict() {
-        "Strict"
-    } else {
-        "Developer (AppContainer fallback)"
-    };
-    let network = if config.isolate_network() {
-        "offline"
-    } else {
-        "enabled"
-    };
     Ok(format!(
-        "Windows AppContainer · {mode} · {profile} · network {network}"
+        "Windows AppContainer · {mode} · Strict · network offline · workspace snapshot (1 GiB limit)"
     ))
 }
 
@@ -1201,7 +1205,7 @@ pub(crate) fn capture_windows(
 
 #[cfg(windows)]
 pub fn scope_guidance() -> &'static str {
-    " Use Windows PowerShell. Sandboxed commands run in an isolated workspace snapshot."
+    " Use PowerShell by default. Windows Strict stages changes in a snapshot; authorized Native Developer runs directly as the user."
 }
 #[cfg(windows)]
 pub fn unix_shell(
@@ -1215,41 +1219,8 @@ pub fn unix_shell(
     let mut command = if full {
         Command::new(powershell_path()?)
     } else {
-        // AppContainer still controls access to these locations. Do not change host ACLs.
-        let config = crate::config::Config::load()?;
-        let mut values = Vec::new();
-        if !config.strict() {
-            for key in [
-                "PATH",
-                "JAVA_HOME",
-                "DOTNET_ROOT",
-                "RUSTUP_HOME",
-                "GOROOT",
-                "ANDROID_HOME",
-                "VCToolsInstallDir",
-                "WindowsSdkDir",
-                "INCLUDE",
-                "LIB",
-                "LIBPATH",
-            ] {
-                if let Ok(value) = env::var(key) {
-                    values.push((key, value));
-                }
-            }
-        }
-        let vars = values
-            .iter()
-            .map(|(k, v)| (*k, v.as_str()))
-            .collect::<Vec<_>>();
-        let mut cmd = helper(
-            workspace,
-            working,
-            writable,
-            &[],
-            &[],
-            &vars,
-            network && !config.isolate_network(),
-        )?;
+        let _ = network;
+        let mut cmd = helper(workspace, working, writable, &[], &[], &[], false)?;
         cmd.arg(powershell_path()?);
         cmd
     };

@@ -497,8 +497,27 @@ impl Config {
         self.data.get(key).unwrap_or(&self.data["connection"][key])
     }
 
+    #[cfg(windows)]
+    pub(crate) fn set_native(enabled: bool) -> io::Result<()> {
+        Self::update(|config| {
+            config.data["sandbox_profile"] = json!(if enabled { "developer" } else { "strict" });
+            config.data["windows_native_consent"] = if enabled {
+                json!("current-user-v1")
+            } else {
+                Value::Null
+            };
+            Ok(())
+        })
+    }
+
     pub fn strict(&self) -> bool {
         let configured = self.setting("sandbox_profile");
+        if cfg!(windows)
+            && (configured != "developer"
+                || self.data["windows_native_consent"] != "current-user-v1")
+        {
+            return true;
+        }
         if !configured.is_null() && configured != "developer" {
             return true;
         }
@@ -1002,7 +1021,15 @@ mod tests {
     fn network_respects_profile_and_legacy_offline_preferences() {
         for (data, offline) in [
             (json!({}), !cfg!(target_os = "linux")),
-            (json!({"sandbox_profile":"developer"}), false),
+            (json!({"sandbox_profile":"developer"}), cfg!(windows)),
+            (
+                json!({"sandbox_profile":"developer","windows_native_consent":"current-user-v1"}),
+                false,
+            ),
+            (
+                json!({"sandbox_profile":"developer","windows_native_consent":"current-user-v1","isolate_network":true}),
+                true,
+            ),
             (
                 json!({"sandbox_profile":"strict","isolate_network":false}),
                 true,

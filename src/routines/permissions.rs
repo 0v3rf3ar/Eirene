@@ -1,5 +1,7 @@
-//! Preflight for recognizable operations. Kernel confinement remains authoritative.
+//! Preflight for recognizable operations. Native processes are not confined.
 use super::*;
+#[cfg(any(windows, test))]
+mod scan;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Decision {
@@ -127,6 +129,59 @@ pub(super) fn check(
         return Err(error("permissions must be an ordered array"));
     }
     let decision = evaluate(rules, workspace, &task.name, session, name, args)?;
+    #[cfg(windows)]
+    let decision = if matches!(name, "run_command" | "start_process")
+        && !config.isolate_network()
+        && task.access != "full-access"
+        && task.tools.iter().any(|s| s == "edit")
+    {
+        let scan = scan::analyze(
+            args,
+            config
+                .setting("windows_shell")
+                .as_str()
+                .unwrap_or("powershell"),
+        )?;
+        let mut result = decision;
+        for operation in &scan.commands {
+            result = result.max(evaluate(
+                rules,
+                workspace,
+                &task.name,
+                session,
+                name,
+                &json!({"command":operation}),
+            )?);
+        }
+        if scan.opaque
+            && rules.as_array().into_iter().flatten().any(|rule| {
+                rule["action"] == "deny"
+                    && [
+                        ("workspace", workspace.to_string_lossy().as_ref()),
+                        ("agent", task.name.as_str()),
+                        ("session", session),
+                        ("tool", name),
+                    ]
+                    .iter()
+                    .all(|(k, v)| {
+                        rule.get(*k)
+                            .is_none_or(|p| p.as_str().is_some_and(|s| matches(s, v)))
+                    })
+            })
+        {
+            return Ok(Deny);
+        }
+        let cwd = workspace
+            .join(args["workdir"].as_str().unwrap_or("."))
+            .canonicalize()?;
+        let external = crate::sandbox::windows::external_paths(workspace, &cwd, &scan.paths)?;
+        if external || scan.opaque || scan.compound || !args["arguments"].is_null() {
+            result = result.max(ConfirmCommand);
+        }
+        result
+    } else {
+        decision
+    };
     if decision == ConfirmCommand
         && config.extension("command_approvals")[command_key(workspace, task, name, args)?] == true
     {
@@ -141,8 +196,29 @@ pub(super) fn command_key(
     name: &str,
     args: &Value,
 ) -> io::Result<String> {
+    #[cfg(not(windows))]
     let input =
         serde_json::to_vec(&(workspace, &task.name, &task.access, &task.tools, name, args))?;
+    #[cfg(windows)]
+    let input = {
+        let config = crate::config::Config::load()?;
+        let cwd = workspace
+            .join(args["workdir"].as_str().unwrap_or("."))
+            .canonicalize()?;
+        serde_json::to_vec(&(
+            "windows-command-v1",
+            workspace,
+            cwd,
+            &task.name,
+            &task.access,
+            &task.tools,
+            name,
+            args,
+            config.isolate_network(),
+            config.setting("windows_shell"),
+            config.setting("session_environment"),
+        ))?
+    };
     Ok(crate::identity::sha256(&input)
         .iter()
         .map(|b| format!("{b:02x}"))

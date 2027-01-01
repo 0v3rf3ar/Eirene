@@ -372,7 +372,6 @@ fn execute_attempt(task: &Task, cwd: &Path) -> Value {
         );
         super::delegation::stop_live(&cwd, &session);
         crate::process_menu::stop_all()?;
-        #[cfg(unix)]
         crate::sandbox::runtime::release(&cwd, &session);
         match result {
             Ok(usage) => {
