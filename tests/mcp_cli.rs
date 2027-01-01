@@ -338,10 +338,20 @@ require('readline').createInterface({input:process.stdin}).on('line', line => {
         let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
         settings["sandbox_profile"] = json!(profile);
         fs::write(config, serde_json::to_vec(&settings).unwrap()).unwrap();
-        let result = probe();
-        assert!(result.contains("Connected"), "{result}");
-        assert!(proof.exists());
-        fs::remove_file(&proof).unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..21 {
+            let start = std::time::Instant::now();
+            let result = probe();
+            samples.push(start.elapsed());
+            assert!(result.contains("Connected"), "{result}");
+            assert!(proof.exists());
+            fs::remove_file(&proof).unwrap();
+        }
+        samples.sort();
+        eprintln!(
+            "{profile} MCP CLI startup median={:?} p95={:?}",
+            samples[10], samples[19]
+        );
     }
     fs::write(server, "process.exit(1)").unwrap();
     assert!(probe().contains("Needs native trust"));

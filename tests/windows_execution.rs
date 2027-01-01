@@ -210,12 +210,24 @@ fn toolchains_and_persistent_venv() -> io::Result<()> {
     eprintln!("{}", String::from_utf8_lossy(&out.stdout));
     success(out);
     if f.work.join(".venv").exists() {
-        success(
+        measure("venv import", || {
             f.broker(true)
                 .arg(f.work.join(".venv/Scripts/python.exe"))
                 .args(["-c", "import sys,pip; assert sys.prefix != sys.base_prefix"])
-                .output()?,
-        );
+                .output()
+        })?;
+        measure("loopback server bind and listen", || {
+            f.broker(true)
+                .arg(f.work.join(".venv/Scripts/python.exe"))
+                .args([
+                    "-c",
+                    "import socket; s=socket.socket(); s.bind(('127.0.0.1',0)); s.listen()",
+                ])
+                .output()
+        })?;
+    }
+    if f.work.join("fixture/target/debug/fixture.exe").exists() {
+        measure("compiler invocation", || f.cmd(true, "rustc --version"))?;
     }
     Ok(())
 }
@@ -267,17 +279,27 @@ fn broker_latency() -> io::Result<()> {
     let f = Fixture::new()?;
     f.config(true, false)?;
     for native in [true, false] {
-        let mut samples = Vec::new();
-        for _ in 0..11 {
-            let start = Instant::now();
-            success(f.cmd(native, "ver")?);
-            samples.push(start.elapsed());
+        for script in ["exit /b 0", "ver"] {
+            measure(&format!("native={native} {script}"), || {
+                f.cmd(native, script)
+            })?;
         }
-        samples.sort();
-        eprintln!(
-            "native={native} cmd ver median={:?} p95={:?}",
-            samples[5], samples[10]
-        );
     }
+    fs::File::create(f.work.join("large"))?.set_len((1 << 30) + 1)?;
+    for i in 0..1000 {
+        fs::write(f.work.join(format!("file-{i}")), "test")?;
+    }
+    measure("native >1 GiB 1000 files ver", || f.cmd(true, "ver"))
+}
+
+fn measure(label: &str, mut run: impl FnMut() -> io::Result<Output>) -> io::Result<()> {
+    let mut samples = Vec::new();
+    for _ in 0..21 {
+        let start = Instant::now();
+        success(run()?);
+        samples.push(start.elapsed());
+    }
+    samples.sort();
+    eprintln!("{label} median={:?} p95={:?}", samples[10], samples[19]);
     Ok(())
 }

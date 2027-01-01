@@ -437,13 +437,7 @@ impl<'a> Tools<'a> {
                     timeout: Some(remaining.as_secs().max(1) as u32),
                     max_tokens: None,
                 })?;
-                let tools = Tools {
-                    workspace: self.workspace,
-                    task: &child,
-                    deadline: self.deadline,
-                    reviewed_session: None,
-                    network: false,
-                };
+                let tools = Tools::with_deadline(&child, self.workspace, self.deadline, false);
                 let mut output = String::new();
                 turn.execute_routine(
                     arg("prompt")?,

@@ -68,13 +68,13 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo test --locked --test windows_execution -- --nocapture
       - if: ${{ !cancelled() }}
-        run: cargo test --locked --bin eirene routines::permissions
+        run: cargo test --locked --bin eirene routines::permissions -- --nocapture
       - if: ${{ !cancelled() }}
         run: cargo test --locked --bin eirene network_respects_profile_and_legacy_offline_preferences
       - if: ${{ !cancelled() }}
         run: cargo test --locked --bin eirene sandbox::windows::native
       - if: ${{ !cancelled() }}
-        run: cargo test --locked --test mcp_cli native_windows_server
+        run: cargo test --locked --test mcp_cli native_windows_server -- --nocapture
       - run: cargo test --locked --bin eirene tui::help::tests
       - run: cargo test --locked --bin eirene routines::native_tools::tests::windows
       - if: ${{ !cancelled() }}

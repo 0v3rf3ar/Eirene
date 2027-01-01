@@ -288,6 +288,20 @@ fn compound_denials_and_scope() {
     assert_eq!(check("echo hi && git push origin"), Deny);
     assert_eq!(check("custom test | cat"), Ask);
     assert_eq!(check("another-compiler test"), Allow);
+    #[cfg(windows)]
+    {
+        let mut samples = Vec::new();
+        for _ in 0..101 {
+            let start = std::time::Instant::now();
+            assert_eq!(check("cargo test"), Allow);
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        eprintln!(
+            "permission rules median={:?} p95={:?}",
+            samples[50], samples[95]
+        );
+    }
     assert!(sensitive("sudo apt install x"));
     assert!(!sensitive("cargo test"));
     let deny =
