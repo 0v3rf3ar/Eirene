@@ -26,7 +26,7 @@ pub(crate) fn cleanup() {
     }
 }
 
-pub(super) fn acquire(workspace: &Path, session: &str) -> io::Result<PathBuf> {
+pub(crate) fn acquire(workspace: &Path, session: &str) -> io::Result<PathBuf> {
     let key = (workspace.canonicalize()?, session.to_owned());
     let mut sessions = SESSIONS
         .lock()

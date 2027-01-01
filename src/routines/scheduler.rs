@@ -2,6 +2,44 @@ use super::*;
 use crate::sandbox::output::{CapturedStream, SHELL_STDERR, SHELL_STDOUT};
 use std::process::{Output, Stdio};
 
+#[cfg(all(test, windows))]
+#[test]
+fn windows_session_deadline() -> io::Result<()> {
+    use crate::sandbox::runtime;
+    let work = tempfile::tempdir()?;
+    let root = work.path();
+    let a = runtime::acquire(root, "first")?;
+    let b = runtime::acquire(root, "second")?;
+    assert_ne!(a, b);
+    let exe = std::env::var_os("ComSpec").unwrap();
+    let run = |dir: &Path, script: &str, limit| {
+        let mut cmd = Command::new(&exe);
+        let cwd = dir.join("files");
+        cmd.current_dir(cwd.to_str().unwrap().trim_start_matches(r"\\?\"))
+            .args(["/d", "/c", script]);
+        checked(&mut cmd, limit)
+    };
+    let limit = Duration::from_secs(10);
+    run(&a, "echo session>state", limit)?;
+    assert_eq!(
+        run(&runtime::acquire(root, "first")?, "type state", limit)?,
+        "session"
+    );
+    assert!(!b.join("files/state").exists());
+    let err = run(
+        &b,
+        "echo started>proof & ping -n 30 127.0.0.1 >nul & echo bad>late",
+        Duration::from_secs(2),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(b.join("files/proof").exists());
+    assert!(!b.join("files/late").exists());
+    runtime::release(root, "first");
+    runtime::release(root, "second");
+    Ok(())
+}
+
 pub fn checked(command: &mut Command, limit: Duration) -> io::Result<String> {
     checked_with_input(command, limit, Stdio::null())
 }

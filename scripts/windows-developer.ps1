@@ -23,7 +23,7 @@ if (Available 'node.exe') {
         'const value: number = 42; if(value!==42) throw Error()' | Set-Content -Encoding ascii typed.ts
         tsc.cmd typed.ts; Check 'tsc'
         node.exe typed.js; Check 'typescript output'
-    }
+    } elseif ($env:PATH -like '*\ts\node_modules\.bin*') { throw 'provisioned TypeScript missing' }
 }
 foreach ($cc in @('gcc.exe','g++.exe')) {
     if (Available $cc) {

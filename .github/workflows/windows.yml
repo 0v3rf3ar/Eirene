@@ -61,6 +61,11 @@ jobs:
         with:
           node-version: 'lts/*'
           package-manager-cache: false
+      - name: Provision TypeScript for native compiler coverage
+        run: |
+          npm install --prefix "$env:RUNNER_TEMP/ts" --ignore-scripts --no-audit --no-fund typescript@5.9.3
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "$env:RUNNER_TEMP\ts\node_modules\.bin" >> $env:GITHUB_PATH
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --locked --bin eirene browser
       - run: cargo test --locked --bin eirene sandbox::windows::tests
@@ -73,6 +78,8 @@ jobs:
         run: cargo test --locked --bin eirene network_respects_profile_and_legacy_offline_preferences
       - if: ${{ !cancelled() }}
         run: cargo test --locked --bin eirene sandbox::windows::native
+      - name: Test session runtimes and hard scheduler deadlines
+        run: cargo test --locked --bin eirene windows_session_deadline
       - if: ${{ !cancelled() }}
         run: cargo test --locked --test mcp_cli native_windows_server -- --nocapture
       - run: cargo test --locked --bin eirene tui::help::tests
