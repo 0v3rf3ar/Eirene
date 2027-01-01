@@ -116,12 +116,25 @@ fn check_protected(path: &Path, protected: &[PathBuf]) -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn external_paths(root: &Path, cwd: &Path, words: &[String]) -> io::Result<bool> {
+    Ok(path_scope(root, cwd, words)?.0)
+}
+
+// Include canonical external targets in approvals, not just their spellings.
+pub(crate) fn path_scope(
+    root: &Path,
+    cwd: &Path,
+    words: &[String],
+) -> io::Result<(bool, Vec<PathBuf>)> {
+    let mut targets = Vec::new();
     let protected = protected_paths(root)?;
     let fold = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
     let workspace = fold(&root.canonicalize()?);
     let mut external = !fold(cwd).starts_with(&workspace);
     for word in words {
-        let value = word.split_once('=').map_or(word.as_str(), |(_, v)| v);
+        let value = word
+            .split_once('=')
+            .filter(|(k, _)| !k.contains(['/', '\\', ':']))
+            .map_or(word.as_str(), |(_, v)| v);
         let normalized = value.replace('/', "\\");
         let lower = normalized.to_lowercase();
         if lower.split('\\').any(|p| {
@@ -158,12 +171,15 @@ pub(crate) fn external_paths(root: &Path, cwd: &Path, words: &[String]) -> io::R
         let joined = cwd.join(path);
         if let Some(resolved) = joined.ancestors().find_map(|p| p.canonicalize().ok()) {
             check_protected(&resolved, &protected)?;
-            external |= !fold(&resolved).starts_with(&workspace);
+            if !fold(&resolved).starts_with(&workspace) {
+                external = true;
+                targets.push(resolved);
+            }
         } else {
             external = true;
         }
     }
-    Ok(external)
+    Ok((external, targets))
 }
 fn protected_paths(root: &Path) -> io::Result<Vec<PathBuf>> {
     let path = root.canonicalize()?;

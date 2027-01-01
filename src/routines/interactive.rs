@@ -487,7 +487,9 @@ impl<'a> InteractiveTools<'a> {
                 "Native MCP invocation is disabled in read-only mode.",
             ));
         }
-        let decision = permissions::check(
+        let policy_config = crate::config::Config::load()?;
+        let decision = permissions::check_config(
+            &policy_config,
             &self.workspace,
             &self.task,
             &self.session,
@@ -498,17 +500,31 @@ impl<'a> InteractiveTools<'a> {
             return Ok(failure("Denied by user permission policy."));
         }
         // A session approval for one catalog tool must never authorize the dispatcher.
-        let command_key = if decision == Decision::ConfirmCommand && !escalate {
+        let native_command = cfg!(windows)
+            && !escalate
+            && self.network
+            && !policy_config.isolate_network()
+            && matches!(name, "run_command" | "start_process")
+            && self.task.access != "full-access"
+            && self.task.tools.iter().any(|g| g == "edit");
+        let operation_key = if (decision == Decision::ConfirmCommand && !escalate) || native_command
+        {
             Some(permissions::command_key(
+                &policy_config,
                 &self.workspace,
                 &self.task,
+                &self.session,
                 name,
                 args,
             )?)
         } else {
             None
         };
-        let key = if let Some(key) = command_key.as_deref() {
+        let command_key = operation_key.as_deref().filter(|_| {
+            decision == Decision::ConfirmCommand
+                || (native_command && ui.mode == "manual" && decision == Decision::Default)
+        });
+        let key = if let Some(key) = command_key {
             key
         } else if edit {
             "session_edits"
@@ -520,7 +536,8 @@ impl<'a> InteractiveTools<'a> {
         let needs_approval = escalate
             || decision == Decision::Ask
             || (command_key.is_some() && !self.approvals.borrow().contains(key))
-            || (!self.approvals.borrow().contains(key)
+            || (!(native_command && decision == Decision::Allow)
+                && !self.approvals.borrow().contains(key)
                 && match ui.mode {
                     "manual" => ui.approve.is_some() || mutation,
                     "accept" => {
@@ -583,21 +600,15 @@ impl<'a> InteractiveTools<'a> {
             }
             let reason = requested.unwrap_or_default().to_owned();
             #[cfg(windows)]
-            let reason = if !escalate
-                && self.network
-                && matches!(name, "run_command" | "start_process")
-                && self.task.access != "full-access"
-                && self.task.tools.iter().any(|g| g == "edit")
-            {
+            let reason = if native_command {
                 let cwd = self
                     .workspace
                     .join(args["workdir"].as_str().unwrap_or("."))
                     .canonicalize()?;
                 let operation = if args["arguments"].is_null() {
-                    let config = crate::config::Config::load()?;
                     format!(
                         "{}: {}",
-                        config
+                        policy_config
                             .setting("windows_shell")
                             .as_str()
                             .unwrap_or("PowerShell"),
@@ -798,9 +809,16 @@ impl<'a> InteractiveTools<'a> {
             } else {
                 &self.task
             };
-            native_tools::Tools::with_deadline(task, &self.workspace, self.deadline(), self.network)
-                .reviewed(&self.session)
-                .call_cancellable(name, args, cancel, Some(stream))
+            let tools = native_tools::Tools::with_deadline(
+                task,
+                &self.workspace,
+                self.deadline(),
+                self.network,
+            )
+            .reviewed(&self.session);
+            #[cfg(windows)]
+            let tools = tools.with_operation(operation_key.as_deref());
+            tools.call_cancellable(name, args, cancel, Some(stream))
         };
         if let Some(pending) = pending
             && let Err(err) = self

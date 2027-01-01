@@ -124,6 +124,17 @@ pub(super) fn check(
     args: &Value,
 ) -> io::Result<Decision> {
     let config = crate::config::Config::load()?;
+    check_config(&config, workspace, task, session, name, args)
+}
+
+pub(super) fn check_config(
+    config: &crate::config::Config,
+    workspace: &Path,
+    task: &Task,
+    session: &str,
+    name: &str,
+    args: &Value,
+) -> io::Result<Decision> {
     let rules = config.setting("permissions");
     if !rules.is_null() && !rules.is_array() {
         return Err(error("permissions must be an ordered array"));
@@ -179,15 +190,28 @@ pub(super) fn check(
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Deny),
             Err(err) => return Err(err),
         };
-        if external || scan.opaque || scan.compound || !args["arguments"].is_null() {
+        if external
+            || scan.opaque
+            || scan.compound
+            || !args["arguments"].is_null()
+            || scan.commands.iter().any(|op| sensitive(op))
+        {
             result = result.max(ConfirmCommand);
         }
         result
     } else {
         decision
     };
-    if decision == ConfirmCommand
-        && config.extension("command_approvals")[command_key(workspace, task, name, args)?] == true
+    if (decision == ConfirmCommand
+        || (cfg!(windows)
+            && decision == Default
+            && matches!(name, "run_command" | "start_process")
+            && !config.isolate_network()
+            && task.access != "full-access"
+            && task.tools.iter().any(|s| s == "edit")))
+        && config.extension("command_approvals")
+            [command_key(config, workspace, task, session, name, args)?]
+            == true
     {
         return Ok(Allow);
     }
@@ -195,8 +219,10 @@ pub(super) fn check(
 }
 
 pub(super) fn command_key(
+    _config: &crate::config::Config,
     workspace: &Path,
     task: &Task,
+    _session: &str,
     name: &str,
     args: &Value,
 ) -> io::Result<String> {
@@ -205,12 +231,20 @@ pub(super) fn command_key(
         serde_json::to_vec(&(workspace, &task.name, &task.access, &task.tools, name, args))?;
     #[cfg(windows)]
     let input = {
-        let config = crate::config::Config::load()?;
         let cwd = workspace
             .join(args["workdir"].as_str().unwrap_or("."))
             .canonicalize()?;
+        let scan = scan::analyze(
+            args,
+            _config
+                .setting("windows_shell")
+                .as_str()
+                .unwrap_or("powershell"),
+        )?;
+        let scope = crate::sandbox::windows::path_scope(workspace, &cwd, &scan.paths)?;
         serde_json::to_vec(&(
-            "windows-command-v1",
+            "windows-command-v2",
+            scope,
             workspace,
             cwd,
             &task.name,
@@ -218,9 +252,10 @@ pub(super) fn command_key(
             &task.tools,
             name,
             args,
-            config.isolate_network(),
-            config.setting("windows_shell"),
-            config.setting("session_environment"),
+            _config.isolate_network(),
+            _config.setting("windows_shell"),
+            &_config.setting("session_environment")[_session],
+            _config.setting("permissions"),
         ))?
     };
     Ok(crate::identity::sha256(&input)

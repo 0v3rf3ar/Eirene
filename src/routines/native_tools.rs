@@ -89,6 +89,8 @@ pub fn sandbox_status(
 }
 
 pub struct Tools<'a> {
+    #[cfg(windows)]
+    operation_key: Option<&'a str>,
     reviewed_session: Option<&'a str>,
     workspace: &'a Path,
     task: &'a Task,
@@ -97,6 +99,11 @@ pub struct Tools<'a> {
 }
 
 impl<'a> Tools<'a> {
+    #[cfg(windows)]
+    pub(super) fn with_operation(mut self, key: Option<&'a str>) -> Self {
+        self.operation_key = key;
+        self
+    }
     pub(super) fn reviewed(mut self, session: &'a str) -> Self {
         self.reviewed_session = Some(session);
         self
@@ -107,6 +114,8 @@ impl<'a> Tools<'a> {
             task,
             deadline: Instant::now() + Duration::from_secs(task.timeout.into()),
             reviewed_session: None,
+            #[cfg(windows)]
+            operation_key: None,
             network: false,
         }
     }
@@ -122,6 +131,8 @@ impl<'a> Tools<'a> {
             workspace,
             deadline,
             reviewed_session: None,
+            #[cfg(windows)]
+            operation_key: None,
             network,
         }
     }
@@ -532,10 +543,41 @@ impl<'a> Tools<'a> {
                 let mut command = {
                     let config = crate::config::Config::load()?;
                     if !full && self.allowed("edit") && self.network && !config.isolate_network() {
+                        use super::permissions::{self, Decision};
+                        let session = self.reviewed_session.unwrap_or(&self.task.id);
+                        if let Some(key) = self.operation_key {
+                            if permissions::command_key(
+                                &config,
+                                self.workspace,
+                                self.task,
+                                session,
+                                name,
+                                params,
+                            )? != key
+                            {
+                                return Err(error(
+                                    "Native execution policy changed; review this command again",
+                                ));
+                            }
+                        } else if !matches!(
+                            permissions::check_config(
+                                &config,
+                                self.workspace,
+                                self.task,
+                                session,
+                                name,
+                                params
+                            )?,
+                            Decision::Default | Decision::Allow
+                        ) {
+                            return Err(error(
+                                "Native command not authorized for unattended execution",
+                            ));
+                        }
                         crate::sandbox::windows::native::command(
                             self.workspace,
                             &working,
-                            self.reviewed_session.unwrap_or(&self.task.id),
+                            session,
                             params,
                             &config,
                         )?
