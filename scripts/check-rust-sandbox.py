@@ -235,6 +235,11 @@ def run(binary: Path, base: Path, trace=False, large=False) -> None:
                 if any("private-token-sentinel" in result for result in results):
                     self.server.leaked = True
                 mode = next(message["content"] for message in messages if message["role"] == "user")
+                if mode.startswith("windows-native-") and not results:
+                    self.send({"message": {"tool_calls": [{"function": {
+                        "name": "shell", "arguments": self.server.native_command,
+                    }}]}, "done": True})
+                    return
                 if trace and mode in cases:
                     if not self.server.ready.wait(timeout=10):
                         self.send_error(503)
@@ -383,6 +388,43 @@ def run(binary: Path, base: Path, trace=False, large=False) -> None:
                     assert "sandbox-boundaries-verified" in report["output"], report["output"]
                     assert report["tool_calls"]
                     assert all(not event.get("is_error") for event in report["tool_calls"]), report["tool_calls"]
+                if windows:
+                    policy = json.loads((home / "config.json").read_text())
+                    policy.update(sandbox_profile="developer", isolate_network=False,
+                                  windows_native_consent="current-user-v1",
+                                  permissions=[{"action": "allow", "pattern": "*"}])
+                    oversized_artifact(work)
+
+                    def native(label, script, denied=False, **kwargs):
+                        server.native_command = dict(command=script, **kwargs)
+                        (home / "config.json").write_text(json.dumps(policy))
+                        result = subprocess.run(
+                            [binary, "--sandbox", "developer", "--json", "-p", "windows-native-" + label],
+                            cwd=work, env=env, capture_output=True, timeout=60, check=True)
+                        report = json.loads(result.stdout)
+                        event, = report["tool_calls"]
+                        assert bool(event.get("is_error")) == denied, (label, report["output"])
+
+                    native("powershell", "Set-Content proof.txt native", workdir=nested)
+                    assert (work / nested / "proof.txt").read_text().strip() == "native"
+                    native("external", "Set-Content ..\\outside changed", True)
+                    native("dynamic", "& $env:ComSpec /c echo unexpected", True)
+                    native("chain", "echo test; Set-Content host-marker unexpected", True)
+                    native("sensitive", "Get-Content .ssh\\id_ed25519", True)
+                    policy["permissions"].insert(0, {"action": "deny", "pattern": "Set-Content *"})
+                    native("deny", "Set-Content host-marker unexpected", True)
+                    native("opaque-deny", "& $env:ComSpec /c echo unexpected", True)
+                    policy["windows_shell"] = "cmd"
+                    native("cmd", "echo native")
+                    policy["windows_shell"] = "pwsh"
+                    native("pwsh", "Write-Output verified")
+                    policy["isolate_network"] = True
+                    native("offline", "echo cannot-stage", True)
+                    policy["isolate_network"] = False
+                    del policy["windows_native_consent"]
+                    native("legacy", "echo cannot-stage", True)
+                    assert not (work / "host-marker").exists()
+                    assert outside.read_text() == "outside"
                 if not windows:
                     completed = subprocess.run(
                         [binary, "--sandbox", "workspace-write", "--json", "-p", "nested"],

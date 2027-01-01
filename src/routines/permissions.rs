@@ -174,7 +174,11 @@ pub(super) fn check(
         let cwd = workspace
             .join(args["workdir"].as_str().unwrap_or("."))
             .canonicalize()?;
-        let external = crate::sandbox::windows::external_paths(workspace, &cwd, &scan.paths)?;
+        let external = match crate::sandbox::windows::external_paths(workspace, &cwd, &scan.paths) {
+            Ok(value) => value,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return Ok(Deny),
+            Err(err) => return Err(err),
+        };
         if external || scan.opaque || scan.compound || !args["arguments"].is_null() {
             result = result.max(ConfirmCommand);
         }

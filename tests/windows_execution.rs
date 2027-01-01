@@ -29,13 +29,14 @@ impl Fixture {
     fn broker(&self, native: bool) -> Command {
         let mut cmd = Command::new(BIN);
         cmd.env("EIRENE_HOME", &self.home)
-            .current_dir(&self.work)
             .env("GH_TOKEN", "secret-canary")
             .env("OPENAI_API_KEY", "secret-canary");
         if native {
             cmd.arg("--internal-native-developer")
+                .env("EIRENE_NATIVE_CWD", &self.work)
                 .env("EIRENE_NATIVE_SESSION", "test");
         } else {
+            cmd.current_dir(&self.work);
             cmd.arg("--internal-appcontainer").env("EIRENE_APPCONTAINER_POLICY",json!({"workspace":self.work.canonicalize().unwrap(),"writable":true,"reads":[],"writes":[],"environment":{},"network":false}).to_string());
         }
         cmd
@@ -57,6 +58,10 @@ fn success(output: Output) {
 }
 #[test]
 fn native_migration_revocation_and_large_workspace() -> io::Result<()> {
+    if Path::new(".").canonicalize()?.ends_with("b".repeat(140)) {
+        process_child();
+        return Ok(());
+    }
     let mut f = Fixture::new()?;
     assert!(
         !Command::new(BIN)
@@ -87,22 +92,14 @@ fn native_migration_revocation_and_large_workspace() -> io::Result<()> {
     success(
         f.broker(true)
             .arg(env::current_exe()?)
-            .args(["--exact", "process_child"])
+            .args(["--exact", "native_migration_revocation_and_large_workspace"])
             .env("CUSTOM_PASSWORD", "canary")
             .output()?,
     );
     assert_eq!(fs::read(f.work.join("child"))?, b"ok");
     Ok(())
 }
-#[test]
 fn process_child() {
-    if !Path::new(".")
-        .canonicalize()
-        .unwrap()
-        .ends_with("b".repeat(140))
-    {
-        return;
-    }
     for key in [
         "CUSTOM_PASSWORD",
         "GH_TOKEN",
@@ -193,6 +190,78 @@ exit /b 0
     assert!(!external.join("escape").exists());
     Ok(())
 }
+#[test]
+fn toolchains_and_persistent_venv() -> io::Result<()> {
+    let f = Fixture::new()?;
+    f.config(true, false)?;
+    fs::write(
+        f.work.join("validate.ps1"),
+        include_bytes!("../scripts/windows-developer.ps1"),
+    )?;
+    let pwsh = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|p| p.join("pwsh.exe"))
+        .find(|p| p.is_file())
+        .expect("PowerShell 7");
+    let out = f
+        .broker(true)
+        .arg(pwsh)
+        .args(["-NoProfile", "-NonInteractive", "-File", "validate.ps1"])
+        .output()?;
+    eprintln!("{}", String::from_utf8_lossy(&out.stdout));
+    success(out);
+    if f.work.join(".venv").exists() {
+        success(
+            f.broker(true)
+                .arg(f.work.join(".venv/Scripts/python.exe"))
+                .args(["-c", "import sys,pip; assert sys.prefix != sys.base_prefix"])
+                .output()?,
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn closing_broker_terminates_descendants() -> io::Result<()> {
+    use std::{process::Stdio, time::Duration};
+    let f = Fixture::new()?;
+    f.config(true, false)?;
+    let mut child=f.broker(true).arg(system("WindowsPowerShell/v1.0/powershell.exe"))
+        .args(["-NoProfile","-NonInteractive","-Command",r#"$p=Start-Process -NoNewWindow -PassThru -FilePath $env:ComSpec -ArgumentList '/d /c ping -n 60 127.0.0.1 >nul'; [IO.File]::WriteAllText('pid', $p.Id.ToString()); $p.WaitForExit()"#])
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let started = Instant::now();
+    let pid = loop {
+        if let Some(pid) = fs::read_to_string(f.work.join("pid"))
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            break pid;
+        }
+        if started.elapsed() > Duration::from_secs(15) || child.try_wait()?.is_some() {
+            let _ = child.kill();
+            panic!(
+                "descendant failed to start: {:?}",
+                child.wait_with_output()?
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::*;
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    assert!(!handle.is_null());
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    assert_ne!(unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) }, 0);
+    let start = Instant::now();
+    child.kill()?;
+    child.wait()?;
+    assert_eq!(
+        unsafe { WaitForSingleObject(handle.as_raw_handle(), 5000) },
+        0
+    );
+    eprintln!("Cancellation latency {:?}", start.elapsed());
+    Ok(())
+}
+
 #[test]
 fn broker_latency() -> io::Result<()> {
     let f = Fixture::new()?;

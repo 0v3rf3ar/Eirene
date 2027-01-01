@@ -16,7 +16,7 @@ should be reported to those projects.
 
 ## Rust command runtime
 
-eirene isolates model commands itself with the platform's kernel sandbox:
+Strict mode isolates model commands with the platform's kernel sandbox:
 Linux uses Bubblewrap with user namespaces, macOS uses Seatbelt
 (`sandbox-exec`) with a generated profile, and Windows uses an AppContainer snapshot and
 a Job Object for process lifetime. The snapshot has a 1 GiB staging limit.
@@ -33,7 +33,7 @@ host.
   general write access to shared temporary directories. Read-only removes shell write access. Shell reads can reach
   other files the backend permits, including toolchains and user configuration.
   Choose a narrow workspace and keep unrelated secrets out of it.
-- eirene masks its data directory and selected credential paths in the shell
+- In the isolated backends eirene masks its data directory and selected credential paths in the shell
   profile. On Unix its native file tools also check the requested and resolved
   paths against the workspace and protected roots. Search skips symlink
   children. Direct reads and edits can follow an in-scope alias. Patches use
@@ -95,10 +95,46 @@ automatically from a failed sandbox launch.
 In the user config.json, `sandbox_profile` accepts `strict` and `developer`.
 A configured Strict profile takes precedence over a Developer request.
 The legacy `isolate_network` setting still blocks shell networking when
-true. Linux defaults to Developer. macOS and Windows retain restrictive
-defaults pending native validation unless the user opted into networking.
-The Windows Developer profile still uses AppContainer. Its internet
-capability does not guarantee localhost or LAN access.
+true. Linux defaults to Developer. macOS Developer remains opt-in.
+
+### Windows execution and trust
+
+Windows defaults to **Strict**. An old `developer` setting, a command-line
+profile or a network preference alone never grants native access. Run
+`eirene --windows-native` from a Windows terminal to review the warning and
+enable Native Developer for this user configuration (all projects), keep
+Strict and revoke authorization, or cancel without saving. The consent is
+versioned (`windows_native_consent`) in the user configuration; protect
+that file like other trust settings. Headless runs and routines cannot grant
+consent. They use the saved policy and reject approvals requiring interaction.
+Read-only and offline requests continue through AppContainer. Use Strict for
+untrusted projects. If AppContainer fails, the command fails; there is no
+automatic native retry. Stop running processes before revoking access.
+
+**Native Developer runs as you.** It uses the real directory without staging,
+ACL changes or a workspace size limit. Windows PowerShell is the default;
+`windows_shell` can select `pwsh`, `cmd`, a Git Bash executable or a custom
+shell accepting `-c`. An explicit string array `arguments` selects direct
+executable invocation. Each process starts suspended and is assigned to a
+kill-on-close Windows Job Object before it runs. Managed background commands
+retain the job until stopped or finished. Jobs manage lifetime, not access.
+There is **no OS filesystem, registry, credential or network isolation**.
+Localhost, servers, downloads and remote writes are possible. Built-in file
+checks do not constrain an approved script, dependency, compiler or hook.
+
+The runner constructs an allowlisted environment with user profile and SDK
+locations, session-private executable temporary space and reusable caches.
+Provider secrets and Eirene's GitHub credentials are not automatically
+forwarded. This does not prevent reading local credential files, credential
+managers or other host data. Explicit session overrides are visible to programs.
+Do not put secrets in commands, arguments or session configuration.
+
+Detected sensitive operations, external targets, compound commands and
+unverifiable syntax can require exact approval even with wildcard allows.
+When a relevant deny rule cannot be evaluated safely, opaque invocations
+are denied. Approving an invocation authorizes its actual process, not just
+the effects inferred from its arguments. Review changes in dependencies
+before reusing approvals. `/sandbox` reports the active execution boundary.
 
 For example, these user settings permit ordinary development, always
 deny a matching push and ask before a particular agent runs deployment
@@ -122,7 +158,7 @@ and a question mark matches one character. Windows comparisons ignore
 case and normalize slashes. The last matching rule applies to each resource,
 except that any explicit denial wins, including over saved approvals.
 Command matching is heuristic. Kernel confinement remains necessary.
-Session environment overrides apply inside writable Unix Developer shells.
+Session environment overrides apply inside writable Developer shells.
 Do not store credentials in these overrides.
 
 For authenticated GitHub inspection, use an explicit repository, for

@@ -135,9 +135,10 @@ pub(crate) fn command(
     validate_path(workspace, working)?;
     let script = params["command"].as_str().ok_or_else(denied)?;
     let mut cmd = Command::new(env::current_exe()?);
-    cmd.current_dir(working)
-        .arg("--internal-native-developer")
-        .env_clear();
+    cmd.env_clear()
+        .env("EIRENE_NATIVE_CWD", working)
+        .current_dir(env::current_exe()?.parent().ok_or_else(denied)?)
+        .arg("--internal-native-developer");
     for (k, v) in env::vars_os() {
         if inherit(&k.to_string_lossy().to_ascii_uppercase()) {
             cmd.env(k, v);
@@ -211,6 +212,68 @@ pub(crate) fn command(
     Ok(cmd)
 }
 
+// CreateProcessW can reject an extended-length current directory with
+// ERROR_DIRECTORY. Use a short-lived mount point in the private runtime,
+// never in the workspace. Its target is still the actual workspace tree.
+fn short_directory(cwd: &Path) -> io::Result<(PathBuf, Option<tempfile::TempDir>)> {
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    let path = cwd.canonicalize()?;
+    let local = path
+        .to_str()
+        .and_then(|s| s.strip_prefix(r"\\?\"))
+        .ok_or_else(denied)?;
+    if local.as_bytes().get(1) != Some(&b':') {
+        return Err(denied());
+    }
+    if local.encode_utf16().count() < 248 {
+        return Ok((local.into(), None));
+    }
+    let dir = tempfile::Builder::new().prefix("cwd-").tempdir()?;
+    let link = dir.path().join("work");
+    fs::create_dir(&link)?;
+    let file = OpenOptions::new()
+        .write(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(&link)?;
+    // REPARSE_DATA_BUFFER for IO_REPARSE_TAG_MOUNT_POINT. Offsets and
+    // lengths are byte counts relative to PathBuffer, excluding terminators.
+    let target: Vec<u16> = format!(r"\??\{local}").encode_utf16().collect();
+    let bytes = u16::try_from(target.len() * 2).map_err(|_| denied())?;
+    if bytes > 16364 {
+        return Err(denied());
+    }
+    let mut buffer = vec![3u16, 0xa000, bytes + 12, 0, 0, bytes, bytes + 2, 0];
+    buffer.extend(target);
+    buffer.extend([0, 0]);
+    let mut returned = 0;
+    // SAFETY: the synchronous request borrows the open directory and the
+    // complete initialized buffer for the duration of DeviceIoControl.
+    if unsafe {
+        DeviceIoControl(
+            file.as_raw_handle(),
+            0x000900a4,
+            buffer.as_ptr().cast(),
+            (buffer.len() * 2) as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    drop(file);
+    if link.canonicalize()? != path {
+        return Err(denied());
+    }
+    let short = link
+        .to_str()
+        .ok_or_else(denied)?
+        .trim_start_matches(r"\\?\");
+    Ok((short.into(), Some(dir)))
+}
+
 fn run() -> io::Result<i32> {
     let config = Config::load()?;
     if config.isolate_network() {
@@ -254,7 +317,9 @@ fn run() -> io::Result<i32> {
         block.push(0);
     }
     block.push(0);
-    container::launch_native(&args, &env::current_dir()?, &block)
+    let cwd = PathBuf::from(env::var_os("EIRENE_NATIVE_CWD").ok_or_else(denied)?);
+    let (working, _alias) = short_directory(&cwd)?;
+    container::launch_native(&args, &working, &block)
 }
 
 #[test]

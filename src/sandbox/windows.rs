@@ -89,8 +89,19 @@ pub(crate) fn validate(name: &str) -> io::Result<()> {
         || name.chars().any(|ch| ch < ' ')
         || WORKSPACE_METADATA
             .iter()
-            .chain(&[".ssh"])
+            .chain(&[
+                ".ssh",
+                ".gnupg",
+                ".azure",
+                ".git-credentials",
+                ".netrc",
+                "id_rsa",
+                "id_ed25519",
+            ])
             .any(|n| n.eq_ignore_ascii_case(name))
+        || [".pem", ".pfx", ".key"]
+            .iter()
+            .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
     {
         return Err(denied());
     }
@@ -141,7 +152,7 @@ pub(crate) fn external_paths(root: &Path, cwd: &Path, words: &[String]) -> io::R
             continue;
         }
         let path = Path::new(literal);
-        if path.has_root() || literal.contains(':') || literal.split('\\').any(|p| p == "..") {
+        if !path.is_absolute() && (path.has_root() || literal.contains(':')) {
             external = true;
         }
         let joined = cwd.join(path);
@@ -383,6 +394,33 @@ mod tests {
         }
         assert_eq!(fs::read_to_string(root.join("alias"))?, "ok");
         fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn native_paths_resolve_aliases_and_protected_entries() -> io::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("project λ");
+        let other = tmp.path().join("outside");
+        fs::create_dir(&root)?;
+        fs::create_dir(&other)?;
+        let root = root.canonicalize()?;
+        let check = |word: &str| external_paths(&root, &root, &[word.to_owned()]);
+        assert!(!check("local file.txt")?);
+        assert!(!check(&root.join("new").to_string_lossy())?);
+        assert!(check(r"..\outside\new")?);
+        assert!(check(r"\\host\share\unicode λ")?);
+        assert!(check(r"\\?\UNC\host\share\file")?);
+        assert!(check(r".SsH\id_rsa").is_err());
+        assert!(
+            Command::new("cmd.exe")
+                .current_dir(&root)
+                .args(["/d", "/c", "mklink", "/J", "link", r"..\outside"])
+                .status()?
+                .success()
+        );
+        assert!(check("link/new file")?);
+        assert!(validate_path(&root, &root.join("link")).is_err());
+        Ok(())
     }
 
     #[test]

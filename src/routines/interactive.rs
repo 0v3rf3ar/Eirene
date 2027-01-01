@@ -182,7 +182,12 @@ impl<'a> InteractiveTools<'a> {
         if task.tools.iter().any(|group| group == "commands") {
             system.push_str(&format!(
                 "\nShell: {}\nNetwork: {}",
-                if cfg!(windows) {
+                if cfg!(windows) && network && !full && task.tools.iter().any(|g| g == "edit") {
+                    config
+                        .setting("windows_shell")
+                        .as_str()
+                        .unwrap_or("PowerShell")
+                } else if cfg!(windows) {
                     "PowerShell"
                 } else {
                     "Unix shell"
@@ -576,11 +581,44 @@ impl<'a> InteractiveTools<'a> {
                     "activity": "waiting", "id": id, "name": name, "changes": changes
                 }));
             }
+            let reason = requested.unwrap_or_default().to_owned();
+            #[cfg(windows)]
+            let reason = if !escalate
+                && self.network
+                && matches!(name, "run_command" | "start_process")
+                && self.task.access != "full-access"
+                && self.task.tools.iter().any(|g| g == "edit")
+            {
+                let cwd = self
+                    .workspace
+                    .join(args["workdir"].as_str().unwrap_or("."))
+                    .canonicalize()?;
+                let operation = if args["arguments"].is_null() {
+                    let config = crate::config::Config::load()?;
+                    format!(
+                        "{}: {}",
+                        config
+                            .setting("windows_shell")
+                            .as_str()
+                            .unwrap_or("PowerShell"),
+                        args["command"]
+                    )
+                } else {
+                    format!(
+                        "Direct: {} arguments: {}",
+                        args["command"], args["arguments"]
+                    )
+                };
+                format!(
+                    "Native Developer cannot verify all effects. Runs as your user with access outside the workspace.\nDirectory: {}\n{operation}",
+                    cwd.display()
+                )
+            } else {
+                reason
+            };
             match approve(Approval {
                 title,
-                reason: crate::terminal_text(requested.unwrap_or_else(|| if cfg!(windows) && self.network && command_key.is_some() {
-                    "Native command: sensitive, compound or not fully verifiable. Approval permits current-user access, including outside this workspace."
-                } else {""})),
+                reason: crate::terminal_text(&reason),
                 tool: if escalate {
                     "request_full_access"
                 } else if name == "mcp_invoke" || command_key.is_some() {

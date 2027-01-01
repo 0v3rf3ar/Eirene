@@ -666,7 +666,15 @@ pub fn sandbox_status(
     _network: bool,
 ) -> (&'static str, &'static str, String) {
     match crate::sandbox::probe(workspace, writable, false) {
-        Ok(detail) => (crate::sandbox::platform(), "AppContainer", detail),
+        Ok(detail) => (
+            crate::sandbox::platform(),
+            if detail.starts_with("Windows Developer") {
+                "Native"
+            } else {
+                "AppContainer"
+            },
+            detail,
+        ),
         Err(error) => (crate::sandbox::platform(), "Unavailable", error.to_string()),
     }
 }
